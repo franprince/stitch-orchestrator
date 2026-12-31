@@ -37,7 +37,7 @@ import { PostMergeChecks } from "./post-merge";
 import { prBlocks, savePRBlock } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor, projectRetry } from "./processing";
-import { runningBotReview } from "./project-evidence";
+import { importedBatchState, runningBotReview, selectedMembers } from "./project-evidence";
 import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
@@ -508,6 +508,13 @@ export class Dashboard {
     const linked = new Map(
       [...new Set(rows.map((r) => r.repo))].map((repo) => [repo, this.loops?.dashboardPRs(repo)]),
     );
+    const selections = new Map(
+      [...linked].flatMap(([repo, project]) =>
+        project
+          ? [[repo, selectedMembers(importedBatchState(this.worker.q.db, repo))] as const]
+          : [],
+      ),
+    );
     const loopBlocks = linked.get(ownRepo)?.linked.size
       ? prBlocks(this.worker.q.db, ownRepo)
       : undefined;
@@ -562,7 +569,7 @@ export class Dashboard {
         active && automatic && requestMap?.get(reviewRequestKey(row))?.error !== null
           ? project?.wait
             ? { reason: project.wait }
-            : this.loops?.pendingReview(row.repo, row.num, row.sha)
+            : this.loops?.pendingReview(row.repo, row.num, row.sha, selections.get(row.repo))
           : undefined;
       const loopPR =
         automatic &&
@@ -802,18 +809,20 @@ export class Dashboard {
     )
       return;
     const linked = this.loops.automaticPRs(ownRepo);
-    // Loop asks for a sync before it reviews an outdated branch.
-    const synchronizing = (row: Row) =>
-      !this.loops?.automaticPRs(ownRepo).has(row.num) &&
-      !!this.loops?.synchronizing(ownRepo, row.num, row.sha);
-    if (!linked.size && !this.metrics.rowsForRepos([ownRepo]).some(synchronizing)) return;
+    const selected = selectedMembers(importedBatchState(this.worker.q.db, ownRepo));
+    const rows = this.metrics
+      .rowsForRepos([ownRepo])
+      .filter(
+        (r) =>
+          loopCandidate(r) &&
+          (!selected.length || selected.some((m) => m.pr === r.num && m.sha === r.sha)) &&
+          (linked.has(r.num) || this.loops?.synchronizing(ownRepo, r.num, r.sha)),
+      );
+    if (!rows.length) return;
     const done = this.worker.turns.claim(ownRepo, "review");
     if (!done) return;
     this.advancing = true;
     try {
-      const rows = this.metrics
-        .rowsForRepos([ownRepo])
-        .filter((r) => (linked.has(r.num) || synchronizing(r)) && loopCandidate(r));
       // The worker may wake repeatedly in one second. Rotate through live
       // revisions instead of inspecting every diff on every wake.
       const keyFor = (row: Row) => row.num + ":" + row.sha;
@@ -835,10 +844,15 @@ export class Dashboard {
       for (const row of candidates.slice(0, 1)) {
         if (githubRetryAt()) break;
         const key = keyFor(row);
-        const syncOnly = synchronizing(row);
+        const syncOnly = !linked.has(row.num);
         const current = (base?: string) => {
           if (!this.configured) return false;
-          if (syncOnly ? !synchronizing(row) : !this.loops?.automaticPRs(ownRepo).has(row.num))
+          const live = selectedMembers(importedBatchState(this.worker.q.db, ownRepo));
+          if (live.length && !live.some((m) => m.pr === row.num && m.sha === row.sha)) return false;
+          const admitted = this.loops?.automaticPRs(ownRepo).has(row.num);
+          if (
+            syncOnly ? admitted || !this.loops?.synchronizing(ownRepo, row.num, row.sha) : !admitted
+          )
             return false;
           if (!syncOnly && base && !this.loops?.allowsReview(ownRepo, row.num, row.sha, base))
             return false;
@@ -919,6 +933,7 @@ export class Dashboard {
             blocks.set(key, {
               reason: "Esperando la revisión requerida en GitHub.",
               manual: false,
+              retainTurn: true,
               retryAt: now + 60_000,
             });
           if (result === "checking")

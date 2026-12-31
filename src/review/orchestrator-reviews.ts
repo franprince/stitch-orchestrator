@@ -19,7 +19,7 @@ import { fromGitHub, oid } from "../review-patch";
 import type { Worker } from "../worker";
 import { escalationModel, loopModelAvailable, loopOpinion } from "./api";
 import { reviewSchema } from "./astra-review";
-import { sameChange } from "./carried-approval";
+import { type Revisions, sameChange } from "./carried-approval";
 import { usesReviewRoutine } from "./claude";
 import { githubFeedback, postCodexReview } from "./github-review";
 import { loopBudget } from "./loop-budget";
@@ -71,7 +71,6 @@ type WritablePROptions = {
   strictMerged?: boolean;
   branch?: string;
   base?: string;
-  baseMatch?: "equal" | "different";
 };
 
 function finalizePreflight(
@@ -103,17 +102,14 @@ function isWritableOrchestratorPR(
 ) {
   if (!writablePR(pr, ownRepo, num, sha, { strictMerged: options?.strictMerged })) return false;
   if (options && "branch" in options && pr.head.ref !== options.branch) return false;
-  if (options?.base !== undefined) {
-    const match = pr.base?.sha === options.base;
-    if (options.baseMatch === "different" ? match : !match) return false;
-  }
+  if (options?.base !== undefined && pr.base?.sha !== options.base) return false;
   return true;
 }
 
 function feedbackWait(feedback: Feedback) {
   if (feedback.requested || feedback.verdict === "block" || feedback.summary?.state === "UNKNOWN")
     return "blocked";
-  if (feedback.summary?.state === "RUNNING") return "waiting";
+  if (feedback.running) return "waiting";
   if (feedback.verdict === "pending") return "review_pending";
 }
 
@@ -148,17 +144,17 @@ export class OrchestratorReviews {
     CREATE TABLE IF NOT EXISTS orchestrator_refreshes(
       num INTEGER, sha TEXT, base TEXT, requested INTEGER, PRIMARY KEY(num,sha)
     );
-    CREATE TABLE IF NOT EXISTS orchestrator_carried(
+    CREATE TABLE IF NOT EXISTS orchestrator_review_syncs(
       num INTEGER, sha TEXT, base TEXT, reviewed TEXT, same INTEGER NOT NULL,
       PRIMARY KEY(num,sha,base,reviewed)
     )`);
   }
 
-  private async feedback(api: API, num: number, sha: string) {
-    const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
+  private async feedback(api: API, num: number, sha: string, includeEarlier = false) {
+    const feedback = await githubFeedback(api, { pr: num, head_sha: sha }, { includeEarlier });
     // REST may see the running bot before the next dashboard sync. This is
     // evidence of activity only, never a dispatch receipt or an approval.
-    if (feedback.summary?.state === "RUNNING")
+    if (feedback.running)
       this.db.run("INSERT OR REPLACE INTO orchestrator_running VALUES(?,?,?)", [
         num,
         sha,
@@ -170,15 +166,16 @@ export class OrchestratorReviews {
 
   // Commits and trees never change, so store either outcome of the comparison.
   // An API error proves nothing and must not suppress a later comparison.
-  private async unchanged(api: API, num: number, sha: string, base: string, reviewed: string) {
+  private async unchanged(api: API, num: number, revisions: Revisions) {
+    const { head: sha, base, reviewed } = revisions;
     const saved = this.db
       .query<{ same: number }, [number, string, string, string]>(
-        "SELECT same FROM orchestrator_carried WHERE num=? AND sha=? AND base=? AND reviewed=?",
+        "SELECT same FROM orchestrator_review_syncs WHERE num=? AND sha=? AND base=? AND reviewed=?",
       )
       .get(num, sha, base, reviewed);
     if (saved) return saved.same === 1;
-    const same = await sameChange(api, reviewed, sha, base);
-    this.db.run("INSERT OR REPLACE INTO orchestrator_carried VALUES(?,?,?,?,?)", [
+    const same = await sameChange(api, revisions);
+    this.db.run("INSERT OR REPLACE INTO orchestrator_review_syncs VALUES(?,?,?,?,?)", [
       num,
       sha,
       base,
@@ -191,27 +188,25 @@ export class OrchestratorReviews {
   // A synchronization with develop changes the head, not necessarily the PR.
   // Reuse a clean review only for an identical change on the live base. Any
   // feedback or request for the current head takes precedence.
-  private async evidence(api: API, num: number, sha: string, base: string) {
-    const live = await this.feedback(api, num, sha);
-    const reviewed = live.earlier;
+  private async evidence(api: API, num: number, sha: string, base: string, includeEarlier = true) {
+    const live = await this.feedback(api, num, sha, includeEarlier);
+    const source = live.earlier;
     if (
-      !reviewed ||
+      !source ||
       live.verdict !== undefined ||
       live.requested ||
       this.db.query("SELECT 1 FROM orchestrator_reviews WHERE num=? AND sha=?").get(num, sha)
     )
       return { ...live, carried: false };
+    const { reviewed } = source;
     try {
-      if (!(await this.unchanged(api, num, sha, base, reviewed)))
+      if (!(await this.unchanged(api, num, { head: sha, base, reviewed })))
         return { ...live, carried: false };
     } catch (e) {
       // A definitive refusal falls back to a new review. Retry other failures.
       if (isGitHubRefusal(e) && !githubRetryAt()) return { ...live, carried: false };
       throw e;
     }
-    const source = await githubFeedback(api, { pr: num, head_sha: reviewed });
-    if (source.requested || source.verdict !== "ok" || source.summary?.state !== "CLEAN")
-      return { ...live, carried: false };
     return {
       ...live,
       carried: true,
@@ -334,7 +329,13 @@ export class OrchestratorReviews {
         return "stale";
       if (action === "merge" && (pr.mergeable !== true || pr.mergeable_state !== "clean"))
         return "blocked";
-      if (automatic && developSha !== automatic.base) return "stale";
+      if (
+        automatic &&
+        (developSha !== automatic.base ||
+          pr.requested_reviewers?.length ||
+          pr.requested_teams?.length)
+      )
+        return "stale";
     } catch (e) {
       if ((e instanceof GitHubError && e.status === 429) || githubRetryAt()) return "rate_limited";
       return "unavailable";
@@ -423,7 +424,7 @@ export class OrchestratorReviews {
     return last ? last.requested + 5 * 60_000 : 0;
   }
 
-  private async refresh(api: API, row: Row, base: string, current: () => boolean) {
+  private async refresh(api: API, row: Row, base: string, target: string, current: () => boolean) {
     const { num, sha } = row;
     // An existing write for this head may still be in flight. Only a wait
     // before dispatching a different update can safely yield the selection.
@@ -437,7 +438,7 @@ export class OrchestratorReviews {
     if (wait) return wait;
     const { data: pr, developSha } = await fetchWithDevelop(api, () => api("pulls/" + num));
     if (
-      !isWritableOrchestratorPR(pr, num, sha, { base, baseMatch: "different" }) ||
+      !isWritableOrchestratorPR(pr, num, sha, { base: target }) ||
       pr.mergeable !== true ||
       developSha !== base ||
       !current()
@@ -494,15 +495,29 @@ export class OrchestratorReviews {
       return "stale";
     if (source.item.paths.includes("biome.json") && !(await onlyBrowserGlobals(api, base, sha)))
       return "protected";
-    if (!scope) return pr.base.sha === base ? "skipped" : this.refresh(api, row, base, current);
+    if (!scope) {
+      // GitHub may already display today's target on a branch that does not contain it.
+      if (pr.base.sha === base) {
+        const ancestry = await api("compare/" + base + "..." + sha + "?per_page=1");
+        if (
+          ancestry?.base_commit?.sha !== base ||
+          !oid.test(ancestry.merge_base_commit?.sha) ||
+          !current()
+        )
+          return "stale";
+        if (ancestry.merge_base_commit.sha === base) return "skipped";
+      }
+      return this.refresh(api, row, base, pr.base.sha, current);
+    }
     const allowed = scope(api, ownRepo, source.item, base, current);
     if (allowed !== "allow") return allowed === "manual" ? "sensitive" : allowed;
-    if (pr.base.sha !== base) return this.refresh(api, row, base, current);
-    const feedback = await this.evidence(api, num, sha, base);
-    if (action?.status === "ready" && !feedback.carried)
-      return (await this.send(num, sha, current)).result;
+    if (pr.base.sha !== base) return this.refresh(api, row, base, pr.base.sha, current);
+    if (pr.requested_reviewers?.length || pr.requested_teams?.length) return "review_pending";
+    const feedback = await this.evidence(api, num, sha, base, !row.codexReview);
     const wait = feedbackWait(feedback);
     if (wait) return wait;
+    if (action?.status === "ready" && !feedback.carried)
+      return (await this.send(num, sha, current)).result;
     const existing = this.opinion(num, sha, base);
     if (existing && existing.verdict !== "ok") return "inconclusive";
     if (feedback.verdict !== "ok") {

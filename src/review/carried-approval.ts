@@ -1,6 +1,8 @@
 import type { API } from "../github";
 import { oid } from "../review-patch";
 
+export type Revisions = { reviewed: string; head: string; base: string };
+
 type Entry = { mode: string; type: string; sha: string };
 
 async function readTree(api: API, commit: string) {
@@ -29,7 +31,7 @@ function changes(before: Map<string, string>, after: Map<string, string>) {
 
 // Compare immutable Git objects. A merge message, a branch name or a list of
 // patches cannot prove that a synchronization left the reviewed change alone.
-export async function sameChange(api: API, reviewed: string, head: string, base: string) {
+export async function sameChange(api: API, { reviewed, head, base }: Revisions) {
   if (![reviewed, head, base].every((sha) => oid.test(sha)) || reviewed === head) return false;
   const compare = (sha: string) => api("compare/" + base + "..." + sha + "?per_page=1");
   const [current, earlier] = await Promise.all([compare(head), compare(reviewed)]);
@@ -38,6 +40,8 @@ export async function sameChange(api: API, reviewed: string, head: string, base:
     current?.base_commit?.sha !== base ||
     current.merge_base_commit?.sha !== base ||
     earlier.base_commit?.sha !== base ||
+    // A same-tree amend on the original base is not a develop sync.
+    origin === base ||
     !oid.test(origin)
   )
     return false;

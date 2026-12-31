@@ -21,6 +21,7 @@ export type Source = {
   item: Item;
   files: Patch[];
   concurrent: Patch[];
+  behind?: boolean;
 };
 export const oid = /^[a-f0-9]{40}$/;
 
@@ -107,6 +108,7 @@ export async function fromGitHub(
     base_sha,
     item,
     files: proposal.files,
+    ...(fork !== base_sha && { behind: true }),
     concurrent: await concurrentPatch(api, fork, base_sha, item.paths, updates),
   };
 }

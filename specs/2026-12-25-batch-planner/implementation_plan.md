@@ -104,4 +104,4 @@ Fran authorized keeping the Codex approval when the PR's own change is identical
 
 ## One PR or batch at a time
 
-Fran asked for each project to pick one PR or batch, review it, run CI, merge it and only then pick another. Store the turn with the batch selection by PR number and commit (36). Filter the Loop pass before inspection and explain the wait in the panel. Let `LoopReview` request a sync for an outdated protected PR and let the existing protected writer perform it with its own receipt (37). Keep criterion 35 for changes that reach `develop` during a turn, such as a manual merge.
+Record one selection per project before dispatching reviews. Check membership when offering and claiming work, including PC pickup. Reconcile active reviews, CI and uncertain writes after a restart. Verify the order of selection, review, CI and merge from dispatch records for two projects, with both individual and grouped work. Keep the protected writer responsible for the pre-review synchronization (37) and the existing checks for reusing a GitHub review (35).

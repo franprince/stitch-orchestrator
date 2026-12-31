@@ -1316,6 +1316,11 @@ test("any doubt about the synchronized change asks for a new review", async () =
     "an untrusted summary": ({ state }) => {
       state.comments = [{ ...summaryFor(reviewed), user: { login: "someone", type: "User" } }];
     },
+    "an earlier pending review": ({ state }) => {
+      state.reviews = [
+        { id: 8, user: summaryFor(reviewed).user, state: "PENDING", commit_id: reviewed },
+      ];
+    },
     "an earlier inconclusive review": ({ state }) => {
       state.reviews = [
         {
@@ -1347,12 +1352,32 @@ test("feedback on the synchronized head always overrides the earlier review", as
   expect(await asked.manual.advance(asked.ready, authorized, allowScope)).toBe("waiting");
   expect(asked.state.writes).toEqual(request);
 
+  // A newer GraphQL observation cannot be overruled by an older REST summary.
+  const observed = synchronized();
+  for (const codexReview of ["CLEAN", "COMMENTED"] as const)
+    expect(
+      await observed.manual.advance({ ...observed.ready, codexReview }, authorized, allowScope),
+    ).toBe("waiting");
+  expect(observed.state.writes).toEqual([]);
+
   // Objections arriving during CI stop the merge.
-  for (const variant of ["findings", "running", "changes", "develop"] as const) {
+  for (const variant of [
+    "findings",
+    "running",
+    "pending",
+    "withdrawn",
+    "request",
+    "changes",
+    "develop",
+  ] as const) {
     const { manual, state, hooks, ready } = synchronized();
     hooks.afterCI = () => {
       if (variant === "findings") state.comments = [summaryFor(sha, true)];
       if (variant === "running") state.comments = [summaryFor(sha, false, "running")];
+      if (variant === "pending")
+        state.reviews = [{ id: 11, user: summaryFor(sha).user, state: "PENDING", commit_id: sha }];
+      if (variant === "withdrawn") state.comments = [summaryFor(reviewed, true)];
+      if (variant === "request") state.pull.requested_reviewers = [{ login: "maintainer" }];
       if (variant === "changes")
         state.reviews = [{ id: 9, state: "CHANGES_REQUESTED", user: { login: "owner" } }];
       if (variant === "develop") hooks.base = other;
@@ -1393,4 +1418,80 @@ test("a sync before the review never requests a review or merges", async () => {
     expect(state.writes).toEqual([]);
     expect(hooks.base).not.toBe(other);
   }
+});
+
+test("a pending Codex review of the live head prevents carrying an old approval", async () => {
+  const { manual, state, ready } = synchronized();
+  state.reviews = [{ id: 11, user: summaryFor(sha).user, state: "PENDING", commit_id: sha }];
+  expect(await manual.advance(ready, authorized, allowScope)).toBe("waiting");
+  expect(state.writes).toEqual([]);
+});
+
+test("current-head feedback in the last GitHub response stops an automatic merge", async () => {
+  const { manual, state, ready, hooks } = synchronized();
+  let afterCI = false;
+  let reads = 0;
+  hooks.afterCI = () => {
+    afterCI = true;
+  };
+  const inner = manual.client(num);
+  const user = summaryFor(sha).user;
+  manual.client = () => async (path, method, body) => {
+    // The old clean summary is still present while the current review arrives.
+    if (afterCI && path === "pulls/32/reviews?per_page=100") {
+      reads++;
+      state.reviews = [
+        { id: 11, user, state: "COMMENTED", commit_id: sha, body: "See inline finding." },
+      ];
+    }
+    if (path === "pulls/32/comments?per_page=100")
+      return [
+        {
+          id: 12,
+          user,
+          pull_request_review_id: 11,
+          commit_id: sha,
+          path: "src/ui/loops.js",
+          body: "Incorrect filter.",
+        },
+      ];
+    return inner(path, method, body);
+  };
+  expect(await manual.advance(ready, authorized, allowScope)).toBe("stale");
+  expect(reads).toBe(1);
+  expect(state.writes).toEqual([]);
+});
+
+test("an amend without a develop sync still requires review of the new head", async () => {
+  const { manual, ready, hooks, proof, controls } = synchronized();
+  // A worker with the older comparison could have cached this amend as identical.
+  const db = new Queue().db;
+  db.run(
+    "CREATE TABLE orchestrator_carried(num INTEGER, sha TEXT, base TEXT, reviewed TEXT, same INTEGER)",
+  );
+  db.run("INSERT INTO orchestrator_carried VALUES(?,?,?,?,1)", [num, sha, hooks.base, reviewed]);
+  proof.trees[reviewed] = proof.trees[sha];
+  const inner = manual.client(num);
+  manual.client = () => async (path, method, body) => {
+    if (path === "compare/" + hooks.base + "..." + reviewed + "?per_page=1")
+      return { base_commit: { sha: hooks.base }, merge_base_commit: { sha: hooks.base } };
+    return inner(path, method, body);
+  };
+  const restarted = new OrchestratorReviews(db, controls, manual.client, manual.mergePull);
+  expect(await restarted.advance(ready, authorized, allowScope)).toBe("sent");
+  expect(proof.reads).toBe(0);
+});
+
+test("a sync request checks ancestry even when GitHub displays today's develop tip", async () => {
+  const { manual, state, hooks } = automatic();
+  const client = manual.client(num);
+  manual.client = () => async (path, method, body) =>
+    path === "compare/" + hooks.base + "..." + sha + "?per_page=1"
+      ? { base_commit: { sha: hooks.base }, merge_base_commit: { sha: other }, behind_by: 1 }
+      : client(path, method, body);
+  const updated: unknown[] = [];
+  manual.refreshPull = async (pr, revision) => updated.push([pr, revision]);
+  expect(await manual.advance(linked, authorized)).toBe("updated");
+  expect(updated).toEqual([[num, sha]]);
+  expect(state.writes).toEqual([]);
 });

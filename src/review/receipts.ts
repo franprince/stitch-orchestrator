@@ -463,7 +463,7 @@ export class LoopEffects {
             })
             .immediate()
         : dispatch();
-      if ("note" in claimed)
+      if (!("changes" in claimed))
         return { state: "deferred" as const, result: null, note: claimed.note };
       const isRoutine = Boolean(routine && kind !== "review");
       if (claimed.changes) {

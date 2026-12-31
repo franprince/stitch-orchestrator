@@ -35,15 +35,31 @@ export function batchState(db: Database, repo: string, workspace: string): Batch
   return row ? JSON.parse(row.data) : undefined;
 }
 
-export function activeProjectBatch(db: Database, repo: string) {
+export function importedBatchState(db: Database, repo: string): BatchState | undefined {
   if (!hasTable(db, "project_batch_state") || !hasTable(db, "loop_imports")) return;
   const row = db
     .query<{ data: string }, [string]>(
       "SELECT data FROM project_batch_state JOIN loop_imports USING(repo,workspace) WHERE repo=?",
     )
     .get(repo);
-  const state: BatchState | undefined = row ? JSON.parse(row.data) : undefined;
-  return state?.active;
+  return row ? JSON.parse(row.data) : undefined;
+}
+
+export function activeProjectBatch(db: Database, repo: string) {
+  return importedBatchState(db, repo)?.active;
+}
+
+// Only the worker reconciles holds, expiry and head changes. Readers must
+// never infer a free project from a timer while a write might be in flight.
+export function selectedMembers(state?: BatchState) {
+  if (state?.active) return state.active.members;
+  const solo = state?.separate?.[0];
+  if (solo) return [state?.turn?.find((m) => m.pr === solo.pr) ?? solo];
+  return state?.turn ?? [];
+}
+
+export function queueReason(members: { pr: number }[]) {
+  return "En cola. El proyecto termina primero " + members.map((m) => "#" + m.pr).join(", ") + ".";
 }
 
 // Use the same freshness window as running CI. A new head or a closed PR

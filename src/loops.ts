@@ -29,6 +29,7 @@ import { LoopCycle } from "./loop-cycle";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { hasIndividualTurn } from "./project-batch";
+import { importedBatchState, queueReason, selectedMembers } from "./project-evidence";
 import {
   clearIndependentReviews,
   dispatched,
@@ -447,8 +448,15 @@ export class Loops {
     this.cycle.recheck(repo, num, sha);
     return true;
   }
-  pendingReview(repo: string, num: number, sha: string) {
+  pendingReview(
+    repo: string,
+    num: number,
+    sha: string,
+    selected = selectedMembers(importedBatchState(this.db, repo)),
+  ) {
     const board = this.boards.get(repo)?.board;
+    if (selected.length && !selected.some((m) => m.pr === num))
+      return { queued: true, reason: queueReason(selected) };
     if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
     if (!this.routineEnabled(repo)) return "api" as const;
     const task = board.tasks.find((t) => linksPR(t, num));
@@ -480,13 +488,9 @@ export class Loops {
   // An outdated branch can be updated before its review. This is not an
   // admission, so it must never be used to review or merge.
   synchronizing(repo: string, num: number, sha: string, now = Date.now()) {
+    if (!this.cycle?.synchronizing(repo, num, sha)) return false;
     const project = this.loopPRs(repo, now);
-    return (
-      !!project &&
-      !project.wait &&
-      project.linked.has(num) &&
-      !!this.cycle?.synchronizing(repo, num, sha)
-    );
+    return !!project && !project.wait && project.linked.has(num);
   }
 
   private modes() {

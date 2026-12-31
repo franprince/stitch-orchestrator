@@ -155,8 +155,12 @@ Verified locally on 2fa32971 with Bun 1.4.5. The completed case retained the sel
 
 ## One PR or batch at a time
 
-- [x] Keep a clean GitHub review only for an identical change after a sync. Cover changed files, modes, shared files, incomplete trees, new feedback and CI (35).
-- [x] Hold one turn per project across syncs, commits and restarts. Cover release on merge, manual holds, passive waits and expiry for the orchestrator, a batch project and a new import (36).
-- [x] Update an outdated orchestrator branch before its review without granting admission (37).
+- [x] Verify that GitHub approval carries over only after a real sync with an identical change. Cover changed files, modes, shared files, incomplete trees, pending reviews, new feedback at the final check and CI (35).
+- [x] Specify selection before review and independent progress across projects.
+- [x] Verify that the worker and PC review only the selected members, including after restart or a queued recheck.
+- [x] Trace one PR and a multi-PR batch through approval, required CI and confirmed merge. Check that the next selection uses the new base while a second project advances independently.
+- [x] Verify that direct, routine and background reviews wait for an outdated orchestrator branch to sync without granting admission (37).
 
-Verified locally on 6c58f5a8 with Bun 1.4.5. Strict Biome, TypeScript, 1,761 Bun tests and 177 PC tests passed. Two tests in `tools/review-local.test.ts` need Git 2.45 and failed on the local 2.43, as they did before this change. GitHub and reviewer responses were simulated. Production rollout is separate.
+Local review of [PR #435](https://github.com/franprince/stitch-orchestrator/pull/435) at `5a5ab734` reproduced 13 failures. All 13 regression cases now pass. A restarted worker retained a PR through 46 minutes of pending CI while another project merged. The next review used the new base. The batch tests verified that a withdrawn member forces a new selection and that a complete batch holds its turn through combined CI and confirmed merge.
+
+Verified locally with Bun 1.4.5 and Git 2.98. Strict Biome, TypeScript, 1,784 Bun tests and 177 offline PC tests passed. The tests used SQLite and simulated GitHub, Stitch and reviewer responses. Production rollout is separate.

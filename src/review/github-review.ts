@@ -20,11 +20,9 @@ function codexBot(login: unknown, type: unknown) {
 // Codex posts a mutable issue comment even when no formal review is
 // submitted. Only accept the observed, versioned code_review header from
 // the GitHub App. Its receipt and its reactions do not bind a full SHA.
-function summaryDetails(
-  body: unknown,
-  head: string,
-):
+function summaryDetails(body: unknown):
   | {
+      commit?: string;
       state: "UNKNOWN" | "RUNNING" | "CLEAN" | "FINDINGS";
       completedWithoutVerdict?: boolean;
     }
@@ -35,37 +33,30 @@ function summaryDetails(
     /^<!-- codex-pull-request-review-summary -->\r?\n<!-- codex-review-state:v1 (\{[^\r\n]+\}) -->(?:\r?\n|$)/.exec(
       body,
     );
-  if (!header || !oid.test(head)) return { state: "UNKNOWN" };
+  if (!header) return { state: "UNKNOWN" };
   try {
     const code = JSON.parse(header[1]).code_review;
-    if (!code || !oid.test(code.commit_sha)) return { state: "UNKNOWN" };
-    if (code.commit_sha !== head) return;
-    if (code.status === "running") return { state: "RUNNING" };
-    if (code.status !== "completed") return { state: "UNKNOWN" };
+    const commit = code?.commit_sha;
+    if (typeof commit !== "string" || !oid.test(commit)) return { state: "UNKNOWN" };
+    if (code.status === "running") return { commit, state: "RUNNING" };
+    if (code.status !== "completed") return { commit, state: "UNKNOWN" };
     // The completed state ends the wait for the bot, but null is not a verdict.
     if (code.has_any_findings === null && code.has_unresolved_findings === null)
-      return { state: "UNKNOWN", completedWithoutVerdict: true };
+      return { commit, state: "UNKNOWN", completedWithoutVerdict: true };
     if (code.has_any_findings === false && code.has_unresolved_findings === false)
-      return { state: "CLEAN" };
-    if (code.has_any_findings === true) return { state: "FINDINGS" };
-    return { state: "UNKNOWN" };
+      return { commit, state: "CLEAN" };
+    if (code.has_any_findings === true) return { commit, state: "FINDINGS" };
+    return { commit, state: "UNKNOWN" };
   } catch {
     return { state: "UNKNOWN" };
   }
 }
 
-// A clean summary names the full commit it covers. This is only a candidate
-// for reuse. The caller must read that revision's feedback and compare both diffs.
-function reviewedCommit(body: unknown, head: string) {
-  const sha =
-    typeof body === "string"
-      ? /^<!-- codex-review-state:v1 \{.*?"commit_sha":\s*"([a-f0-9]{40})"/m.exec(body)?.[1]
-      : undefined;
-  return sha && sha !== head && codexSummary(body, sha) === "CLEAN" ? sha : undefined;
-}
-
 function codexSummary(body: unknown, head: string) {
-  return summaryDetails(body, head)?.state;
+  const summary = summaryDetails(body);
+  if (!summary) return;
+  if (!oid.test(head)) return "UNKNOWN";
+  if (!summary.commit || summary.commit === head) return summary.state;
 }
 
 function page(data: any, allowFull = false): any[] {
@@ -95,71 +86,95 @@ async function discussion(api: API, pr: number) {
   return comments;
 }
 
-export async function githubFeedback(api: API, item: Pick<Item, "pr" | "head_sha">) {
+export async function githubFeedback(
+  api: API,
+  item: Pick<Item, "pr" | "head_sha">,
+  options?: { includeEarlier: boolean },
+) {
   const path = "pulls/" + item.pr;
   const [issueComments, rawReviews] = await Promise.all([
     discussion(api, item.pr),
     api(path + "/reviews?per_page=100"),
   ]);
-  const botComments = issueComments.filter((c) => codexBot(c.user.login, c.user.type));
-  const earlier = botComments.map((c) => reviewedCommit(c.body, item.head_sha)).filter(Boolean);
-  const summaries = botComments
-    .map((c) => ({
-      id: c.id as number,
-      ...summaryDetails(c.body, item.head_sha),
-    }))
+  const summaries = issueComments
+    .filter((c) => codexBot(c.user.login, c.user.type))
+    .map((c) => ({ id: c.id as number, ...summaryDetails(c.body) }))
     .filter((c) => c.state);
-  if (summaries.length > 1) throw Error("Resúmenes de Codex ambiguos");
-  const summary = summaries[0];
-  const prior = earlier.length === 1 && !summary ? earlier[0] : undefined;
   const all = page(rawReviews);
   const requested = all.some((r) => r.state === "CHANGES_REQUESTED");
-  const reviews = all.filter(
+  // Classify both commits from the same read. A later request filtered to
+  // the older commit could silently discard new feedback on the live head.
+  const prior =
+    options?.includeEarlier &&
+    !requested &&
+    summaries.length === 1 &&
+    summaries[0].state === "CLEAN" &&
+    summaries[0].commit !== item.head_sha &&
+    !all.some((r) => r.commit_id === item.head_sha || !oid.test(r.commit_id))
+      ? summaries[0].commit
+      : undefined;
+  const relevant = all.filter(
     (r) =>
       codexBot(r.user.login, r.user.type) &&
-      r.commit_id === item.head_sha &&
-      !["PENDING", "DISMISSED"].includes(r.state),
+      (r.commit_id === item.head_sha || (prior && r.commit_id === prior)) &&
+      r.state !== "DISMISSED",
   );
-  const ids = reviews.map((r) => r.id);
-  const notes = reviews.length
-    ? page(await api(path + "/comments?per_page=100")).filter(
-        (n) =>
-          ids.includes(n.pull_request_review_id) &&
-          !n.in_reply_to_id &&
-          codexBot(n.user.login, n.user.type),
-      )
+  const inline = relevant.some((r) => r.state !== "PENDING")
+    ? page(await api(path + "/comments?per_page=100"))
     : [];
-  if (notes.some((n) => n.commit_id !== item.head_sha || !n.path || !n.body?.trim()))
-    throw Error("Comentario de Codex sin evidencia verificable");
-  const digest = createHash("sha256")
-    .update(
-      JSON.stringify([
-        summary && { id: summary.id, state: summary.state },
-        reviews.map((r) => [r.id, r.state, r.body, r.submitted_at]),
-        notes.map((n) => [n.id, n.path, n.body, n.updated_at]),
-      ]),
-    )
-    .digest("hex");
-  // COMMENTED is not approval. Forward all inline findings, independently
-  // of severity icons or Markdown, to the validator for the same revision.
-  function classify(): "pending" | "block" | "ok" | "uncertain" | undefined {
-    if (summary?.state === "RUNNING") return "pending";
-    if (notes.length) return "block";
-    // The summary may arrive just before the inline comments.
-    if (summary?.state === "FINDINGS") return "pending";
-    if (summary?.state === "UNKNOWN" || reviews.some((r) => r.state !== "APPROVED"))
-      return "uncertain";
-    if (summary?.state === "CLEAN" || reviews.length) return "ok";
+
+  function at(head: string) {
+    const matches = summaries.filter((c) => !c.commit || c.commit === head);
+    if (matches.length > 1) throw Error("Resúmenes de Codex ambiguos");
+    const summary = matches[0];
+    const reviews = relevant.filter((r) => r.commit_id === head);
+    const ids = reviews.map((r) => r.id);
+    const notes = inline.filter(
+      (n) =>
+        ids.includes(n.pull_request_review_id) &&
+        !n.in_reply_to_id &&
+        codexBot(n.user.login, n.user.type),
+    );
+    if (notes.some((n) => n.commit_id !== head || !n.path || !n.body?.trim()))
+      throw Error("Comentario de Codex sin evidencia verificable");
+    const digest = createHash("sha256")
+      .update(
+        JSON.stringify([
+          summary && { id: summary.id, state: summary.state },
+          reviews.map((r) => [r.id, r.state, r.body, r.submitted_at]),
+          notes.map((n) => [n.id, n.path, n.body, n.updated_at]),
+        ]),
+      )
+      .digest("hex");
+    // COMMENTED is not approval. Forward all inline findings, independently
+    // of severity icons or Markdown, to the validator for the same revision.
+    const running = summary?.state === "RUNNING" || reviews.some((r) => r.state === "PENDING");
+    function classify(): "pending" | "block" | "ok" | "uncertain" | undefined {
+      if (running) return "pending";
+      if (notes.length) return "block";
+      // The summary may arrive just before the inline comments.
+      if (summary?.state === "FINDINGS") return "pending";
+      if (summary?.state === "UNKNOWN" || reviews.some((r) => r.state !== "APPROVED"))
+        return "uncertain";
+      if (summary?.state === "CLEAN" || reviews.length) return "ok";
+    }
+    return {
+      requested,
+      ...(running ? { running: true } : {}),
+      summary,
+      digest,
+      ids,
+      comments: notes.map((n) => n.id as number),
+      path: String(notes[0]?.path ?? ""),
+      verdict: classify(),
+    };
   }
+  const previous = prior && at(prior);
   return {
-    requested,
-    summary,
-    ...(prior ? { earlier: prior } : {}),
-    digest,
-    ids,
-    comments: notes.map((n) => n.id as number),
-    path: String(notes[0]?.path ?? ""),
-    verdict: classify(),
+    ...at(item.head_sha),
+    ...(previous && previous.verdict === "ok"
+      ? { earlier: { reviewed: prior, digest: previous.digest } }
+      : {}),
   };
 }
 

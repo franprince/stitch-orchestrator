@@ -115,7 +115,7 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 
 ## Batch progress with a waiting Loop review
 
-32. A confirmed CI failure on a single original PR that lacks current Loop admission keeps its retry reserved. Other PRs in that project may refresh stale approvals at the existing rate and proceed once approved. Preserve the one-active-batch limit, explicit requests, review and CI gates and integration PR locks.
+32. A confirmed CI failure on an original PR keeps its retry reserved. Recheck Loop admission for that PR. Other PRs in the project wait for the [current selection](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time) to finish or be safely released. Other projects remain eligible.
 33. An automatic recovery queued for an exact PR head may obtain Loop admission on current develop. Only the worker may replace that attempt. A verified file-specific repair can return to the original task once per head, without closure or merge. Reserve one Stitch slot per request, at most one per project per poll. Operator holds stay reserved. For new automatic tasks, the shared planner applies [criterion 19](../2026-12-25-batch-planner/spec.md#automatic-task-starts) independently of integration group size. Only a legacy batch writer without the shared planner caps starts at one batch. Each distinct linked open PR to `develop` and each unfinished task without such a PR uses one place in that batch.
 34. A newer attempt for one sibling in a split recovery must not invalidate a different queued PR. Recheck the full parent snapshot and reject newer attempts or manual requests on the PR under review.
 
@@ -128,7 +128,7 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 36. After a multi-source review times out before integration, let each eligible unchanged source obtain its own Loop decision and return to normal planning once. Never release a sibling, repeat a timed-out head, override an operator or reuse a stale decision.
 37. When the submission itself trips the credential screen or touches a protected template, request a safe reduction from the exact linked Stitch task once. No screened content, path or value may enter a request. A concurrent change on develop alone cannot justify a repair. Keep incomplete evidence, stale tasks, operator holds and uncertain deliveries blocked.
 38. An open source stranded by a superseded integration can rejoin planning after fresh Loop approval if the old integration is still owned, untouched, conflicting and has no successor for that source. Never close or edit the integration through this path.
-39. Keep grouped integration. Serial approvals on the same live base may feed one compatible batch. A batch owns one turn through review, repair and CI.
+39. Select compatible PRs together before their first review. Review the selected members on the same live base. The batch holds one project turn through review, repair, CI and merge confirmation.
 40. For a single live suggestion owner without a PR, allow a single progress request to the original task after a day without updates or after a failure with no available review. Keep capacity reserved for active tasks. No duplicate task, repeated message, implied completion, automatic cancellation or extra model spend.
 
 ## Agent decisions for pending suggestions

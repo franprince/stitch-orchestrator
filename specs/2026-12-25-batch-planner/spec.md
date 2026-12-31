@@ -4,7 +4,7 @@ Status — Done
 
 ## One planner for all projects
 
-**Always work on the maximum possible number of distinct projects at once.** The default target is four concurrent PR operations. A project with a runnable review or correction can take a turn before it has an approved integration PR. Each project has at most one writer. One independent read-only PR review can use a turn beside a confirmed Stitch task.
+**Always work on the maximum possible number of distinct projects at once.** The default target is four concurrent PR operations. A project with a runnable review or correction can take a turn before it has an approved integration PR. Each project has at most one writer. One independent read-only PR review can use a turn beside a confirmed Stitch task. Follow the [per-project sequence](#one-pr-or-batch-at-a-time) for each PR or batch.
 
 The worker and PC use persisted imports and a shared admission transaction. Review, grouping and protected integration remain separate capabilities. A completion on the PC wakes the worker. During a temporary claim the project holds capacity until it yields or records a durable result. A restart reconciles outstanding claims against receipts before admitting a peer.
 
@@ -30,13 +30,13 @@ Include task selection and execution, scope checks, PR review, second opinions, 
 6. Preserve the existing candidate inspection guarantees and deployment boundaries through the registry migration. Verify candidate validation and bounded concurrency independently of the new cross-project scenarios. Keep local checks distinct from production rollout.
 7. Preserve each claim at its original scope through restarts. Active CI, project pauses and unconfirmed dispatches retain their protections. An operator hold on a source PR follows that PR across head changes and leaves unrelated work eligible. See [criterion 18](#holds-and-individual-selections) for revision-specific decisions. A safety hold can prevent a write without implying that work is running.
 8. Let independent work proceed when an interrupted Astra resolution is parked by the machine or a split timeout has already retried its approved siblings. Allow one verified branch repair request for the rejected source without approving the old head or retrying the session.
-9. Recheck Loop admission for a new revision queued after a manual parent. If an isolated interrupted Astra replacement or an approved original awaiting a base refresh only lacks admission, consider unrelated candidates during that turn. Preserve manual priority, exact head and base checks, integration guards, scope, CI and slot limits.
+9. Recheck Loop admission for a new revision queued after a manual parent. If an isolated interrupted Astra replacement or an approved original awaiting a base refresh only lacks admission, consider unrelated candidates only after the current selection yields. Preserve manual priority, exact head and base checks, integration guards, scope, CI and slot limits.
 10. When a queued replacement yields for Loop, check older admitted single-source original-PR recoveries before ordinary work. Keep each eligible replacement isolated and verify the exact branch, head, base and parent again. Unconfirmed dispatches and pending CI remain guarded.
 
 ### Global project scheduling
 
 11. Use one admission decision for all project paths. Before starting work, reconcile confirmed activity and outstanding claims. Fill the remaining `parallelBatches` capacity with as many distinct runnable PR operations as the combined limits allow. Task selection, execution, reviews without a PR and deployment monitoring retain project ownership without spending a PR turn. Independent timers and PC workers must respect the same decision.
-12. Determine the next permitted action per project. Missing integration approval can make a review runnable. A confirmed defect can make an authorized repair runnable. A pending PR, old approval, blocked task or manual decision alone cannot justify a start. When a wait binds only one PR, consider independent work in that project. When it binds the project, immediately try another project.
+12. Determine the next permitted action per project. Missing integration approval can make a review runnable. A confirmed defect can make an authorized repair runnable. A pending PR, old approval, blocked task or manual decision alone cannot justify a start. When a wait releases the selection under [criterion 36](#one-pr-or-batch-at-a-time), consider the next eligible PR in that project. When it binds the project, immediately try another project.
 13. Respect existing manual priority, fair rotation, pauses, provider budgets, task limits, CI capacity and repository-specific restrictions. Rotate among equally ready projects across restarts. Neither the largest PR queue nor a preferred execution path may monopolize admission. A limit that applies only to one action cannot stop unrelated work. Keep existing accounting for provider calls, task capacity, rolling session quotas and uncertain sends. A project turn alone does not debit a model request or an integration session.
 14. Claim the project and the applicable capacity together before dispatch. Revalidate both at execution, including PC pickup. Count an independent PC review beside a task as one PR turn. Reconcile overlapping polls, already running tasks, restarts and uncertain sends before allowing conflicting work. Reserve capacity for unresolved PR dispatches separately from confirmed running work. If the limit falls below current use, let existing work drain and prevent new PR starts until capacity returns.
 15. Refill immediately when a project finishes, yields or cannot start. Reconsider the complete registry on new work, review results, CI completion, resume and changes in available capacity. Never wait for a slower peer or an idle polling interval when another project can progress. A queued offer or passive wait releases execution capacity while retaining any required PR or repository lock.
@@ -97,7 +97,7 @@ Three projects held four unchanged sources after their selections failed to publ
 
 ### Holds and individual selections
 
-18. For a manual decision or passive wait, release only the affected individual selection so another eligible PR can take the turn. This grants no write. Preserve live groups, active CI, dispatched reviews, unconfirmed writes, project pauses and any independent reservations. Apply the following rules across restarts.
+18. For a manual decision or a wait that releases the selection under [criterion 36](#one-pr-or-batch-at-a-time), release only the affected individual selection so another eligible PR can take the turn. This grants no write. Preserve live groups, active CI, dispatched reviews, unconfirmed writes, project pauses and any independent reservations. Apply the following rules across restarts.
 
 | Blocker                             | Scope                                                      | When the source can return                                                     |
 | ----------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------ |
@@ -117,9 +117,9 @@ With a batch size of four and the default threshold, nine open sources allow an 
 
 ## Finishing approved PRs
 
-20. In every imported project, give the oldest approved current head the next available inspection before routine rotation. A new approval, a successful GitHub check rollup for that head or an expired synchronization wait can each prompt one revisit. Preserve explicit requests, expiring evidence, active work, collection deadlines and fair project rotation. A scheduling hint never grants admission or proves CI.
-21. A passive wait for permission to synchronize yields the individual turn until the next eligible time. Keep accepted updates, ambiguous writes, active CI and live review reservations safe. Recheck the exact task, head, base, feedback and required jobs before integration. Never transfer approval to a different revision, except as allowed by [criterion 35](#clean-reviews-after-a-develop-sync).
-22. Finish a verified individual handoff before starting unrelated reviews. Avoid redundant inspection when a single selection is ready. Keep compatible groups and independent approvals available when grouping is allowed.
+20. When choosing the next PR or revisiting selected members, give the oldest approved current head the next available inspection before routine rotation. A new approval, a successful GitHub check rollup for that head or an expired synchronization wait can each prompt one revisit. Preserve explicit requests, expiring evidence, active work, collection deadlines and fair project rotation. A scheduling hint never grants admission or proves CI.
+21. Keep the current selection during a branch synchronization and its cooldown. Keep accepted updates, ambiguous writes, active CI and live review reservations safe. Recheck the exact task, head, base, feedback and required jobs before integration. Never transfer approval to a different revision, except as allowed by [criterion 35](#clean-reviews-after-a-develop-sync).
+22. Finish the selected PR or batch before starting unrelated reviews. Keep existing approvals for later revalidation.
 
 23. An in-place review summary on an older issue comment must wake a waiting PR, including when at least ten newer comments follow it. Match the bot and current head in all projects. Keep the independent final REST check. Incomplete, ambiguous or inconsistent evidence must never authorize a merge.
 
@@ -128,7 +128,7 @@ With a batch size of four and the default threshold, nine open sources allow an 
 ## Individual review and grouped line limits
 
 25. Apply the 2500-line budget to selections and integration results with more than one source PR. Count additions and deletions. A single 2534-line change can reach review and integration. Keep the 299-file source limit, complete patch and scope checks, technical byte budgets, required CI and inspection for large production backend changes. Reject missing or invalid counts.
-26. Isolate a change over 1250 lines or 30 files in either selection order. Keep the configured individual delay and the Opus integration rule. Once Loop has verified approval, skip its five-minute search for a partner that cannot be selected. Report the actual reason for waiting. Never request a smaller individual patch just to fit the group budget.
+26. Isolate a change over 1250 lines or 30 files in either selection order. Keep the configured individual delay and the Opus integration rule. Skip the five-minute search for a partner that cannot be selected. Report the actual reason for waiting. Never request a smaller individual patch just to fit the group budget.
 
 ## Protected paths and change risk
 
@@ -137,16 +137,16 @@ With a batch size of four and the default threshold, nine open sources allow an 
 
 ## Finishing after develop advances
 
-29. In every verified project, a new develop tip gives an approved open head one more inspection in creation order. A PC offer for a superseded base must also be reconsidered without waiting for its lease to expire. Preserve live ownership, explicit requests, manual holds and fair rotation. A branch name, the base recorded on a PR and an old vote cannot establish the current tip or authorize integration.
-30. When revalidating an approval or a selected PR after synchronization, let a newly queued PC review reach the reviewer before starting unrelated repairs in that pass. Continue checking independent PRs. A passive wait, an existing unclaimed offer or a failed request cannot reserve the project. Finish a verified handoff before unrelated work. Retain exact head, base, task, review, scope and CI checks.
+29. In every verified project, a new develop tip gives an approved selected head one more inspection in creation order. A selected member’s PC offer for a superseded base must also be reconsidered without waiting for its lease to expire. Preserve live ownership, explicit requests, manual holds and fair rotation. A branch name, the base recorded on a PR and an old vote cannot establish the current tip or authorize integration.
+30. When a selected PR needs another review after synchronization, let its PC review proceed before unrelated repairs. A queued offer holds the selection without using global execution capacity. Retain exact head, base, task, review, scope and CI checks.
 
 ## Loop discovery and project turns
 
-31. With four turns and one CI running, three slow Loop inspections of linked PRs must leave all three other turns available to PC reviews, including reviews in those same projects. Scans, receipt reads and queued offers consume no PR capacity. Recheck project ownership, freshness and the current limit before dispatch. A losing worker must leave no unconfirmed send. A fifth project waits until capacity returns. Keep local worker serialization, independent task limits and durable review, integration and CI ownership.
+31. With four turns and one CI running, three slow Loop inspections of linked PRs must leave all three other turns available to PC reviews, including reviews in those same projects. Scans, receipt reads and queued offers consume no PR capacity. Recheck project ownership, selected PR membership, freshness and the current limit before dispatch. A losing worker must leave no unconfirmed send. A fifth project waits until capacity returns. Keep local worker serialization, independent task limits and durable review, integration and CI ownership.
 
 ## Expired PC offers
 
-32. If the PC reconnects after the offer deadline, revisit expired unclaimed reviews in creation order even when develop has not moved or its optional hint is unavailable. Give a head one priority visit on expiry per observed tip. Repeated renewals alone must not monopolize the project. No change to the five-minute offer lease, claim transaction, CI or approval requirements.
+32. If the PC reconnects after the offer deadline, revisit eligible expired reviews for the current selection in creation order even when develop has not moved or its optional hint is unavailable. Give a head one priority visit on expiry per observed tip. Repeated renewals alone must not monopolize the project. No change to the five-minute offer lease, claim transaction, CI or approval requirements.
 
 33. After a failed queue pickup, the PC reviewer must poll again after 15 seconds, including when a worker rollout briefly leaves zero or two workers. Require exactly one worker before claiming. Keep the five-minute pause for sign-in failures and held or unconfirmed results, even if another review finishes later in the same cycle. Preserve the offer deadline and never repeat a claimed inference.
 
@@ -160,5 +160,14 @@ With a batch size of four and the default threshold, nine open sources allow an 
 
 ## One PR or batch at a time
 
-36. In each imported project, finish one PR or batch before reviewing another. The first PR with a review in progress, a recorded offer or an approval takes the turn. With grouping enabled, others can join only until the batch size is reached or a selection is made. Keep the turn through a `develop` sync, a new commit, CI and restarts. Give it up when the PR merges or closes, conflicts, returns to draft, needs a person, a correction or an unrelated wait, or after 45 minutes on one commit. Explicit rechecks still run. Different projects continue in parallel and Stitch can still work on tasks. This narrows criteria 13, 18, 21, 22 and 30 within one project.
+36. **Each project picks one PR or one compatible batch, reviews it, runs the required CI, and confirms the merge into `develop` before picking the next.** Different projects advance in parallel within the configured limits. A merge moves the base, so reviewing the next PR early can waste a review.
+    - **Pick.** Read candidate metadata and changed paths concurrently to check eligibility and compatibility. Record the selected PR numbers and heads before offering or starting the first review. A batch counts as one selection. Once review starts, keep its membership fixed.
+    - **Review.** Review only the selected changes against the current base. Apply the same rule to background reviews, retries and PC pickup. A recheck of another PR can take priority at the next selection. Always collect results for work already dispatched.
+    - **Run CI.** After approval, verify the required jobs for the selected head or combined candidate on the current base. Keep the selection through queued and running checks, retries and restarts. A free execution slot can serve another project.
+    - **Merge.** Revalidate the inputs and approvals before merging. If a head or base changes, revalidate the selected work and repeat the required reviews and CI. Reconcile an uncertain merge before selecting again. After confirmation, read the new `develop` tip for the next selection.
+
+    **Acceptance scenario.** Project A selects #8 and #9 as a batch. While either review or the combined CI is pending, A must leave #10 queued, even after a restart or an earlier PC offer. Project B can review, test and merge #3 during that wait. Once A confirms the batch merge, it can select #10 against the updated base. Repeat with a batch size of one and check that #9 waits for #8.
+
+    Release a selection if it closes, conflicts, returns to draft, needs a person or correction, enters an unrelated wait, or stalls for 45 minutes on one commit. Preserve live reviews, CI and unresolved writes until reconciled. Give the next eligible candidate a turn before retrying an expired head. Independent Stitch tasks keep their existing limits.
+
 37. In the orchestrator, update an outdated branch before its Loop review, so one review covers the commit that will merge. The request names the exact head, expires after 15 minutes and never authorizes a review, an approval or a merge. The five-minute limit between updates keeps the turn. Blocked PRs skip this step so their findings are handled first.

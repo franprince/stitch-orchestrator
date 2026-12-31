@@ -78,6 +78,7 @@ export class LoopReview {
       recovery,
       priorRegression,
       reviewOnly,
+      collectOnly,
       claimRefresh,
       group,
       access = publicationAccess(repo, this.config.writer),
@@ -87,6 +88,7 @@ export class LoopReview {
       recovery?: string;
       priorRegression?: Regression;
       reviewOnly?: boolean;
+      collectOnly?: boolean;
       group?: ProjectBatch;
       access?: ReturnType<typeof publicationAccess>;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
@@ -123,6 +125,7 @@ export class LoopReview {
     const { protectedPR } = access;
     const handoff = access.handoff && !group?.integrating;
     const routine = row?.state === "OPEN" && reviewer.queued;
+    if (collectOnly && !routine) return hold("Esperando el resultado de la revisión.");
     if (reviewOnly && (!reviewer.background || !routine || admissionOnly || recovery || inactive))
       return hold("Esperando el turno del proyecto.");
     if (!routine && !reviewer.background) {
@@ -392,7 +395,7 @@ export class LoopReview {
         changedWorkflow = additions[0].sha;
       return earlierBase(ancestry, target);
     };
-    if (feedback.summary?.state === "RUNNING" || reviewStatus(row).pending)
+    if (feedback.running || reviewStatus(row).pending)
       return retain("Esperando la revisión de GitHub.");
     if (feedback.summary?.state === "UNKNOWN")
       return feedback.summary.completedWithoutVerdict
@@ -480,18 +483,17 @@ export class LoopReview {
     // neither approval nor any other write.
     if (
       protectedPR &&
-      target !== base &&
-      routine &&
+      !collectOnly &&
+      (target !== base || proposal.behind) &&
       !blocked &&
       !inactive &&
-      !reviewOnly &&
       !admissionOnly &&
       !repairOnly &&
       row.scope?.status === "ok"
     )
       return {
         ...retain("Se actualizará la rama con develop antes de revisarla."),
-        synchronize: true,
+        synchronize: !reviewOnly,
       };
     const assessment = {
       task,
@@ -533,6 +535,7 @@ export class LoopReview {
         createdAt: row.createdAt,
         identity: reviewIdentity(board, t),
         pcOnly: reviewOnly,
+        collectOnly,
         repo,
         item,
         base,
@@ -566,7 +569,7 @@ export class LoopReview {
       });
       // A parallel review can only produce an offer or collect a receipt.
       // The exclusive pass must independently verify it before any effect.
-      if (reviewOnly)
+      if (reviewOnly || collectOnly)
         return { ...hold(result.note), queued: result.queued, pending: result.pending };
       if (!result.vote) {
         if (!result.verifiedWait || !priorRegression || !group)
@@ -921,6 +924,7 @@ export class LoopReview {
       activeCI = true;
       return "blocked";
     });
+    if (activeCI && ci === "blocked") group?.reconcile(num, sha);
     if (ci === "blocked")
       return (activeCI ? retain : hold)(
         billing
@@ -959,6 +963,7 @@ export class LoopReview {
       return String(response.sha);
     });
     if (receipt.state === "deferred") return hold(receipt.note);
+    if (receipt.state === "unknown") group?.reconcile(num, sha);
     return receipt.state === "sent"
       ? { action: "merged", note: "Merge confirmado. Sincronizando con Stitch." }
       : retain("Merge por confirmar.");

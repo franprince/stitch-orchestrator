@@ -151,6 +151,7 @@ export async function claimCodex(
               row.created,
               settings.projects?.[repo]?.reviewer === "codex" ? identity : undefined,
               row.kind,
+              candidate.sha,
             ) ||
             !ready(repo, row.kind, settings) ||
             !role ||

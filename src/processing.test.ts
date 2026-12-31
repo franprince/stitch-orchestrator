@@ -2286,9 +2286,7 @@ test("the final writer yields on CI failure but keeps running checks and uncerta
     ]);
     panel.protectedReviews.advance = async () => outcome;
     await panel.advanceLoopPRs(now);
-    expect(batchState(db, ownRepo, "w")?.separate).toEqual(
-      outcome === "ci_failed" || outcome === "review_pending" ? [] : [first],
-    );
+    expect(batchState(db, ownRepo, "w")?.separate).toEqual(outcome === "ci_failed" ? [] : [first]);
   }
 });
 
@@ -2454,4 +2452,40 @@ test("a requested sync reaches the protected writer without a scope check or an 
   expect(prBlocks(worker.q.db, ownRepo).get("25:" + sha(25))?.retainTurn).toBeTrue();
   await panel.advanceLoopPRs(now + 60000);
   expect(calls).toHaveLength(2);
+});
+
+test("an idle sync scan keeps admission lookups bounded as closed PRs accumulate", async () => {
+  const { panel, worker } = await linkedPRs([24]);
+  registeredProject(worker.q.db, ownRepo);
+  const db = worker.q.db;
+  for (let n = 100; n < 400; n++) {
+    db.run(
+      "INSERT INTO metrics SELECT repo,?,json_set(data,'$.state','CLOSED','$.num',?) FROM metrics WHERE num=24 AND repo=?",
+      [n, n, ownRepo],
+    );
+  }
+  const loops = panel.loops!;
+  let reads = 0;
+  loops.automaticPRs = () => {
+    reads++;
+    return new Set();
+  };
+  await panel.advanceLoopPRs();
+  expect(reads).toBeLessThanOrEqual(2);
+});
+
+test("the PR view names the saved selection even before a sibling receives a visit", async () => {
+  const { panel, worker } = await linkedPRs([24, 25, 26]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  ensureBatchState(db);
+  const turn = [24, 25].map((pr) => ({ pr, sha: sha(pr), since: Date.now() }));
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    ownRepo,
+    "w",
+    JSON.stringify({ turn, locked: true }),
+  ]);
+  const waiting = panel.prDetail(ownRepo, 26)?.pr;
+  expect(waiting?.processing?.reason).toContain("#24, #25");
+  expect(waiting?.processing?.status).toBe("eligible");
 });
