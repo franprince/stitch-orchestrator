@@ -44,6 +44,41 @@ function makeSummary(sha: string, status: "running" | "completed" = "completed")
   };
 }
 
+async function withRoutineEnv<T>(repos: readonly Repo[], fn: () => Promise<T>): Promise<T> {
+  const saved = new Map<string, string | undefined>();
+  for (const repo of repos) {
+    const prefix = `${repo.toUpperCase().replaceAll("-", "_")}_ROUTINE_`;
+    for (const suffix of ["ID", "TOKEN"] as const) {
+      const key = prefix + suffix;
+      if (!saved.has(key)) saved.set(key, process.env[key]);
+      process.env[key] = suffix === "ID" ? "trig_test" : "tok";
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+async function withRoutineFetch<T>(
+  repos: readonly Repo[],
+  handler: typeof fetch,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return withRoutineEnv(repos, async () => {
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(handler);
+    try {
+      return await fn();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+}
+
 test("15-PR batch dispatches across concurrency slots without chunk barriers and makes zero post-prefetch GitHub re-fetches", async () => {
   const repo: Repo = "nihongo-renshuu";
   const N = 15;
@@ -118,14 +153,14 @@ test("15-PR batch dispatches across concurrency slots without chunk barriers and
     return Response.json({ claude_code_session_id: `session_pr_${payload.pr}` });
   }) as unknown as typeof fetch;
 
-  const res = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-  });
+  const res = await withRoutineFetch([repo], request, () =>
+    runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent,
+      client: () => api,
+    }),
+  );
 
   expect(res.ok).toBeTrue();
   // Later PRs (> maxConcurrent) started while PR #1 was still pending (no chunk barrier).
@@ -170,17 +205,17 @@ test("concurrent active reviews across all repositories never exceed configured 
     return Response.json({ claude_code_session_id: `session_${payload.pr}` });
   }) as unknown as typeof fetch;
 
-  const res = await runBatchReviewCycle({
-    q,
-    repos,
-    maxConcurrent,
-    client: (r) => async (path) => {
-      if (path.startsWith("pulls?state=open")) return pullsByRepo[r];
-      return [];
-    },
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-  });
+  const res = await withRoutineFetch(repos, request, () =>
+    runBatchReviewCycle({
+      q,
+      repos,
+      maxConcurrent,
+      client: (r) => async (path) => {
+        if (path.startsWith("pulls?state=open")) return pullsByRepo[r];
+        return [];
+      },
+    }),
+  );
 
   expect(res.ok).toBeTrue();
   expect(res.dispatched).toHaveLength(maxConcurrent);
@@ -212,8 +247,7 @@ test("consecutive cycles against unchanged repositories reuse conditional ETag 3
   }) as unknown as typeof fetch;
 
   const q = new Queue();
-  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(mockFetch);
-  try {
+  await withRoutineFetch([repo], mockFetch, async () => {
     const client = (r: Repo) => github(r, 5000);
 
     await runBatchReviewCycle({
@@ -221,20 +255,14 @@ test("consecutive cycles against unchanged repositories reuse conditional ETag 3
       repos: [repo],
       maxConcurrent: 2,
       client,
-      credentials: () => ({ id: "trig_test", token: "tok" }),
-      request: mockFetch,
     });
     await runBatchReviewCycle({
       q,
       repos: [repo],
       maxConcurrent: 2,
       client,
-      credentials: () => ({ id: "trig_test", token: "tok" }),
-      request: mockFetch,
     });
-  } finally {
-    fetchSpy.mockRestore();
-  }
+  });
 
   expect(fullDownloads).toBe(1);
   expect(ifNoneMatchHeaders).toEqual([null, '"pulls-v1"']);
@@ -262,55 +290,51 @@ test("Codex summary or review never closes a running Claude session or frees its
     return Response.json({ claude_code_session_id: `session_${payload.pr}` });
   }) as unknown as typeof fetch;
 
-  // Cycle 1: concurrency 1 dispatches PR #1's Claude session only.
-  const c1 = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 1,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-  });
-  expect(c1.dispatched.map((d) => d.num)).toEqual([1]);
-  expect(q.inFlightCount()).toBe(1);
+  await withRoutineFetch([repo], request, async () => {
+    // Cycle 1: concurrency 1 dispatches PR #1's Claude session only.
+    const c1 = await runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 1,
+      client: () => api,
+    });
+    expect(c1.dispatched.map((d) => d.num)).toEqual([1]);
+    expect(q.inFlightCount()).toBe(1);
 
-  // Cycle 2: a completed Codex summary and APPROVED review matching PR #1's exact commit SHA
-  // are from a different reviewer and MUST NOT mark the running Claude session done or dispatch PR #2.
-  pr1Summary = makeSummary(sha1, "completed");
-  pr1Reviews = [
-    {
-      id: 700,
-      commit_id: sha1,
-      user: bot,
-      author_association: "NONE",
-      state: "APPROVED",
-    },
-  ];
-  const c2 = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 1,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-  });
-  expect(c2.completed).toHaveLength(0);
-  expect(c2.dispatched).toHaveLength(0);
-  expect(q.inFlightCount()).toBe(1);
-  expect(q.list().find((j) => j.num === 1)?.state).toBe("running");
+    // Cycle 2: a completed Codex summary and APPROVED review matching PR #1's exact commit SHA
+    // are from a different reviewer and MUST NOT mark the running Claude session done or dispatch PR #2.
+    pr1Summary = makeSummary(sha1, "completed");
+    pr1Reviews = [
+      {
+        id: 700,
+        commit_id: sha1,
+        user: bot,
+        author_association: "NONE",
+        state: "APPROVED",
+      },
+    ];
+    const c2 = await runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 1,
+      client: () => api,
+    });
+    expect(c2.completed).toHaveLength(0);
+    expect(c2.dispatched).toHaveLength(0);
+    expect(q.inFlightCount()).toBe(1);
+    expect(q.list().find((j) => j.num === 1)?.state).toBe("running");
 
-  // Manual completion (--done) releases the slot so Cycle 3 dispatches PR #2.
-  q.finish(repo, 1, sha1, "done");
-  expect(q.inFlightCount()).toBe(0);
-  const c3 = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 1,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
+    // Manual completion (--done) releases the slot so Cycle 3 dispatches PR #2.
+    q.finish(repo, 1, sha1, "done");
+    expect(q.inFlightCount()).toBe(0);
+    const c3 = await runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 1,
+      client: () => api,
+    });
+    expect(c3.dispatched.map((d) => d.num)).toEqual([2]);
   });
-  expect(c3.dispatched.map((d) => d.num)).toEqual([2]);
 });
 
 test("draft, closed, and force-pushed PRs in the cycle snapshot are never dispatched", async () => {
@@ -343,14 +367,14 @@ test("draft, closed, and force-pushed PRs in the cycle snapshot are never dispat
     return Response.json({ claude_code_session_id: `session_${payload.pr}` });
   }) as unknown as typeof fetch;
 
-  const res = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 5,
-    client: () => async (path) => (path.startsWith("pulls?state=open") ? currentPulls : []),
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-  });
+  const res = await withRoutineFetch([repo], request, () =>
+    runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 5,
+      client: () => async (path) => (path.startsWith("pulls?state=open") ? currentPulls : []),
+    }),
+  );
 
   // Old force-pushed SHA, draft PR #2, and closed PR #3 must never be dispatched.
   expect(dispatched.some((d) => d.head_sha === oldSha)).toBeFalse();
@@ -386,21 +410,15 @@ test("stalled repository lookup aborts after configured timeout rather than hang
   }) as unknown as typeof fetch;
 
   const start = Date.now();
-  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(mockFetch);
-  let res: Awaited<ReturnType<typeof runBatchReviewCycle>>;
-  try {
-    res = await runBatchReviewCycle({
+  const res = await withRoutineFetch([slowRepo, fastRepo], mockFetch, () =>
+    runBatchReviewCycle({
       q,
       repos: [slowRepo, fastRepo],
       maxConcurrent: 2,
       timeoutMs: 60,
       client: (r) => github(r, 60),
-      credentials: () => ({ id: "trig_test", token: "tok" }),
-      request: mockFetch,
-    });
-  } finally {
-    fetchSpy.mockRestore();
-  }
+    }),
+  );
   const elapsed = Date.now() - start;
 
   expect(elapsed).toBeLessThan(1500);
@@ -425,30 +443,33 @@ test("ambiguous dispatch timeout prevents automatic duplicate retries and preser
   const api: API = async (path) => (path.startsWith("pulls?state=open") ? [pull] : []);
 
   // Cycle 1: dispatch times out ambiguously -> job transitions to unknown.
-  const c1 = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 2,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request: timeoutRequest,
-  });
+  const c1 = await withRoutineFetch([repo], timeoutRequest, () =>
+    runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 2,
+      client: () => api,
+    }),
+  );
   expect(fireCalls).toBe(1);
   expect(c1.dispatched).toHaveLength(0);
   expect(q.list()[0].state).toBe("unknown");
 
   // Cycle 2: even with a healthy routine endpoint, unknown job is NOT retried automatically.
-  const c2 = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 2,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request: (async () => {
+  const c2 = await withRoutineFetch(
+    [repo],
+    (async () => {
       fireCalls++;
       return Response.json({ claude_code_session_id: "session_dup" });
     }) as unknown as typeof fetch,
-  });
+    () =>
+      runBatchReviewCycle({
+        q,
+        repos: [repo],
+        maxConcurrent: 2,
+        client: () => api,
+      }),
+  );
   expect(fireCalls).toBe(1);
   expect(c2.dispatched).toHaveLength(0);
   expect(q.list()[0].state).toBe("unknown");
@@ -477,16 +498,19 @@ test("main serve (inspect) stays read-only and never dispatches reviews, while c
     },
     runCycle: async (opts) => {
       cycleCalls++;
-      return runBatchReviewCycle({
-        ...opts,
-        client: () => async (path) =>
-          path.startsWith("pulls?state=open") ? [makePull(repo, 42, sha)] : [],
-        credentials: () => ({ id: "trig_test", token: "tok" }),
-        request: (async () => {
+      return withRoutineFetch(
+        [repo],
+        (async () => {
           dispatchCalls++;
           return Response.json({ claude_code_session_id: "session_42" });
         }) as unknown as typeof fetch,
-      });
+        () =>
+          runBatchReviewCycle({
+            ...opts,
+            client: () => async (path) =>
+              path.startsWith("pulls?state=open") ? [makePull(repo, 42, sha)] : [],
+          }),
+      );
     },
     serve: (opts) => {
       handler = opts.fetch;
@@ -521,16 +545,19 @@ test("main serve (inspect) stays read-only and never dispatches reviews, while c
     repos: [repo],
     runCycle: async (opts) => {
       cycleCalls++;
-      return runBatchReviewCycle({
-        ...opts,
-        client: () => async (path) =>
-          path.startsWith("pulls?state=open") ? [makePull(repo, 42, sha)] : [],
-        credentials: () => ({ id: "trig_test", token: "tok" }),
-        request: (async () => {
+      return withRoutineFetch(
+        [repo],
+        (async () => {
           dispatchCalls++;
           return Response.json({ claude_code_session_id: "session_42" });
         }) as unknown as typeof fetch,
-      });
+        () =>
+          runBatchReviewCycle({
+            ...opts,
+            client: () => async (path) =>
+              path.startsWith("pulls?state=open") ? [makePull(repo, 42, sha)] : [],
+          }),
+      );
     },
   });
   expect(cycleCalls).toBe(1);
@@ -572,14 +599,14 @@ test("paused project, global pause, and mid-cycle pause never receive Claude dis
     return Response.json({ claude_code_session_id: `session_${payload.pr}` });
   }) as unknown as typeof fetch;
 
-  const res = await runBatchReviewCycle({
-    q,
-    repos,
-    maxConcurrent: 1,
-    client: (r) => async (path) => (path.startsWith("pulls?state=open") ? pullsByRepo[r] : []),
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-  });
+  const res = await withRoutineFetch(repos, request, () =>
+    runBatchReviewCycle({
+      q,
+      repos,
+      maxConcurrent: 1,
+      client: (r) => async (path) => (path.startsWith("pulls?state=open") ? pullsByRepo[r] : []),
+    }),
+  );
 
   expect(res.ok).toBeTrue();
   expect(dispatched).toEqual([{ repo: fullName(activeRepo), pr: 2 }]);
@@ -605,14 +632,14 @@ test("paused project, global pause, and mid-cycle pause never receive Claude dis
   controls.change(new URLSearchParams(`revision=${controls.read().revision}&action=pause`), repos);
 
   dispatched.length = 0;
-  const resGlobal = await runBatchReviewCycle({
-    q,
-    repos,
-    maxConcurrent: 3,
-    client: (r) => async (path) => (path.startsWith("pulls?state=open") ? pullsByRepo[r] : []),
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-  });
+  const resGlobal = await withRoutineFetch(repos, request, () =>
+    runBatchReviewCycle({
+      q,
+      repos,
+      maxConcurrent: 3,
+      client: (r) => async (path) => (path.startsWith("pulls?state=open") ? pullsByRepo[r] : []),
+    }),
+  );
 
   expect(dispatched).toHaveLength(0);
   expect(resGlobal.dispatched).toHaveLength(0);
@@ -654,14 +681,14 @@ test("projects without remaining daily quota (per-repo cap, global limit, or in-
     return Response.json({ claude_code_session_id: `session_${payload.pr}` });
   }) as unknown as typeof fetch;
 
-  const res = await runBatchReviewCycle({
-    q,
-    repos,
-    maxConcurrent: 5,
-    client: (r) => async (path) => (path.startsWith("pulls?state=open") ? pullsByRepo[r] : []),
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-  });
+  const res = await withRoutineFetch(repos, request, () =>
+    runBatchReviewCycle({
+      q,
+      repos,
+      maxConcurrent: 5,
+      client: (r) => async (path) => (path.startsWith("pulls?state=open") ? pullsByRepo[r] : []),
+    }),
+  );
 
   expect(res.ok).toBeTrue();
   // cappedRepo already used 1/1 cap -> 0 dispatches; otherRepo gets the 1 remaining global slot (2 total), PR #21 skipped by quota.
@@ -699,49 +726,47 @@ test("daily quota persists in SQLite across cycles after closing completed or am
     return Response.json({ claude_code_session_id: `session_${payload.pr}` });
   }) as unknown as typeof fetch;
 
-  // Cycle 1: limit=1 dispatches PR #1 only.
-  const c1 = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 2,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-    now: () => t0,
-  });
-  expect(c1.dispatched.map((d) => d.num)).toEqual([1]);
-  expect(dispatched).toEqual([1]);
+  await withRoutineFetch([repo], request, async () => {
+    // Cycle 1: limit=1 dispatches PR #1 only.
+    const c1 = await runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 2,
+      client: () => api,
+      now: () => t0,
+    });
+    expect(c1.dispatched.map((d) => d.num)).toEqual([1]);
+    expect(dispatched).toEqual([1]);
 
-  // Close PR #1 as done so no jobs remain in flight.
-  q.finish(repo, 1, sha1, "done");
-  expect(q.inFlightCount()).toBe(0);
+    // Close PR #1 as done so no jobs remain in flight.
+    q.finish(repo, 1, sha1, "done");
+    expect(q.inFlightCount()).toBe(0);
 
-  // Cycle 2 within 24h: PR #2 is queued, but the closed dispatch from Cycle 1 still consumes the daily limit of 1.
-  const c2 = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 2,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-    now: () => t0 + 60_000,
-  });
-  expect(c2.dispatched).toHaveLength(0);
-  expect(dispatched).toEqual([1]);
-  expect(c2.skipped.some((s) => s.repo === repo && s.num === 2 && s.reason === "quota")).toBeTrue();
+    // Cycle 2 within 24h: PR #2 is queued, but the closed dispatch from Cycle 1 still consumes the daily limit of 1.
+    const c2 = await runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 2,
+      client: () => api,
+      now: () => t0 + 60_000,
+    });
+    expect(c2.dispatched).toHaveLength(0);
+    expect(dispatched).toEqual([1]);
+    expect(
+      c2.skipped.some((s) => s.repo === repo && s.num === 2 && s.reason === "quota"),
+    ).toBeTrue();
 
-  // After 24h elapse, the rolling window expires and PR #2 can be dispatched.
-  const c3 = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 2,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-    now: () => t0 + 86_400_000,
+    // After 24h elapse, the rolling window expires and PR #2 can be dispatched.
+    const c3 = await runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 2,
+      client: () => api,
+      now: () => t0 + 86_400_000,
+    });
+    expect(c3.dispatched.map((d) => d.num)).toEqual([2]);
+    expect(dispatched).toEqual([1, 2]);
   });
-  expect(c3.dispatched.map((d) => d.num)).toEqual([2]);
-  expect(dispatched).toEqual([1, 2]);
 
   // Ambiguous dispatch timeout also persists its timestamp across cycles even after manual --done recovery.
   const qAmb = new Queue();
@@ -750,18 +775,21 @@ test("daily quota persists in SQLite across cycles after closing completed or am
     "save",
   );
   let ambCalls = 0;
-  const cAmb1 = await runBatchReviewCycle({
-    q: qAmb,
-    repos: [repo],
-    maxConcurrent: 1,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request: (async () => {
+  const cAmb1 = await withRoutineFetch(
+    [repo],
+    (async () => {
       ambCalls++;
       throw new DOMException("timed out", "TimeoutError");
     }) as unknown as typeof fetch,
-    now: () => t0,
-  });
+    () =>
+      runBatchReviewCycle({
+        q: qAmb,
+        repos: [repo],
+        maxConcurrent: 1,
+        client: () => api,
+        now: () => t0,
+      }),
+  );
   expect(ambCalls).toBe(1);
   expect(cAmb1.dispatched).toHaveLength(0);
   expect(qAmb.list().find((j) => j.num === 1)?.state).toBe("unknown");
@@ -769,18 +797,21 @@ test("daily quota persists in SQLite across cycles after closing completed or am
   qAmb.finish(repo, 1, sha1, "done");
   expect(qAmb.inFlightCount()).toBe(0);
 
-  const cAmb2 = await runBatchReviewCycle({
-    q: qAmb,
-    repos: [repo],
-    maxConcurrent: 2,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request: (async () => {
+  const cAmb2 = await withRoutineFetch(
+    [repo],
+    (async () => {
       ambCalls++;
       return Response.json({ claude_code_session_id: "session_should_not_run" });
     }) as unknown as typeof fetch,
-    now: () => t0 + 60_000,
-  });
+    () =>
+      runBatchReviewCycle({
+        q: qAmb,
+        repos: [repo],
+        maxConcurrent: 2,
+        client: () => api,
+        now: () => t0 + 60_000,
+      }),
+  );
   expect(ambCalls).toBe(1);
   expect(cAmb2.dispatched).toHaveLength(0);
   expect(
@@ -816,15 +847,15 @@ test("Worker.budget() counts SQLite batch-review dispatches for 24h even after c
   const request = (async () =>
     Response.json({ claude_code_session_id: "session_worker_quota_1" })) as unknown as typeof fetch;
 
-  const cycle = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 1,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-    now: () => t0,
-  });
+  const cycle = await withRoutineFetch([repo], request, () =>
+    runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 1,
+      client: () => api,
+      now: () => t0,
+    }),
+  );
   expect(cycle.dispatched.map((d) => d.num)).toEqual([1]);
 
   q.finish(repo, 1, sha1, "done");
@@ -893,62 +924,60 @@ test("concurrent cycles attempting to dispatch the same PR preserve the winning 
     return Response.json({ claude_code_session_id: `session_${payload.pr}` });
   }) as unknown as typeof fetch;
 
-  const cycle1Promise = runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 2,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-    now: () => t0,
+  await withRoutineFetch([repo], request, async () => {
+    const cycle1Promise = runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 2,
+      client: () => api,
+      now: () => t0,
+    });
+
+    const cycle2Promise = runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 2,
+      client: () => api,
+      now: () => t0 + 1000,
+    });
+
+    // Wait until the winning cycle has claimed PR #1 and is in-flight, give the losing cycle a tick
+    // to attempt its competing claim, then let the winning dispatch finish.
+    await waitForFirstFire;
+    await new Promise((r) => setTimeout(r, 20));
+    releaseFirstFire();
+
+    const [c1, c2] = await Promise.all([cycle1Promise, cycle2Promise]);
+
+    expect(fireCalls).toBe(1);
+    expect(c1.dispatched.length + c2.dispatched.length).toBe(1);
+    expect(c1.errors).toHaveLength(0);
+    expect(c2.errors).toHaveLength(0);
+
+    // Finish PR #1 so no jobs remain in flight.
+    q.finish(repo, 1, sha1, "done");
+    expect(q.inFlightCount()).toBe(0);
+
+    // The completed review from the winning cycle must still consume 1 of the 2 daily quota slots.
+    const budgetWithin24h = worker.budget([repo], undefined, t0 + 60_000);
+    expect(budgetWithin24h.used).toBe(1);
+    expect(budgetWithin24h.remaining).toBe(1);
+
+    // A follow-up cycle within 24h with PR #2 and PR #3 queued must only dispatch PR #2 and skip PR #3 by quota.
+    openPulls = [makePull(repo, 1, sha1), makePull(repo, 2, sha2), makePull(repo, 3, sha3)];
+    const c3 = await runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 2,
+      client: () => async (path) => (path.startsWith("pulls?state=open") ? openPulls : []),
+      now: () => t0 + 60_000,
+    });
+
+    expect(c3.dispatched.map((d) => d.num)).toEqual([2]);
+    expect(
+      c3.skipped.some((s) => s.repo === repo && s.num === 3 && s.reason === "quota"),
+    ).toBeTrue();
   });
-
-  const cycle2Promise = runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 2,
-    client: () => api,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-    now: () => t0 + 1000,
-  });
-
-  // Wait until the winning cycle has claimed PR #1 and is in-flight, give the losing cycle a tick
-  // to attempt its competing claim, then let the winning dispatch finish.
-  await waitForFirstFire;
-  await new Promise((r) => setTimeout(r, 20));
-  releaseFirstFire();
-
-  const [c1, c2] = await Promise.all([cycle1Promise, cycle2Promise]);
-
-  expect(fireCalls).toBe(1);
-  expect(c1.dispatched.length + c2.dispatched.length).toBe(1);
-  expect(c1.errors).toHaveLength(0);
-  expect(c2.errors).toHaveLength(0);
-
-  // Finish PR #1 so no jobs remain in flight.
-  q.finish(repo, 1, sha1, "done");
-  expect(q.inFlightCount()).toBe(0);
-
-  // The completed review from the winning cycle must still consume 1 of the 2 daily quota slots.
-  const budgetWithin24h = worker.budget([repo], undefined, t0 + 60_000);
-  expect(budgetWithin24h.used).toBe(1);
-  expect(budgetWithin24h.remaining).toBe(1);
-
-  // A follow-up cycle within 24h with PR #2 and PR #3 queued must only dispatch PR #2 and skip PR #3 by quota.
-  openPulls = [makePull(repo, 1, sha1), makePull(repo, 2, sha2), makePull(repo, 3, sha3)];
-  const c3 = await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 2,
-    client: () => async (path) => (path.startsWith("pulls?state=open") ? openPulls : []),
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request,
-    now: () => t0 + 60_000,
-  });
-
-  expect(c3.dispatched.map((d) => d.num)).toEqual([2]);
-  expect(c3.skipped.some((s) => s.repo === repo && s.num === 3 && s.reason === "quota")).toBeTrue();
 });
 
 test("failed dispatch or feedback lookup marks cycle failed and sets non-zero exit code", async () => {
@@ -972,13 +1001,15 @@ test("failed dispatch or feedback lookup marks cycle failed and sets non-zero ex
       q: qDispatch,
       repos: [repo],
       runCycle: async (opts) => {
-        cycleResult = await runBatchReviewCycle({
-          ...opts,
-          client: () => async (path) => (path.startsWith("pulls?state=open") ? [pull] : []),
-          credentials: () => ({ id: "trig_test", token: "tok" }),
-          request: (async () =>
-            new Response("upstream error", { status: 500 })) as unknown as typeof fetch,
-        });
+        cycleResult = await withRoutineFetch(
+          [repo],
+          (async () => new Response("upstream error", { status: 500 })) as unknown as typeof fetch,
+          () =>
+            runBatchReviewCycle({
+              ...opts,
+              client: () => async (path) => (path.startsWith("pulls?state=open") ? [pull] : []),
+            }),
+        );
         return cycleResult;
       },
     });
@@ -997,16 +1028,19 @@ test("failed dispatch or feedback lookup marks cycle failed and sets non-zero ex
       q: qFeedback,
       repos: [repo],
       runCycle: async (opts) => {
-        feedbackResult = await runBatchReviewCycle({
-          ...opts,
-          client: () => async (path) => {
-            if (path.startsWith("pulls?state=open")) return [pull];
-            throw Error("feedback API unavailable");
-          },
-          credentials: () => ({ id: "trig_test", token: "tok" }),
-          request: (async () =>
+        feedbackResult = await withRoutineFetch(
+          [repo],
+          (async () =>
             Response.json({ claude_code_session_id: "should_not_run" })) as unknown as typeof fetch,
-        });
+          () =>
+            runBatchReviewCycle({
+              ...opts,
+              client: () => async (path) => {
+                if (path.startsWith("pulls?state=open")) return [pull];
+                throw Error("feedback API unavailable");
+              },
+            }),
+        );
         return feedbackResult;
       },
     });
@@ -1293,7 +1327,7 @@ test("main cycle enforces configured SYNC_CONCURRENCY across multiple repositori
   }
 });
 
-test("injected request transport requires explicit credentials and never receives environment routine authorization", async () => {
+test("injected request transport and credential substitution are rejected without leaking environment authorization", async () => {
   const repo: Repo = "nihongo-renshuu";
   const sha = "f".repeat(40);
   const pull = makePull(repo, 88, sha);
@@ -1306,30 +1340,35 @@ test("injected request transport requires explicit credentials and never receive
     return Response.json({ claude_code_session_id: "session_injected_88" });
   }) as unknown as typeof fetch;
 
+  let providerCalls = 0;
+  const altCredentials = () => {
+    providerCalls++;
+    return { id: "trig_explicit", token: "tok_explicit" };
+  };
+
   const api: API = async (path) => (path.startsWith("pulls?state=open") ? [pull] : []);
 
   try {
     process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_env_secret";
     process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_env_secret";
 
-    // Case 1: omitting credentials while injecting request must fail closed and never leak process.env credentials.
+    // Case 1: injecting request without credentials must fail closed and never leak process.env credentials.
     const qEnv = new Queue();
     await expect(
-      // @ts-expect-error injected request transport requires explicit credentials
       runBatchReviewCycle({
         q: qEnv,
         repos: [repo],
         client: () => api,
+        // @ts-expect-error routine transport cannot be substituted
         request: injectedTransport,
       }),
-    ).rejects.toThrow("Injected request transport requires explicit credentials");
+    ).rejects.toThrow("Routine transport cannot be substituted");
     expect(injectedAuthHeaders).toHaveLength(0);
     expect(qEnv.inFlightCount()).toBe(0);
 
-    // Case 2: omitting credentials with explicit env override must also fail closed and never leak env credentials.
+    // Case 2: injecting request with explicit env override must also fail closed and never leak env credentials.
     const qCfgEnv = new Queue();
     await expect(
-      // @ts-expect-error injected request transport requires explicit credentials
       runBatchReviewCycle({
         q: qCfgEnv,
         repos: [repo],
@@ -1338,24 +1377,29 @@ test("injected request transport requires explicit credentials and never receive
           NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_cfg_secret",
         },
         client: () => api,
+        // @ts-expect-error routine transport cannot be substituted
         request: injectedTransport,
       }),
-    ).rejects.toThrow("Injected request transport requires explicit credentials");
+    ).rejects.toThrow("Routine transport cannot be substituted");
     expect(injectedAuthHeaders).toHaveLength(0);
     expect(qCfgEnv.inFlightCount()).toBe(0);
 
-    // Case 3: providing explicit credentials with an injected request transport uses only the explicit credentials.
+    // Case 3: injecting request together with explicit credentials must also fail closed without invoking either.
     const qExplicit = new Queue();
-    const res = await runBatchReviewCycle({
-      q: qExplicit,
-      repos: [repo],
-      client: () => api,
-      credentials: () => ({ id: "trig_explicit", token: "tok_explicit" }),
-      request: injectedTransport,
-    });
-    expect(res.ok).toBeTrue();
-    expect(res.dispatched.map((d) => d.num)).toEqual([88]);
-    expect(injectedAuthHeaders).toEqual(["Bearer tok_explicit"]);
+    await expect(
+      runBatchReviewCycle({
+        q: qExplicit,
+        repos: [repo],
+        client: () => api,
+        // @ts-expect-error routine credentials cannot be substituted
+        credentials: altCredentials,
+        // @ts-expect-error routine transport cannot be substituted
+        request: injectedTransport,
+      }),
+    ).rejects.toThrow("Routine credentials cannot be substituted");
+    expect(providerCalls).toBe(0);
+    expect(injectedAuthHeaders).toHaveLength(0);
+    expect(qExplicit.inFlightCount()).toBe(0);
   } finally {
     if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
     else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
@@ -1587,14 +1631,14 @@ test("direct runBatchReviewCycle with default transport preserves process.env ro
     // Case 1: passing credentials without an injected request transport must fail closed at both compile time and runtime.
     const qCred = new Queue();
     await expect(
-      // @ts-expect-error default transport does not allow substituting routine credentials
       runBatchReviewCycle({
         q: qCred,
         repos: [repo],
         client: () => api,
+        // @ts-expect-error routine credentials cannot be substituted
         credentials: fakeCredentials,
       }),
-    ).rejects.toThrow("Routine credentials cannot be substituted with the default transport");
+    ).rejects.toThrow("Routine credentials cannot be substituted");
     expect(providerCalls).toBe(0);
     expect(routineFetchCalls).toHaveLength(0);
     expect(qCred.inFlightCount()).toBe(0);
@@ -1685,10 +1729,12 @@ test("direct runBatchReviewCycle rejects credential substitution when passing re
         q: qCurrentFetch,
         repos: [repo],
         client: () => api,
+        // @ts-expect-error routine transport cannot be substituted
         request: globalThis.fetch,
+        // @ts-expect-error routine credentials cannot be substituted
         credentials: altCredentials,
       }),
-    ).rejects.toThrow("Routine credentials cannot be substituted with the default transport");
+    ).rejects.toThrow("Routine credentials cannot be substituted");
     expect(providerCalls).toBe(0);
     expect(routineFetchCalls).toHaveLength(0);
     expect(qCurrentFetch.inFlightCount()).toBe(0);
@@ -1700,13 +1746,70 @@ test("direct runBatchReviewCycle rejects credential substitution when passing re
         q: qRealFetch,
         repos: [repo],
         client: () => api,
+        // @ts-expect-error routine transport cannot be substituted
         request: realFetch,
+        // @ts-expect-error routine credentials cannot be substituted
         credentials: altCredentials,
       }),
-    ).rejects.toThrow("Routine credentials cannot be substituted with the default transport");
+    ).rejects.toThrow("Routine credentials cannot be substituted");
     expect(providerCalls).toBe(0);
     expect(routineFetchCalls).toHaveLength(0);
     expect(qRealFetch.inFlightCount()).toBe(0);
+
+    // Case 3: passing a bound reference to the real fetch transport with alternative credentials must also fail closed.
+    const boundFetch = globalThis.fetch.bind(globalThis);
+    const qBoundFetch = new Queue();
+    await expect(
+      runBatchReviewCycle({
+        q: qBoundFetch,
+        repos: [repo],
+        client: () => api,
+        // @ts-expect-error routine transport cannot be substituted
+        request: boundFetch,
+        // @ts-expect-error routine credentials cannot be substituted
+        credentials: altCredentials,
+      }),
+    ).rejects.toThrow("Routine credentials cannot be substituted");
+    expect(providerCalls).toBe(0);
+    expect(routineFetchCalls).toHaveLength(0);
+    expect(qBoundFetch.inFlightCount()).toBe(0);
+
+    // Case 4: passing a bound reference to the unspied real fetch with alternative credentials must also fail closed.
+    const boundRealFetch = realFetch.bind(globalThis);
+    const qBoundRealFetch = new Queue();
+    await expect(
+      runBatchReviewCycle({
+        q: qBoundRealFetch,
+        repos: [repo],
+        client: () => api,
+        // @ts-expect-error routine transport cannot be substituted
+        request: boundRealFetch,
+        // @ts-expect-error routine credentials cannot be substituted
+        credentials: altCredentials,
+      }),
+    ).rejects.toThrow("Routine credentials cannot be substituted");
+    expect(providerCalls).toBe(0);
+    expect(routineFetchCalls).toHaveLength(0);
+    expect(qBoundRealFetch.inFlightCount()).toBe(0);
+
+    // Case 5: passing a wrapper delegating to real fetch with alternative credentials must also fail closed.
+    const wrappedRealFetch = ((...args: Parameters<typeof fetch>) =>
+      globalThis.fetch(...args)) as unknown as typeof fetch;
+    const qWrappedFetch = new Queue();
+    await expect(
+      runBatchReviewCycle({
+        q: qWrappedFetch,
+        repos: [repo],
+        client: () => api,
+        // @ts-expect-error routine transport cannot be substituted
+        request: wrappedRealFetch,
+        // @ts-expect-error routine credentials cannot be substituted
+        credentials: altCredentials,
+      }),
+    ).rejects.toThrow("Routine credentials cannot be substituted");
+    expect(providerCalls).toBe(0);
+    expect(routineFetchCalls).toHaveLength(0);
+    expect(qWrappedFetch.inFlightCount()).toBe(0);
   } finally {
     fetchSpy.mockRestore();
     if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;

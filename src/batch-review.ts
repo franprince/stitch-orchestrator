@@ -115,7 +115,7 @@ type CycleSnapshot = {
   feedback: Map<string, Feedback>;
 };
 
-type BatchReviewBaseOptions = {
+type BatchReviewOptions = {
   q: Queue;
   repos: readonly Repo[];
   maxConcurrent?: number;
@@ -124,19 +124,9 @@ type BatchReviewBaseOptions = {
   env?: Record<string, string | undefined>;
   client?: (repo: Repo) => API;
   now?: () => number;
+  request?: never;
+  credentials?: never;
 };
-
-type BatchReviewOptions = BatchReviewBaseOptions &
-  (
-    | {
-        request?: undefined;
-        credentials?: never;
-      }
-    | {
-        request: typeof fetch;
-        credentials: (repo: Repo) => { id: string; token: string };
-      }
-  );
 
 type BatchReviewResult = {
   ok: boolean;
@@ -158,19 +148,13 @@ export function parsePositiveInt(raw: string | undefined, fallback: number): num
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : fallback;
 }
 
-const defaultFetch = globalThis.fetch;
-
 export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<BatchReviewResult> {
-  const isDefaultTransport =
-    options.request === undefined ||
-    options.request === globalThis.fetch ||
-    options.request === defaultFetch;
-  if (isDefaultTransport) {
-    if (options.credentials !== undefined) {
-      throw Error("Routine credentials cannot be substituted with the default transport");
-    }
-  } else if (typeof options.credentials !== "function") {
-    throw Error("Injected request transport requires explicit credentials");
+  const rawOptions = options as Record<string, unknown>;
+  if (rawOptions.credentials !== undefined) {
+    throw Error("Routine credentials cannot be substituted");
+  }
+  if (rawOptions.request !== undefined) {
+    throw Error("Routine transport cannot be substituted");
   }
   const { q, repos } = options;
   const env = options.env ?? process.env;
@@ -191,11 +175,6 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
   const getClient =
     options.client ??
     ((r: Repo) => (process.env.GITHUB_TOKEN ? github(r, timeoutMs) : githubCli(r, timeoutMs)));
-  const getCredentials =
-    !isDefaultTransport && typeof options.credentials === "function"
-      ? options.credentials
-      : (r: Repo) => defaultRoutine(r, process.env);
-  const request = isDefaultTransport ? globalThis.fetch : (options.request ?? globalThis.fetch);
   const getNow = options.now ?? Date.now;
   ensureDispatchHistoryTable(q.db);
 
@@ -339,7 +318,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
     if (q.hasUnknown() || q.inFlightCount() >= maxConcurrent) return;
     let creds: { id: string; token: string };
     try {
-      creds = getCredentials(job.repo);
+      creds = defaultRoutine(job.repo, process.env);
     } catch (err) {
       errors.push({
         repo: job.repo,
@@ -356,7 +335,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
         job.sha,
         creds.id,
         creds.token,
-        request,
+        undefined,
         maxConcurrent,
         {
           beforeClaim: () => {
