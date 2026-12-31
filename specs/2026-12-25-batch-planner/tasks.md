@@ -162,7 +162,12 @@ Verified locally on 2fa32971 with Bun 1.4.5. The completed case retained the sel
 - [x] Verify that a clean GitHub review lets an unclaimed PC offer expire and that a running check still holds the project. Cover Dependabot dispatch and pickup while another PR is selected.
 - [x] Trace one PR and a multi-PR batch through approval, required CI and confirmed merge. Check that the next selection uses the new base while a second project advances independently.
 - [x] Verify that direct, routine and background reviews wait for an outdated orchestrator branch to sync without granting admission (37).
+- [x] Verify that a project Loop cannot advance for 15 minutes frees the batch writer and Dependabot, and that Loop's selection counts again once it can advance. A missing record, a recent one and an integrating batch keep the selection (36).
+- [x] Verify through a full Loop poll that only projects Loop cannot advance start the count and that a Stitch backoff changes nothing (36).
+- [x] Verify that an unconfirmed protected write releases the project after 15 minutes and stays manual, including a hold saved without a deadline (36).
 
 Local review of [PR #435](https://github.com/franprince/stitch-orchestrator/pull/435) at `5a5ab734` reproduced 13 failures. All 13 regression cases now pass. A restarted worker retained a PR through 46 minutes of pending CI while another project merged. The next review used the new base. The batch tests verified that a withdrawn member forces a new selection and that a complete batch holds its turn through combined CI and confirmed merge.
 
 Verified locally with Bun 1.4.5 and Git 2.98. Strict Biome, TypeScript, 1,788 Bun tests and 177 offline PC tests passed. The tests used SQLite and simulated GitHub, Stitch and reviewer responses. Production rollout is separate.
+
+Re-review at `1ef30fce` found two gaps. Six regression tests failed on their assertions with the old behaviour restored and pass with the fix. One existing assertion changed: PC pickup makes one more constant table probe. Verified locally with Bun 1.4.5 and Git 2.98: strict Biome, TypeScript, 1,794 Bun tests and 177 offline PC tests. Simulated GitHub and Stitch only. Production rollout is separate.

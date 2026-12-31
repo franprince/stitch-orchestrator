@@ -21,8 +21,9 @@ import { LoopReview } from "./loop-review";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
-import { savePRBlock } from "./pr-blocks";
+import { prBlocks, savePRBlock } from "./pr-blocks";
 import { ProjectBatch } from "./project-batch";
+import { batchState } from "./project-evidence";
 import { occupiedSlots, projectUsage, recordTasks } from "./project-planner";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
@@ -8155,6 +8156,59 @@ test("an unconfirmed protected merge keeps the project when a sibling check arri
     current: () => true,
   });
   expect(seen).not.toContain(9);
+  // A hold saved before deadlines existed receives one on its next pass.
+  expect(prBlocks(s.db, project).get("8:" + head)?.retainUntil).toBeGreaterThan(Date.now());
+});
+
+test("an unconfirmed protected merge releases the project once its confirmation window ends", async () => {
+  const { s, project, effects, rows } = bookmarkCodexRotation(ownRepo, 1);
+  const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+  group.individual(8, head);
+  await group.advance(
+    new Map([
+      [8, head],
+      [9, head],
+    ]),
+  );
+  expect(group.mustWait(9)).toBeTrue();
+  savePRBlock(
+    s.db,
+    project,
+    8,
+    head,
+    {
+      reason: "Awaiting merge confirmation",
+      manual: true,
+      retainTurn: true,
+      retainUntil: Date.now() - 1,
+    },
+    Date.now(),
+  );
+  const target = { repo: project, pr: 9, head, base, branch: "stitch/test" };
+  requestChecks(s.db, target, {
+    run: 44,
+    job: 89,
+    original: { run: 43, attempt: 1, checkIds: [88] },
+  });
+  expect(confirmChecks(s.db, pendingChecks(s.db, [project])[0].id)).toBeTrue();
+  const cycle = new LoopCycle(s.db, { ...s.cycle, writer: undefined, batchSize: () => 1 });
+  const seen: number[] = [];
+  const reviews = (cycle as unknown as { review: LoopReview }).review;
+  reviews.inspect = async (_repo, _board, task) => {
+    seen.push(task.pr!);
+    return { action: "hold", note: "Pending", retainTurn: true };
+  };
+  await cycle.advance({
+    repo: project,
+    rows,
+    board: s.board,
+    tasks: s.board.tasks,
+    history: [],
+    claimReview: () => true,
+    current: () => true,
+  });
+  expect(seen).toEqual([9]);
+  expect(batchState(s.db, project, "w")?.separate ?? []).toEqual([]);
 });
 
 test("a second project merges while the first waits for CI, then its next review sees the merged base", async () => {

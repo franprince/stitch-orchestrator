@@ -20,10 +20,9 @@ import type { PCRequest } from "./pc-ci";
 import {
   activeDependencySql,
   dependencyCutoff,
-  importedBatchState,
+  liveSelection,
   runningDependency as running,
   runningDependencySql,
-  selectedMembers,
 } from "./project-evidence";
 import { ReviewControls } from "./quota";
 import { DEPENDABOT_REASON_CODES, type DependabotReasonCode } from "./reasons";
@@ -244,8 +243,7 @@ export class Dependencies {
   }
   async tick(occupied: (repo: string) => boolean = () => false) {
     // Loop may have a selected PR waiting for PC pickup without a live worker.
-    const busy = (repo: string) =>
-      occupied(repo) || selectedMembers(importedBatchState(this.db, repo)).length > 0;
+    const busy = (repo: string) => occupied(repo) || liveSelection(this.db, repo).length > 0;
     await mapWithConcurrency([...projects(this.db, this.enabled)], 3, async (repo) => {
       if (!active(this.controls, repo) || busy(repo)) return;
       const done = this.turns.claim(repo, "dependency");

@@ -23,7 +23,7 @@ import { freshChecks, pendingChecks } from "./loop-checks";
 import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
 import { classify, oldestPullFirst, type Row } from "./metrics";
-import { defersPR, prBlocks } from "./pr-blocks";
+import { defersPR, prBlocks, retainsTurn, savePRBlock, uncertainWriteMs } from "./pr-blocks";
 import { ProjectBatch } from "./project-batch";
 import { batchState, selectedMembers, selectionAllows } from "./project-evidence";
 import { independentReviews } from "./project-planner";
@@ -412,13 +412,19 @@ export class LoopCycle {
       const blocks = prBlocks(this.db, repo);
       for (const row of rows.values()) {
         const block = blocks.get(row.num + ":" + row.sha);
-        if (block?.retainTurn) {
+        // Holds saved before the deadline existed are never inspected again.
+        if (block?.manual && block.retainTurn && block.retainUntil === undefined) {
+          block.retainUntil = now + uncertainWriteMs;
+          savePRBlock(this.db, repo, row.num, row.sha, block, now);
+        }
+        const retains = retainsTurn(block, now);
+        if (block && retains) {
           retained.add(row.num);
           if (block.manual) polling.add(row.num);
         }
         if (defersPR(block, now)) deferred.add(row.num);
-        else if (block?.retryAt && !block.retainTurn) retries.set(row.num, block.retryAt);
-        else if (block?.retainTurn && block.retryAt && block.retryAt > now) polling.add(row.num);
+        else if (block?.retryAt && !retains) retries.set(row.num, block.retryAt);
+        else if (retains && block?.retryAt && block.retryAt > now) polling.add(row.num);
       }
       // Only deferred heads lose their selection. A confirmed update or
       // running check stays reserved without repeating review before its poll.

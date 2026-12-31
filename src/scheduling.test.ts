@@ -3,7 +3,13 @@ import { reviewable } from "./candidate";
 import { workflows } from "./ci-config";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { registeredProject } from "./fixtures/project";
-import { ensureBatchState } from "./project-evidence";
+import {
+  ensureBatchState,
+  liveSelection,
+  selectionAdvancing,
+  selectionIdle,
+  selectionStaleMs,
+} from "./project-evidence";
 import { projectUsage } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
@@ -292,6 +298,44 @@ test("a saved Loop selection blocks unrelated manual and automatic reviews until
   await worker.tick([repo]);
   expect(calls).toHaveLength(1);
   expect(calls[0].items[0].pr).toBe(2);
+});
+
+test("a selection that Loop stopped reconciling releases the project to other work", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(6);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  ensureBatchState(db);
+  const turn = [{ pr: 1, sha: pulls[0].head.sha, since: now }];
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ turn })]);
+  worker.loopAdmission = (_r, num) => num !== 1;
+  worker.requests.enqueue({ repo, num: 2, sha: pulls[1].head.sha });
+  // A restart or a slow poll leaves no record and releases nothing.
+  expect(liveSelection(db, repo, Date.now() + selectionStaleMs).map((m) => m.pr)).toEqual([1]);
+  selectionIdle(db, repo, Date.now());
+  await worker.tick([repo]);
+  expect(calls).toEqual([]);
+  expect(liveSelection(db, repo).map((m) => m.pr)).toEqual([1]);
+  selectionAdvancing(db, repo);
+  selectionIdle(db, repo, Date.now() - selectionStaleMs);
+  expect(liveSelection(db, repo)).toEqual([]);
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].items[0].pr).toBe(2);
+  // Loop honors its saved selection again as soon as it can advance.
+  selectionAdvancing(db, repo);
+  expect(liveSelection(db, repo).map((m) => m.pr)).toEqual([1]);
+});
+
+test("an integrating batch stays selected even without a recent Loop pass", () => {
+  const { worker, repo, pulls } = batchQueue(2);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  ensureBatchState(db);
+  const members = pulls.map((p) => ({ pr: p.number, sha: p.head.sha }));
+  const active = { members, id: "g", base: "b".repeat(40), created: now };
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ active })]);
+  selectionIdle(db, repo, Date.now() - selectionStaleMs);
+  expect(liveSelection(db, repo)).toEqual(members);
 });
 
 test("the external writer rechecks all selected members and heads before launching", async () => {

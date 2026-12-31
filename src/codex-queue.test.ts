@@ -297,8 +297,8 @@ test("claimCodex caches branches/develop per repo for initial filtering, skips i
     `pulls/${validPr}`,
     "branches/develop",
   ]);
-  // The seven additional registry/capacity probes are constant across offers.
-  expect(readinessQueries).toBe(27);
+  // The eight additional registry, capacity and selection probes are constant across offers.
+  expect(readinessQueries).toBe(28);
 });
 
 test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opinion and revalidates before claiming", async () => {

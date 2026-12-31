@@ -80,7 +80,7 @@ export class RepoTurns {
   }
 }
 
-import { importedBatchState, runningRoutine, selectedMembers } from "./project-evidence";
+import { importedBatchState, liveSelection, runningRoutine } from "./project-evidence";
 import { independentReview, pcCapacity, reserveProject } from "./project-planner";
 
 export { activeProjectBatch, runningRoutine } from "./project-evidence";
@@ -101,7 +101,7 @@ export function pcReviewBlocked(
   const independent = !!(pr && identity && independentReview(db, repo, pr, identity));
   if (!pcCapacity(db, repo, offered, independent, kind)) return true;
   const state = importedBatchState(db, repo);
-  const selected = selectedMembers(state);
+  const selected = liveSelection(db, repo, Date.now(), state);
   if (state?.active && independent) return true;
   if (state && kind === "routine-review" && !selected.length) return true;
   if (

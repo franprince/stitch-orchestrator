@@ -30,10 +30,11 @@ import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { hasIndividualTurn } from "./project-batch";
 import {
-  importedBatchState,
+  liveSelection,
   queueReason,
-  selectedMembers,
+  selectionAdvancing,
   selectionAllows,
+  selectionIdle,
 } from "./project-evidence";
 import {
   clearIndependentReviews,
@@ -434,7 +435,7 @@ export class Loops {
     const snap = this.boards.get(repo);
     if (!snap || snap.error || !recentSync(snap.at, Date.now())) return false;
     if (!snap.board.tasks.some((t) => linksPR(t, num)))
-      return selectionAllows(selectedMembers(importedBatchState(this.db, repo)), num, sha);
+      return selectionAllows(liveSelection(this.db, repo), num, sha);
     const project = this.loopPRs(repo);
     return (
       !!project &&
@@ -454,12 +455,7 @@ export class Loops {
     this.cycle.recheck(repo, num, sha);
     return true;
   }
-  pendingReview(
-    repo: string,
-    num: number,
-    sha: string,
-    selected = selectedMembers(importedBatchState(this.db, repo)),
-  ) {
+  pendingReview(repo: string, num: number, sha: string, selected = liveSelection(this.db, repo)) {
     const board = this.boards.get(repo)?.board;
     if (selected.length && !selected.some((m) => m.pr === num))
       return { queued: true, reason: queueReason(selected) };
@@ -1399,6 +1395,25 @@ export class Loops {
     if (this.boards.get(repo) === snapshot) snapshot.error = "No se pudo verificar la solución.";
   }
 
+  // Other workers honor a saved selection only while Loop can still finish it.
+  // A Stitch backoff is temporary and proves nothing about the project.
+  trackSelections(now = Date.now()) {
+    if (this.retryAt(now)) return;
+    for (const repo of this.repos) {
+      const snapshot = this.boards.get(repo);
+      if (
+        snapshot &&
+        !snapshot.error &&
+        recentSync(snapshot.at, now) &&
+        this.canAutomate(repo) &&
+        !this.stopped(repo) &&
+        this.automation?.ready?.(repo) !== false
+      )
+        selectionAdvancing(this.db, repo);
+      else selectionIdle(this.db, repo, now);
+    }
+  }
+
   private async run() {
     if (this.retryAt()) return;
     // Isolate this poll from the worker's CI and release timers.
@@ -1414,6 +1429,7 @@ export class Loops {
     } finally {
       this.syncing = false;
     }
+    this.trackSelections();
     if (this.retryAt()) return;
     const snap = this.snapshot();
     let active = snap.active;

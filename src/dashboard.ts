@@ -34,15 +34,10 @@ import type { GitHubLogin } from "./oauth";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
-import { prBlocks, savePRBlock } from "./pr-blocks";
+import { prBlocks, savePRBlock, uncertainWriteMs } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor, projectRetry } from "./processing";
-import {
-  importedBatchState,
-  runningBotReview,
-  selectedMembers,
-  selectionAllows,
-} from "./project-evidence";
+import { liveSelection, runningBotReview, selectionAllows } from "./project-evidence";
 import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
@@ -515,9 +510,7 @@ export class Dashboard {
     );
     const selections = new Map(
       [...linked].flatMap(([repo, project]) =>
-        project
-          ? [[repo, selectedMembers(importedBatchState(this.worker.q.db, repo))] as const]
-          : [],
+        project ? [[repo, liveSelection(this.worker.q.db, repo)] as const] : [],
       ),
     );
     const loopBlocks = linked.get(ownRepo)?.linked.size
@@ -814,7 +807,7 @@ export class Dashboard {
     )
       return;
     const linked = this.loops.automaticPRs(ownRepo);
-    const selected = selectedMembers(importedBatchState(this.worker.q.db, ownRepo));
+    const selected = liveSelection(this.worker.q.db, ownRepo);
     const rows = this.metrics
       .rowsForRepos([ownRepo])
       .filter(
@@ -852,7 +845,7 @@ export class Dashboard {
         const syncOnly = !linked.has(row.num);
         const current = (base?: string) => {
           if (!this.configured) return false;
-          const live = selectedMembers(importedBatchState(this.worker.q.db, ownRepo));
+          const live = liveSelection(this.worker.q.db, ownRepo);
           if (!selectionAllows(live, row.num, row.sha)) return false;
           const admitted = this.loops?.automaticPRs(ownRepo).has(row.num);
           if (
@@ -960,7 +953,10 @@ export class Dashboard {
             blocks.set(key, {
               reason: "Falta confirmar la revisión o los controles de GitHub para este commit.",
               manual: true,
-              retainTurn: result === "unknown",
+              ...(result === "unknown" && {
+                retainTurn: true,
+                retainUntil: now + uncertainWriteMs,
+              }),
             });
           if (result === "error")
             blocks.set(key, {

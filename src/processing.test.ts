@@ -7,7 +7,7 @@ import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
-import { prBlocks, savePRBlock } from "./pr-blocks";
+import { defersPR, prBlocks, retainsTurn, savePRBlock, uncertainWriteMs } from "./pr-blocks";
 import { batchState, ensureBatchState } from "./project-evidence";
 import { projectUsage, reserveProject } from "./project-planner";
 import { fullName, Queue } from "./queue";
@@ -2290,6 +2290,31 @@ test("the final writer yields on CI failure but keeps running checks and uncerta
       outcome === "ci_failed" || outcome === "review_pending" ? [] : [first],
     );
   }
+});
+
+test("an uncertain protected write keeps the project for a bounded time", async () => {
+  const { panel, worker } = await linkedPRs([24]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  const now = Date.now();
+  const first = { pr: 24, sha: sha(24) };
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    ownRepo,
+    "w",
+    JSON.stringify({ separate: [first], since: now }),
+  ]);
+  panel.protectedReviews.advance = async () => "unknown";
+  await panel.advanceLoopPRs(now);
+  const block = prBlocks(db, ownRepo).get("24:" + sha(24));
+  expect(block).toMatchObject({
+    manual: true,
+    retainTurn: true,
+    retainUntil: now + uncertainWriteMs,
+  });
+  expect(batchState(db, ownRepo, "w")?.separate).toEqual([first]);
+  expect(retainsTurn(block, now + uncertainWriteMs - 1)).toBeTrue();
+  expect(retainsTurn(block, now + uncertainWriteMs)).toBeFalse();
+  expect(defersPR(block, now + uncertainWriteMs)).toBeTrue();
 });
 
 test("a required GitHub review can complete on the same commit", async () => {

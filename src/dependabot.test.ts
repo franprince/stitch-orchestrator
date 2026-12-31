@@ -15,7 +15,7 @@ import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { declineThermal, managedProjects, requests } from "./pc-queue";
-import { ensureBatchState } from "./project-evidence";
+import { ensureBatchState, selectionIdle, selectionStaleMs } from "./project-evidence";
 import { fullName, openDatabase, Queue } from "./queue";
 import { DEPENDABOT_REASON_CODES, formatDependabotReason } from "./reasons";
 import { LoopEffects } from "./review/receipts";
@@ -368,6 +368,24 @@ test("dependency dispatch and PC pickup respect another PR's saved project turn"
   reserve();
   expect(await f.claim()).toBeNull();
   release();
+  expect((await f.claim())?.purpose).toBe("dependabot");
+});
+
+test("a selection that Loop stopped reconciling no longer defers dependency reviews", async () => {
+  const f = fixture();
+  registeredProject(f.db, store);
+  ensureBatchState(f.db);
+  f.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    store,
+    "w",
+    JSON.stringify({ turn: [{ pr: 8, sha: other, since: Date.now() }] }),
+  ]);
+  await f.worker.tick();
+  expect(f.db.query("SELECT 1 FROM dependency_prs").get()).toBeNull();
+  selectionIdle(f.db, store, Date.now() - selectionStaleMs);
+  await f.worker.tick();
+  expect(f.db.query("SELECT 1 FROM dependency_prs").get()).not.toBeNull();
+  f.expire();
   expect((await f.claim())?.purpose).toBe("dependabot");
 });
 

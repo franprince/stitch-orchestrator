@@ -65,12 +65,7 @@ import {
 } from "./original-pr";
 import { type PCRequest, pcWait, selectionProof, waitingOnPC } from "./pc-ci";
 import { type PlanNote, PlanningNotes } from "./planning-notes";
-import {
-  completeSelection,
-  importedBatchState,
-  selectedMembers,
-  selectionAllows,
-} from "./project-evidence";
+import { completeSelection, liveSelection, selectionAllows } from "./project-evidence";
 import {
   absentSelection,
   publishSelection,
@@ -1157,7 +1152,7 @@ export class Worker {
     // batches while its prior batch is being recovered or awaiting a guard.
     const reserved = reservations(this.findHeld([r]), r);
     const retrySources = this.retrySources(r);
-    const selected = selectedMembers(importedBatchState(this.q.db, r));
+    const selected = liveSelection(this.q.db, r);
     const jobs = this.q.list().filter((j) => {
       if (j.repo !== r || j.state !== "queued" || j.draft || excluded.has(j.num)) return false;
       if (!selectionAllows(selected, j.num, j.sha)) return false;
@@ -1546,7 +1541,7 @@ export class Worker {
     const reserved = reservations(held, r);
     const owner = projectOwner(reserved);
     const retrySources = this.retrySources(r);
-    const selected = selectedMembers(importedBatchState(this.q.db, r));
+    const selected = liveSelection(this.q.db, r);
     const allowed = (pr: number, sha: string) =>
       selectionAllows(selected, pr, sha) &&
       !retrySources.has(pr) &&

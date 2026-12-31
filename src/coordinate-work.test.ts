@@ -4,6 +4,13 @@ import { Dependencies } from "./dependabot";
 import { registeredProject } from "./fixtures/project";
 import { Loops } from "./loops";
 import { pcWait } from "./pc-ci";
+import {
+  ensureBatchState,
+  liveSelection,
+  selectionAdvancing,
+  selectionIdle,
+  selectionStaleMs,
+} from "./project-evidence";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { type Batch, Worker } from "./worker";
@@ -146,4 +153,56 @@ test("a queued release can use develop while only a source awaits fresh review",
     expect(worker.findById(batch.id)?.state).toBe(batch.state);
     done?.();
   }
+});
+
+test("each Loop poll records which projects it can no longer advance", async () => {
+  const { db } = new Queue();
+  registeredProject(db, repo);
+  registeredProject(db, other, "o");
+  ensureBatchState(db);
+  const stale = Date.now() - selectionStaleMs;
+  const later = Date.now() + selectionStaleMs + 60_000;
+  for (const [name, workspace] of [
+    [repo, "w"],
+    [other, "o"],
+  ]) {
+    const turn = [{ pr: 8, sha: "a".repeat(40), since: Date.now() }];
+    db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+      name,
+      workspace,
+      JSON.stringify({ turn }),
+    ]);
+  }
+  const selected = (name: string, now?: number) => liveSelection(db, name, now).map((m) => m.pr);
+  const loops = new Loops(
+    db,
+    [repo, other],
+    {
+      read: async (workspace) => ({ workspace, goals: [], tasks: [], solutions: [] }),
+      check: async () => true,
+      start: async () => {
+        throw Error("Unexpected start");
+      },
+    },
+    () => false,
+    undefined,
+    4,
+    undefined,
+    { repos: [repo] },
+  );
+  selectionIdle(db, repo, stale);
+  expect(selected(repo)).toEqual([]);
+  await loops.tick();
+  // Automation is enabled for the first project only.
+  expect(selected(repo, later)).toEqual([8]);
+  expect(selected(other)).toEqual([8]);
+  expect(selected(other, later)).toEqual([]);
+
+  // A Stitch backoff is temporary. It neither starts nor ends the count.
+  selectionAdvancing(db, other);
+  db.run("INSERT OR REPLACE INTO loop_backoff VALUES(1,?)", [Date.now() + 3_600_000]);
+  await loops.tick();
+  loops.trackSelections();
+  expect(selected(repo, later)).toEqual([8]);
+  expect(selected(other, later)).toEqual([8]);
 });
