@@ -77,11 +77,14 @@ function signedIn() {
   );
 }
 
-async function queue(command: "claim" | "complete", input?: string) {
+async function queue(command: "claim" | "complete", input?: string, maintainer = false) {
   const host = process.env.STITCH_SSH;
   if (!host) throw Error("Missing SSH host");
+  const volume = maintainer ? "stitch-maintainer-state" : "stitch-orchestrator-state";
   const remote =
-    "set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); " +
+    "set -eu; id=$(sudo -n docker ps -q -f volume=" +
+    volume +
+    "); " +
     'test "$(echo "$id" | wc -l)" -eq 1; test -n "$id"; ' +
     'sudo -n docker exec -i "$id" bun --no-env-file src/codex-queue.ts ' +
     command;
@@ -153,12 +156,27 @@ export async function dispatch(
   transport = queue,
   review = assess,
   report = (status: string) => console.log("Codex", status),
+  split = process.env.STITCH_SPLIT_WORKERS === "1",
 ) {
+  let preferMaintainer = false;
   const running = new Set<Promise<void>>();
   while (true) {
     if (running.size >= 4) await Promise.race(running);
     const next = Promise.withResolvers<boolean>();
-    const job = poll(transport, review, () => next.resolve(true))
+    // Pin each reply and all retries to the volume that granted the claim.
+    // Alternate first choice while keeping the four-slot limit shared.
+    let maintainer = preferMaintainer;
+    const route: typeof queue = async (command, body) => {
+      if (command === "complete") return transport(command, body, maintainer);
+      const first = await transport("claim", undefined, maintainer).catch(() => null);
+      if (first !== null) return first;
+      maintainer = !maintainer;
+      return transport("claim", undefined, maintainer);
+    };
+    const job = poll(split ? route : transport, review, () => {
+      preferMaintainer = !maintainer;
+      next.resolve(true);
+    })
       .then(
         (status) => {
           if (status !== "idle") report(status);

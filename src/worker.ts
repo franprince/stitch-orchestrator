@@ -43,6 +43,7 @@ import {
   isOpenDevelopPR,
   type PreviousPC,
   type SourceFailure,
+  sourceCheck,
   sourceCI,
 } from "./ci";
 import { retryable, retryRun, retryWait } from "./ci-retry";
@@ -65,6 +66,12 @@ import {
 } from "./original-pr";
 import { type PCRequest, pcWait, selectionProof, waitingOnPC } from "./pc-ci";
 import { type PlanNote, PlanningNotes } from "./planning-notes";
+import {
+  completeSelection,
+  liveSelection,
+  recordSourceCheck,
+  selectionAllows,
+} from "./project-evidence";
 import {
   absentSelection,
   publishSelection,
@@ -490,6 +497,7 @@ export class Worker {
   }
 
   private canLaunch(repo: Repo, participants: Repo[], maxItems?: number) {
+    if (this.draining()) return false;
     const latest = this.budget(participants);
     return (
       this.hasSlot(repo, latest) &&
@@ -1150,8 +1158,10 @@ export class Worker {
     // batches while its prior batch is being recovered or awaiting a guard.
     const reserved = reservations(this.findHeld([r]), r);
     const retrySources = this.retrySources(r);
+    const selected = liveSelection(this.q.db, r);
     const jobs = this.q.list().filter((j) => {
       if (j.repo !== r || j.state !== "queued" || j.draft || excluded.has(j.num)) return false;
+      if (!selectionAllows(selected, j.num, j.sha)) return false;
       if (!reserved.has(j.num) && !retrySources.has(j.num)) return true;
       this.recordEligibility(
         r,
@@ -1214,8 +1224,17 @@ export class Worker {
         if ("reason" in source) return { j, rejected: source };
         const base = await scopeBase();
         if (signal.aborted) return;
-        if (this.loopAdmission?.(r, j.num, j.sha, base) === false)
+        if (this.loopAdmission?.(r, j.num, j.sha, base) === false) {
+          // A withdrawn sibling or expired approval prevents publication,
+          // but cannot prevent reconciliation of an already observed run.
+          if (
+            selected.some((m) => m.pr === j.num && m.sha === j.sha && "sourceCI" in m && m.sourceCI)
+          ) {
+            const run = await sourceCheck(limitedApi, r, source.item, source.pull.head.ref);
+            if (!signal.aborted) recordSourceCheck(this.q.db, r, j.num, j.sha, run.pendingCI);
+          }
           return { j, loopWait: true as const };
+        }
         let latest = source.pull;
         if (priority && latest.mergeable === null) {
           latest = await limitedApi("pulls/" + source.item.pr);
@@ -1237,15 +1256,14 @@ export class Worker {
             Boolean(latest.labels?.some(rejectionLabel)));
         if (priorityPullBlocked) return;
         const branch = rows.find((p) => p.number === j.num)!.head.ref;
-        const [failure, requested] = priority
-          ? await Promise.all([
-              sourceCI(limitedApi, r, source.item, branch),
-              changesRequested(limitedApi, source.item.pr, {
-                ownerId: this.env.DASHBOARD_OWNER_ID,
-              }),
-            ])
-          : [await sourceCI(limitedApi, r, source.item, branch), false];
-        return { j, source, base, failure, requested };
+        const [{ failure, pendingCI }, requested] = await Promise.all([
+          sourceCheck(limitedApi, r, source.item, branch),
+          priority &&
+            changesRequested(limitedApi, source.item.pr, {
+              ownerId: this.env.DASHBOARD_OWNER_ID,
+            }),
+        ]);
+        return { j, source, base, failure, requested, pendingCI };
       },
       async (result) => {
         if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
@@ -1264,6 +1282,7 @@ export class Worker {
         // once all earlier candidates have left capacity for this one.
         const { source, base, failure, requested } = result;
         const { item } = source;
+        if (selected.length) recordSourceCheck(this.q.db, r, j.num, j.sha, result.pendingCI);
         if (!this.admitted(limitedApi, r, item, base)) {
           if (priority) return "continue";
           earlyReturn = await this.repairPlan(r, item, base, undefined, {
@@ -1316,8 +1335,9 @@ export class Worker {
       },
     );
     if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
-    if (earlyReturn) return earlyReturn;
-    if (!items.length) return;
+    if (earlyReturn)
+      return completeSelection(this.q.db, r, earlyReturn.items) ? earlyReturn : undefined;
+    if (!items.length || !completeSelection(this.q.db, r, items)) return;
     if (
       items.length === 1 &&
       !priority &&
@@ -1399,7 +1419,7 @@ export class Worker {
     signal?: AbortSignal,
   ): Promise<
     | { kind: "aborted" }
-    | { kind: "loopWait"; base: string }
+    | { kind: "loopWait"; base: string; pendingCI?: boolean }
     | { kind: "skip" }
     | { kind: "integrating" }
     | { kind: "reject"; reason: string }
@@ -1414,6 +1434,7 @@ export class Worker {
         base_sha: string;
         previousPC?: PreviousPC;
         failure: Awaited<ReturnType<typeof sourceCI>>;
+        pendingCI: boolean;
       }
   > {
     const { repo, num, sha } = request;
@@ -1465,26 +1486,26 @@ export class Worker {
     }
     const needsBaseForPC = Boolean(parent?.pc && parent.direct && approvedOriginalCI(parent, sha));
     if (!parent || (!needsBaseForPC && manual)) {
-      const [requested, base_sha, failure] = await Promise.all([
+      const [requested, base_sha, { failure, pendingCI }] = await Promise.all([
         hasChangesRequested(),
         ctx.getBase(),
-        sourceCI(api, repo, item, latest.head.ref),
+        sourceCheck(api, repo, item, latest.head.ref),
       ]);
       if (signal?.aborted) return { kind: "aborted" };
       if (requested) return { kind: "reject", reason: requestedChanges };
-      return { kind: "ready", item, latest, base_sha, failure };
+      return { kind: "ready", item, latest, base_sha, failure, pendingCI };
     }
     const [requested, base_sha, prefetchedFailure] = await Promise.all([
       hasChangesRequested(),
       ctx.getBase(),
-      !needsBaseForPC ? sourceCI(api, repo, item, latest.head.ref) : Promise.resolve(undefined),
+      !needsBaseForPC ? sourceCheck(api, repo, item, latest.head.ref) : Promise.resolve(undefined),
     ]);
     if (signal?.aborted) return { kind: "aborted" };
     if (requested) return { kind: "reject", reason: requestedChanges };
     // The recovery may have been queued before a restart or a base change.
     if (!manual) {
       if (this.loopAdmission?.(repo, num, sha, base_sha) === false)
-        return { kind: "loopWait", base: base_sha };
+        return { kind: "loopWait", base: base_sha, pendingCI: prefetchedFailure?.pendingCI };
       const blocked = await unchangedReviewBlock(api, parent, sha, base_sha);
       if (signal?.aborted) return { kind: "aborted" };
       if (blocked) return { kind: "blockedRecovery", blocked };
@@ -1511,11 +1532,10 @@ export class Worker {
             attempt: parent.pc.attempt,
           }
         : undefined;
-    const failure = needsBaseForPC
-      ? await sourceCI(api, repo, item, latest.head.ref, previousPC)
-      : prefetchedFailure;
+    const { failure, pendingCI } =
+      prefetchedFailure ?? (await sourceCheck(api, repo, item, latest.head.ref, previousPC));
     if (signal?.aborted) return { kind: "aborted" };
-    return { kind: "ready", item, latest, base_sha, previousPC, failure };
+    return { kind: "ready", item, latest, base_sha, previousPC, failure, pendingCI };
   }
 
   private retrySources(repo: Repo) {
@@ -1536,11 +1556,15 @@ export class Worker {
     const reserved = reservations(held, r);
     const owner = projectOwner(reserved);
     const retrySources = this.retrySources(r);
-    const allowed = (pr: number) => !retrySources.has(pr) && (!owner || reserved.get(pr) === owner);
-    const requests = this.requests.pending(r).filter((x) => allowed(x.num));
+    const selected = liveSelection(this.q.db, r);
+    const allowed = (pr: number, sha: string) =>
+      selectionAllows(selected, pr, sha) &&
+      !retrySources.has(pr) &&
+      (!owner || reserved.get(pr) === owner);
+    const requests = this.requests.pending(r).filter((x) => allowed(x.num, x.sha));
     if (!owner && !requests.length) {
       const queued = this.store.queuedRepair(r);
-      if (queued && allowed(queued.num)) {
+      if (queued && allowed(queued.num, queued.sha)) {
         const api = this.client(r);
         const { rows, integrating } = await this.openPRs(r, api);
         this.q.replace(r, rows);
@@ -1561,8 +1585,9 @@ export class Worker {
     // These candidates are derived from fresh Loop evidence. Do not persist
     // them as owner requests that would survive disabling automation.
     const automatic =
-      this.loopTargets?.(r).filter((target) => target[assessmentTarget] && allowed(target.num)) ??
-      [];
+      this.loopTargets?.(r).filter(
+        (target) => target[assessmentTarget] && allowed(target.num, target.sha),
+      ) ?? [];
     const automaticSet = new Set(automatic);
     const candidates: {
       request: ReviewRequest;
@@ -1608,7 +1633,7 @@ export class Worker {
       )
       .sort((a, b) => Number(a.changed) - Number(b.changed));
     for (const { b, row } of queue) {
-      if (!row.sha || retrySources.has(row.pr) || requests.some((x) => x.num === row.pr)) continue;
+      if (!row.sha || !allowed(row.pr, row.sha) || requests.some((x) => x.num === row.pr)) continue;
       candidates.push({
         request: { repo: r, num: row.pr, sha: row.sha },
         parent: b,
@@ -1681,6 +1706,8 @@ export class Worker {
           inspected++;
           if (res.kind === "aborted" || res.kind === "skip") return "continue";
           if (res.kind === "loopWait") {
+            if (selected.length && res.pendingCI !== undefined)
+              recordSourceCheck(this.q.db, r, request.num, request.sha, res.pendingCI);
             // An individually queued replacement has passed priorReady and
             // still needs Loop admission. Keep first refusal next tick, but
             // let independent admitted PRs use this idle turn in the meantime.
@@ -1722,6 +1749,8 @@ export class Worker {
             return "continue";
           }
           let plan: Plan | undefined;
+          if (selected.length)
+            recordSourceCheck(this.q.db, r, request.num, request.sha, res.pendingCI);
           if (!this.admitted(api, r, res.item, res.base_sha, reject)) {
             if (parent && !manual && !parent.pr && !parent.previous_pr) {
               plan = await this.repairPlan(r, res.item, res.base_sha, parent.id, {
@@ -2381,6 +2410,7 @@ export class Worker {
       !this.repairEnabled(repo, item)
     )
       return;
+    if (this.draining()) return;
     const repairSession = this.reviews.session(repo);
     if (this.routineCoolingDown(repo, repairSession.id)) return;
     const b: Batch = {
@@ -2545,7 +2575,8 @@ export class Worker {
     this.verifiedScopeRepairs.delete(input);
     const { [assessmentTarget]: targetId, resumeRepair, automaticReview, expired, ...plan } = input;
     const failedPR = typeof failed === "number" ? failed : failed?.pr;
-    if (this.controls.stopped(plan.repo)) return;
+    if (this.draining() || this.controls.stopped(plan.repo)) return;
+    if (!completeSelection(this.q.db, plan.repo, plan.items)) return;
     if (
       !plan.manual &&
       plan.items.some(
@@ -3284,6 +3315,7 @@ export class Worker {
       this.store.snapshot(b.id) === snapshot &&
       !this.controls.stopped(b.repo) &&
       !this.controls.read().paused &&
+      completeSelection(this.q.db, b.repo, b.items) &&
       b.items.every((i) => this.loopSelected?.(b.repo, i.pr, i.head_sha, b.base_sha));
     const defer = (reason: string) => {
       if (this.replanSelection(b, reason)) {
@@ -4049,6 +4081,14 @@ export class Worker {
     });
     return ticket;
   }
+  draining = () => false;
+  private recoveryDue(b: Batch) {
+    return Date.now() - (b.recoveryChecked ?? 0) >= (b.pc ? 1 : 5) * 60000;
+  }
+  private recordRecoveryCheck(b: Batch) {
+    b.recoveryChecked = Date.now();
+    this.save(b, "waiting", b.message, b.reason);
+  }
   tick(enabled: Repo[], participants = enabled) {
     this.running ??= this.run(enabled, participants).finally(() => {
       this.running = undefined;
@@ -4065,7 +4105,15 @@ export class Worker {
     try {
       for (const repo of new Set(enabled)) {
         if (this.controls.stopped(repo)) continue;
-        const current = active.get(repo);
+        let current = active.get(repo);
+        if (!current && this.draining()) {
+          // PC checks release the global slot, but still own this project's
+          // turn. Poll only the original, unsuperseded batch during a drain.
+          const wait = this.projectCIWait(repo);
+          if (!wait || !this.hasSlot(repo)) continue;
+          current = this.findById(wait.batchId);
+          if (!current?.pr || !this.recoveryDue(current)) continue;
+        }
         if (!current) {
           free.push(repo);
           continue;
@@ -4078,7 +4126,8 @@ export class Worker {
             release();
             // A project advances once per cycle. Request a coalesced follow-up
             // even when every project started this cycle busy.
-            if (!this.findActive().some((b) => b.repo === repo)) this.onWake?.();
+            if (active.has(repo) && !this.findActive().some((b) => b.repo === repo))
+              this.onWake?.();
           })
           .catch((error) => {
             errors.push(error);
@@ -4088,7 +4137,7 @@ export class Worker {
           });
         checks.add(check);
       }
-      if (free.length) {
+      if (free.length && !this.draining()) {
         await this.activity.run("Comprobar recuperaciones y asignar turnos", () =>
           this.schedule(free, participants, checks),
         );
@@ -4101,6 +4150,7 @@ export class Worker {
 
   private async advanceBatch(b: Batch, participants: Repo[]) {
     try {
+      if (b.state === "waiting") this.recordRecoveryCheck(b);
       await this.activity.run(
         b.repo + " · Verificar integración de " + b.items.map((item) => "#" + item.pr).join(", "),
         () => this.step(b, false, participants),
@@ -4245,7 +4295,7 @@ export class Worker {
     await this.resumeReviewed(enabled);
     await this.reconcileHolds(enabled);
     const waitingCandidates = this.findWaiting(enabled).filter(
-      (b) => recheckExisting(b) && Date.now() - (b.recoveryChecked ?? 0) >= (b.pc ? 1 : 5) * 60000,
+      (b) => recheckExisting(b) && this.recoveryDue(b),
     );
     let waiting: Batch[] = [];
     if (waitingCandidates.length) {
@@ -4260,8 +4310,7 @@ export class Worker {
     for (const b of waiting) {
       if (checked.has(b.repo) || !this.hasSlot(b.repo) || this.controls.stopped(b.repo)) continue;
       checked.add(b.repo);
-      b.recoveryChecked = Date.now();
-      this.save(b, "waiting", b.message, b.reason);
+      this.recordRecoveryCheck(b);
       try {
         if (!b.pr) {
           const api = this.client(b.repo);
@@ -4324,7 +4373,7 @@ export class Worker {
     const planning = new Map<Repo, Promise<void>>();
     const errors: unknown[] = [];
     try {
-      while (queue.size) {
+      while (queue.size && !this.draining()) {
         const budget = this.budget(participants);
         // Once launch persists its reservation it already counts in both limits,
         // even if the remote acknowledgement is still in flight.
@@ -4391,6 +4440,12 @@ export class Worker {
     } finally {
       this.planNotes.finishPlanning(repo);
     }
+  }
+
+  // A catalog outage can revoke write access without ending an admitted check.
+  waitingForPC() {
+    const held = this.store.heldWithPC();
+    return [...new Set(held.map((b) => b.repo))].filter((repo) => this.projectCIWait(repo, held));
   }
 
   // A PC check frees the global slot but protects this project's develop

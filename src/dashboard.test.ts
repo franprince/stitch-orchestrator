@@ -8442,27 +8442,31 @@ test("Loops imports only checked apps, reloads stale choices and keeps preview-o
   expect(get("loop-import").hidden).toBeFalse();
   await get("loop-import").onclick();
   for (const attempt of [1, 2]) {
-    const [pick, other] = dialog().querySelectorAll("input");
-    expect(dialog().querySelectorAll("input")).toHaveLength(2);
+    const d = dialog();
+    const inp = d.querySelectorAll("input");
+    const [pick, other] = inp;
+    expect(inp).toHaveLength(2);
     expect(other.disabled).toBeFalse();
-    expect(allText(dialog())).toContain("Configuradas en el servidor (1)");
-    expect(allText(dialog())).toContain("Configurada en el servidor");
-    const [, retry, submit] = dialog().querySelectorAll("button");
+    expect(allText(d)).toContain("Configuradas en el servidor (1)");
+    expect(allText(d)).toContain("Configurada en el servidor");
+    const [, retry, submit] = d.querySelectorAll("button");
     expect(submit.disabled).toBeTrue();
     pick.checked = true;
     pick.onchange();
     expect(submit.disabled).toBeFalse();
     await submit.onclick();
-    expect(submissions.at(-1)?.getAll("pick")).toEqual(["pick-" + attempt]);
-    expect(submissions.at(-1)?.get("confirm")).toBe("import:1");
-    expect(submissions.at(-1)?.get("csrf")).toBe(snapshot.csrf);
+    const s = submissions.at(-1);
+    expect(s?.getAll("pick")).toEqual(["pick-" + attempt]);
+    expect(s?.get("confirm")).toBe("import:1");
+    expect(s?.get("csrf")).toBe(snapshot.csrf);
     if (attempt === 1) {
       expect(retry.hidden).toBeFalse();
       await retry.onclick();
     }
   }
   expect(get("detail").open).toBeFalse();
-  expect(get("loop-list").querySelectorAll("input")[0].disabled).toBeTrue();
+  expect(get("loop-list").querySelectorAll("input")).toEqual([]);
+  expect(allText(get("loop-list"))).toContain("Ver detalle");
   expect(get("repo").children.some((o: { value: string }) => o.value === "new-app")).toBeTrue();
 });
 
@@ -16455,7 +16459,7 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
     walk(detailContent).some((n) => n.tagName === "BUTTON" && textOf(n) === "Cerrar"),
   ).toBeTrue();
 
-  // --- 5. confirmMerge: spinner, unavailable recoverable retry, stale + blocked/refused/unknown inline refresh ---
+  // 5. Manual merge
   const mergePR = {
     repo,
     num: 31,
@@ -16473,7 +16477,7 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   const mergeAlert = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
   expect(mergeStatus.getAttribute("role")).toBe("status");
 
-  // 5a. unavailable: shows spinner while in flight, keeps submit enabled for retry, no #notice
+  // 5a. Unavailable allows retry.
   let resolveUnavailable!: () => void;
   fetchHandler = () =>
     new Promise<Response>((resolve) => {
@@ -16491,7 +16495,7 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   expect(mergeCancel.disabled).toBeFalse();
   expect(noticeEl.hidden).toBeTrue();
 
-  // 5b. stale (409): switches Cancelar -> Cerrar, disables submit, offers Actualizar panel
+  // 5b. A stale PR needs a refresh.
   fetchHandler = async () => new Response("", { status: 409 });
   await mergeSubmit.onclick();
   expect(textOf(mergeAlert)).toContain("Actualizá el panel antes de continuar");
@@ -16500,14 +16504,16 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   expect(mergeButtons().some((b) => textOf(b) === "Actualizar panel")).toBeTrue();
   expect(noticeEl.hidden).toBeTrue();
 
-  // 5c. blocked / refused / unknown: shows inline Actualizar panel button and no #notice while open
-  for (const outcome of ["blocked", "refused", "unknown"]) {
+  // 5c. Show the failure and refresh action in the dialog.
+  for (const outcome of ["blocked", "refused", "unknown", "turn_busy"]) {
     env.confirmMerge(mergePR);
     const submitBtn = mergeButtons().find((b) => textOf(b).includes("Confirmar merge"));
-    fetchHandler = async () => Response.json({ result: outcome });
+    fetchHandler = async () =>
+      Response.json({ result: outcome, reason: "En cola. El proyecto termina primero #24." });
     await submitBtn.onclick();
     const alertBox = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
     expect(textOf(alertBox).length).toBeGreaterThan(0);
+    if (outcome === "turn_busy") expect(textOf(alertBox)).toContain("#24. No se envió el merge.");
     expect(submitBtn.disabled).toBeTrue();
     expect(mergeButtons().some((b) => textOf(b) === "Actualizar panel")).toBeTrue();
     expect(noticeEl.hidden).toBeTrue();
@@ -18683,7 +18689,13 @@ test("GET /dashboard/loops returns ETag 304 without running snapshot or plan and
     panel.metrics,
     4,
     (rs) => panel.worker.listForRepos(rs),
-    { repos: [repo], env: { OPENAI_API_KEY: "test-key" } },
+    {
+      repos: [repo],
+      env: { OPENAI_API_KEY: "test-key" },
+      request: Object.assign(async () => new Response(null, { status: 401 }), {
+        preconnect: fetch.preconnect,
+      }),
+    },
   );
   await panel.loops.tick();
 
@@ -28462,23 +28474,19 @@ test("manual release 409 without snapshot or with zero publishable projects keep
     stopped: [],
   });
 
-  // 1. HTTP 409 without a fresh snapshot keeps #target disabled.
+  const error = "Volvé a intentarlo cuando se reabra la cola.";
   const noSnap = createReleaseModal409Harness(initial, async () =>
-    Response.json(
-      {
-        result: "blocked",
-        error: "El proyecto está en pausa. Reanudalo para crear una release.",
-      },
-      { status: 409 },
-    ),
+    Response.json({ result: "blocked", error }, { status: 409 }),
   );
   noSnap.getEl("new").onclick();
   await noSnap.env.submitMutation(noSnap.modalForm, noSnap.modalSubmit, "release");
+  const alert = noSnap.walk(noSnap.modalForm).find((n) => n.getAttribute?.("role") === "alert");
+  expect(noSnap.textOf(alert)).toContain(error);
   expect(noSnap.modalTarget.disabled).toBeTrue();
   expect(noSnap.modalSubmit.hidden).toBeTrue();
   expect(noSnap.modalSubmit.disabled).toBeTrue();
 
-  // 2. HTTP 409 with a fresh snapshot where all projects are paused keeps #target disabled.
+  // All projects paused in the new snapshot.
   const allPaused = sampleSnapshot({
     repos: [repo, "asaichi-coffee"],
     publish: [repo, "asaichi-coffee"],

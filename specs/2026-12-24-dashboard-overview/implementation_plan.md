@@ -95,3 +95,11 @@ For 37, use the existing activity feed and inventory in panel.js and activity.js
 For 40, separate the project buttons from their controlled regions in panel.js. Place those regions below the card container in normal document flow. Keep the active project by repository name when rendering updated data. Test the first, middle and last positions, switching, closing, keyboard focus, refresh and the phone strip.
 
 For 41, use the planner's PR inventory for the dashboard quota, current map, global settings and live meter. Keep other activity on the cards and support the previous worker's combined task and review rows. Check initial, refreshed and disconnected readings and update the operator guide and help.
+
+## Collapsible live activity and stable polling
+
+For 42, add `#live-toggle` (`Ocultar detalle` / `Mostrar detalle`), `#live-summary`, and `#live-body` in `src/page.ts` (removing `role="status"` from `#live-status`), and wire `localStorage` persistence (`stitch-live-collapsed`) with a `<= 690px` collapsed default in `src/ui/activity.js`. Replace unconditional `replaceChildren()` calls during 5-second polls with `reconcileKeyed()` and `updateActivityLine()`, route worker state transitions through `#notice-status`, enrich `#live-brief` with waiting counts and turn usage, and add the sticky `#live-log-paused` banner with `#live-log-resume` (**Ir al inicio**) in **Registro del worker**. Style collapsed state, sticky pause banner, and mobile `>= 44px` touch targets in `src/ui/panel.css` and `src/ui/processing.css`. Cover all behaviors in `src/dashboard-assets.test.ts` and update `README.md`, dashboard help in `src/page.ts`, and Chōwa records.
+
+## Task view for side-by-side evaluation
+
+For 43, add a section in `src/page.ts` and render it from `src/ui/panel.js` with the existing PR list, activity and rollout data. Map worker reasons to a lane, step and timing in one table with a literal fallback. Poll every ten seconds only while the route is open and redraw only on visible changes. Keep the diff inside the files the automatic interface release accepts, with styles in `src/ui/panel.css` and tests in `src/dashboard-ui.test.ts`. No worker or API changes.

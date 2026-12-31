@@ -197,3 +197,17 @@ Verified locally with the frozen install, Biome, TypeScript, 1,533 Bun tests and
 - [x] Keep task visibility, update help and verify the local dashboard tests (41).
 
 Local dashboard fixtures reproduced 2/4 with tasks alone. Verified 0/4 for three tasks across two projects, 1/4 during PR checks and one turn for a review alongside a task. Covered the previous worker's activity format and disconnected polling. Production was unchanged.
+
+## Collapsible live activity and stable polling
+
+- [x] Add `#live-toggle` (`Ocultar detalle` / `Mostrar detalle`), `#live-summary`, and `#live-body` with `<= 690px` default collapsed state and `localStorage` (`stitch-live-collapsed`) persistence across visits and 5-second polls (42).
+- [x] Reconcile live activity nodes in place by key (`reconcileKeyed` / `updateActivityLine`), route worker state transitions through `#notice-status` without `role="status"` on `#live-status`, enrich `#live-brief`, add the sticky `#live-log-paused` banner with **Ir al inicio**, and enforce mobile `>= 44px` touch targets (42).
+- [x] Update `README.md`, dashboard help in `src/page.ts`, `specs/2026-12-24-dashboard-overview/`, and automated tests in `src/dashboard-assets.test.ts`, then run local checks (42).
+
+Verified locally with strict Biome checks (`bun run check`), TypeScript (`bun run typecheck`), dashboard test suites (`bun test src/dashboard.test.ts src/dashboard-assets.test.ts`), and headless Chromium checks at mobile (`390x844`) and desktop (`1440x900`) widths confirming collapsed mobile default, `Mostrar detalle` / `Ocultar detalle` persistence across 5-second polls, 44px touch targets, text selection survival, and scrolled **Registro del worker** pause/resume flow. Production rollout remains separate.
+
+## Task view for side-by-side evaluation
+
+- [x] Add `#tareas` with the PR path, blocker, resolution and next attempt, leaving existing views unchanged (43).
+- [x] Cover classification, a closed queue, pagination and polling, update the operator guide and run local checks (43).
+- [ ] Fran compares it with Resumen and decides whether it replaces it (43).

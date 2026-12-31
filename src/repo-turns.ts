@@ -13,6 +13,9 @@ export class RepoTurns {
       effect?: { release: () => void; pending: number; flow: "loop" | "task" };
     }
   >();
+  get busy() {
+    return this.owners.size > 0;
+  }
   blocked = (_repo: string, _flow: Workflow) => false;
 
   planner?: {
@@ -77,7 +80,7 @@ export class RepoTurns {
   }
 }
 
-import { activeProjectBatch, runningRoutine } from "./project-evidence";
+import { importedBatchState, liveSelection, runningRoutine } from "./project-evidence";
 import { independentReview, pcCapacity, reserveProject } from "./project-planner";
 
 export { activeProjectBatch, runningRoutine } from "./project-evidence";
@@ -88,14 +91,25 @@ export function pcReviewBlocked(
   db: Database,
   repo: string,
   pr?: number,
-  offered?: number,
-  identity?: string,
-  kind?: string,
+  {
+    offered,
+    identity,
+    kind,
+    sha,
+  }: { offered?: number; identity?: string; kind?: string; sha?: string } = {},
 ) {
   const independent = !!(pr && identity && independentReview(db, repo, pr, identity));
   if (!pcCapacity(db, repo, offered, independent, kind)) return true;
-  const group = activeProjectBatch(db, repo);
-  if (group && (independent || !group.members.some((m) => m.pr === pr))) return true;
+  const state = importedBatchState(db, repo);
+  const selected = liveSelection(db, repo, Date.now(), state);
+  if (state?.active && independent) return true;
+  if (state && kind === "routine-review" && !selected.length) return true;
+  if (
+    selected.length &&
+    (pr !== undefined || state?.active) &&
+    !selected.some((m) => m.pr === pr && (!sha || m.sha === sha))
+  )
+    return true;
   if (
     !independent &&
     hasTable(db, "loop_busy") &&

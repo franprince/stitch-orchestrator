@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { integrationReady } from "./auto-recovery";
 import { actionsGate, checks, matchesRunPR, workflows } from "./ci";
 import { ApprovedWorker } from "./fixtures/approved-worker";
+import { registeredProject } from "./fixtures/project";
 import { type API, GitHubError } from "./github";
 import type { Board } from "./loop-api";
 import { Loops } from "./loops";
@@ -11,11 +12,13 @@ import { createVerifiedCommit } from "./original-pr";
 import { approvedBatch, pcWait } from "./pc-ci";
 import { requests } from "./pc-queue";
 import { projectRetry } from "./processing";
+import { refreshProjects, registrations, verifiedProjects } from "./project-registry";
 import { fullName, Queue } from "./queue";
 import { blockedReview } from "./review/review-report";
 import { reviewTarget } from "./review/review-requests";
 import { sweepFeedback } from "./stitch";
 import { type Batch, Worker } from "./worker";
+import { WorkerRollout } from "./worker-rollout";
 
 const sha = (c: string) => c.repeat(40);
 const base = sha("a"),
@@ -903,6 +906,74 @@ test("an approved recovery stranded by develop gets one fresh review, never cred
     s.runs.push(s.run(13));
     expect((await s.step()).state).toBe("closing");
   }
+});
+
+test("a pending PC check keeps its poll interval during a drain", async () => {
+  const s = fallback(true);
+  s.worker.draining = () => true;
+  let reads = 0;
+  let wakes = 0;
+  s.config.onRead = async () => {
+    reads++;
+  };
+  s.worker.onWake = () => {
+    wakes++;
+  };
+  await s.worker.tick([repo]);
+  expect(s.worker.projectCIWait(repo)).toBeDefined();
+  const first = reads;
+  expect(first).toBeGreaterThan(0);
+  await s.worker.tick([repo]);
+  expect(reads).toBe(first);
+  expect(wakes).toBe(0);
+});
+
+test("a catalog outage cannot hide an admitted PC wait or allow a rollout", () => {
+  const { worker } = fallback(true);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  const gate = new WorkerRollout(
+    db,
+    () => worker.turns.busy,
+    Date.now,
+    () => worker.waitingForPC(),
+  );
+  gate.command(["stage", source, base, "1"]);
+  gate.decide(source, "drain");
+  expect(gate.command(["lock", source, "c".repeat(32)])).toBe("busy");
+  refreshProjects(
+    db,
+    registrations(db)!.map((record) => ({ record })),
+  );
+  expect(verifiedProjects(db)).toEqual([]);
+  expect(gate.snapshot()?.projects).toEqual([repo]);
+  expect(gate.command(["lock", source, "c".repeat(32)])).toBe("busy");
+});
+
+test("draining collects successful PC checks without planning a new batch", async () => {
+  const s = fallback(true);
+  const w = s.worker;
+  const gate = new WorkerRollout(
+    w.q.db,
+    () => w.turns.busy,
+    Date.now,
+    () => w.waitingForPC(),
+  );
+  gate.command(["stage", source, base, "1"]);
+  gate.decide(source, "drain");
+  w.draining = () => gate.draining;
+  const planned: string[] = [];
+  w.plan = async (r) => {
+    planned.push(r);
+    return undefined;
+  };
+  expect(gate.snapshot()?.projects).toEqual([repo]);
+  expect(gate.command(["lock", source, "c".repeat(32)])).toBe("busy");
+  Object.assign(s.oldRun, s.run(12), { status: "completed", conclusion: "success" });
+  await w.tick([repo, "asaichi-coffee"]);
+  expect(w.projectCIWait(repo)).toBeUndefined();
+  expect(w.findById("isolated")?.state).toBe("closing");
+  expect(planned).toEqual([]);
 });
 
 test("PC fallback reserves only its project, even across a worker restart", async () => {

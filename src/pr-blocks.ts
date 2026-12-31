@@ -10,6 +10,7 @@ type PRBlock = {
   failed?: boolean;
   hideRetry?: boolean;
   retainTurn?: boolean;
+  retainUntil?: number;
 };
 
 export function prBlocks(db: Database, repo: string) {
@@ -24,8 +25,16 @@ export function prBlocks(db: Database, repo: string) {
   return blocks;
 }
 
+// GitHub settles an unconfirmed write long before this. Afterwards the PR
+// still needs a person, but the rest of the project must not wait for one.
+export { uncertainWriteMs } from "./project-evidence";
+
+export function retainsTurn(block: PRBlock | undefined, now: number) {
+  return !!block?.retainTurn && (block.retainUntil === undefined || now < block.retainUntil);
+}
+
 export function defersPR(block: PRBlock | undefined, now: number) {
-  return block && !block.retainTurn && (block.manual || (block.retryAt ?? 0) > now);
+  return block && !retainsTurn(block, now) && (block.manual || (block.retryAt ?? 0) > now);
 }
 
 // The final writer may discover a restriction after Loop has admitted a

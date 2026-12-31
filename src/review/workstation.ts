@@ -19,6 +19,7 @@ import { openDatabase } from "../queue";
 import { ReviewControls } from "../quota";
 import { pcReviewBlocked } from "../repo-turns";
 import { fromGitHub, oid } from "../review-patch";
+import { rolloutLocked } from "../rollout-guard";
 import { hasTable } from "../schema";
 import type { CodexOffer } from "./codex";
 import { githubFeedback } from "./github-review";
@@ -143,14 +144,12 @@ export async function claimCodex(
           const role = loopRole(row.kind);
           const settings = controls.read();
           if (
-            pcReviewBlocked(
-              db,
-              repo,
-              candidate.pr,
-              row.created,
-              settings.projects?.[repo]?.reviewer === "codex" ? identity : undefined,
-              row.kind,
-            ) ||
+            pcReviewBlocked(db, repo, candidate.pr, {
+              offered: row.created,
+              identity: settings.projects?.[repo]?.reviewer === "codex" ? identity : undefined,
+              kind: row.kind,
+              sha: candidate.sha,
+            }) ||
             !ready(repo, row.kind, settings) ||
             !role ||
             (row.kind !== "routine-review" &&
@@ -307,6 +306,7 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
         }
       }
       if (task[field]) return JSON.stringify(task[field]) === JSON.stringify(vote);
+      if (rolloutLocked(db)) return false;
       const result = JSON.stringify({ ...task, ...(vote ? { [field]: vote } : { failed: true }) });
       if (hasTable(db, "project_registry"))
         db.run(

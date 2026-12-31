@@ -109,6 +109,30 @@ class Production(unittest.TestCase):
             total_count=1, workflow_runs=[run])
         return run, branch, head
 
+    def test_reservation_during_final_identity_check_prevents_production_vm(self):
+        _, branch, head = self.verification_run()
+        vm = Mock()
+        received = []
+
+        def api(repo, path):
+            if path == "/branches/main":
+                received.append(path)
+            return self.data[path]
+
+        with tempfile.TemporaryDirectory() as home, patch.object(p, "inspect_run", return_value=("vm", "stitch-pc-3")):
+            receipt = pathlib.Path(home) / "production" / branch.split("/")[1]
+            receipt.parent.mkdir()
+            receipt.write_text(head)
+
+            def live():
+                if len(received) > 1:
+                    raise OSError("Projects queue unavailable")
+                return self.q
+
+            with self.assertRaisesRegex(OSError, "unavailable"):
+                p.process(self.q, pathlib.Path(home), api, agent.BILLING, live, vm, self.fail)
+            vm.assert_not_called()
+
     def test_resume_existing_production_receipt_and_retry_lost_completion(self):
         run, branch, head = self.verification_run()
 

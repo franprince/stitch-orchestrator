@@ -93,3 +93,31 @@ The first rollout exposed offers that expired during a PC reconnect with no furt
 ## PC pickup after a worker rollout
 
 Fran authorized a 15-second retry for an unavailable queue (33). Separate the PC reviewer's retry decision from the last message logged by concurrent reviews. Test failed pickup, recovery and long pauses with simulated responses. Update the operator guide. After merge, replace the standalone reviewer between jobs and verify the service. The worker image excludes the PC tools.
+
+## Completed reviews without a verdict
+
+For criterion 34, distinguish the terminal response inside the existing bot and commit checks. Leave the public state unknown and preserve the evidence digest. Use the passive hold path to release the selection while keeping all merge gates. Test the persisted selection after a tick with completed, running, malformed, incomplete and cached running reviews.
+
+## Clean reviews after a develop sync
+
+Fran authorized keeping the Codex approval when the PR's own change is identical and `develop` did not touch the same files (35). Take the reviewed commit from the trusted bot's clean summary, compare immutable trees in `carried-approval.ts` and store the result by head, base and reviewed commit. Use the same evidence before requesting a review and in the final merge check. Leave scope, Loop admission, CI and the manual path unchanged.
+
+## One PR or batch at a time
+
+Record one selection per project before dispatching reviews. Check membership when offering and claiming work, including PC pickup, queued manual requests and the external batch writer. Verify the complete set of PRs and heads before publication. Check the selection for Dependabot dispatch and PC pickup. Distinguish an outstanding request for human approval from an active review. Track completion separately for a live review, CI and an uncertain merge so one cannot prolong or release the others. Reconcile active reviews, CI and uncertain writes after a restart. Verify the order of selection, review, CI and merge from dispatch records for two projects, with both individual and grouped work. Keep the protected writer responsible for the pre-review synchronization (37) and the existing checks for reusing a GitHub review (35).
+
+On each Loop poll, record in `project_selection_idle` the first time Loop cannot advance a project and clear it when it can. Skip the poll during a Stitch backoff. Readers outside the cycle use `liveSelection`, which ignores a selection once the project has been idle for 15 minutes, unless a batch is integrating. Give the block for an unconfirmed protected write a `retainUntil` deadline and let `retainsTurn` decide retention in the cycle and in `defersPR`. Stamp a deadline on holds saved without one, because manual holds are never inspected again.
+
+## Follow-up to the review of 0925b09b
+
+Recheck manual actions against the live selection before each protected write. Count unanswered protected posts consistently across the dashboard and planner. Compare direct review commands with bot activity before carrying an approval. Reserve capacity for compatible peers before review, track source checks and split checks by exact revision, record Loop availability per project and collect sent dependency opinions independently of new dispatch.
+
+Keep the expected batch size while checking a surviving source after withdrawal. A read of its CI is allowed even when approval has expired. Compare direct commands to the exact local receipt before treating them as independent requests. Recheck the wait reason when a selected commit changes.
+
+## Follow-up to the review of 5026b3c2
+
+Read the local receipt once after GitHub feedback arrives. Separate the veto on carrying approval from the one-hour wait for a maintainer command. Persist a last observation for each pending operation and allow a reconciliation pass after a long restart. Keep the dashboard explicit about the manual merge guard.
+
+Check direct commands on the first read and the final review preflight, independently of eligibility for approval reuse. Expired commands still prevent reuse but no longer change the evidence for a fresh second opinion.
+
+Use the current head’s summary to date the response when earlier summaries remain. Keep the existing refusal of ambiguous current-head summaries.

@@ -12,6 +12,7 @@ type Env = Record<string, string | undefined>;
 export type Review = {
   createdAt?: string;
   identity?: string;
+  collectOnly?: boolean;
   pcOnly?: boolean;
   purpose: "review" | "scope" | "opinion";
   repo: string;
@@ -141,6 +142,7 @@ export async function routineReview(
     createdAt,
     identity,
     pcOnly,
+    collectOnly,
     context,
     proof,
     claimRefresh,
@@ -234,8 +236,14 @@ export async function routineReview(
     refreshBase,
   });
   const receiptKey: RoutineKey = { repo, kind, subject, revision };
+  // A reply from an older worker may arrive outside the current selection.
+  // Consume only its exact receipt. Do not send or transfer another request.
+  const existing = collectOnly ? effects.receipt(repo, kind, subject, revision) : undefined;
+  if (collectOnly && existing?.state !== "sent")
+    return { note: "Esperando la revisión seleccionada." };
   const transfer =
-    purpose === "review" ? effects.timeoutReview(repo, subject, revision, offer) : undefined;
+    existing ??
+    (purpose === "review" ? effects.timeoutReview(repo, subject, revision, offer) : undefined);
   const { receipt, fired } = transfer
     ? { receipt: transfer, fired: false }
     : await triggerRoutine(effects, {
@@ -285,6 +293,7 @@ export async function routineReview(
       : await routineResult(api, target, job, task);
   if (
     !reply &&
+    !collectOnly &&
     purpose === "review" &&
     !fired &&
     !task.provider &&
