@@ -1458,6 +1458,102 @@ test("polling review read failure aborts sibling job waiting in beforeSend reval
   expect(s.current().state).toBe("hold");
 });
 
+test("queued publish waiting in a saturated limiter does not start after pause or sibling failure", async () => {
+  const batchItems = Array.from({ length: 5 }, (_, idx) => {
+    const pr = 11 + idx;
+    return {
+      pr,
+      paths: [`src/f${pr}.ts`],
+      head_sha: (idx + 1).toString(16).padStart(2, "0").repeat(20),
+      lines: 2,
+    };
+  });
+  for (const trigger of ["pause", "failure"] as const) {
+    const s = sandbox(batchItems);
+    const baseApi = s.api;
+    const heldPaths = new Set([
+      "issues/12/comments?per_page=100",
+      "pulls/12/reviews?per_page=100",
+      "issues/13/comments?per_page=100",
+      "pulls/13/reviews?per_page=100",
+      "issues/14/comments?per_page=100",
+    ]);
+    const readCounts = new Map<string, number>();
+    let heldCount = 0;
+    let onSaturated!: () => void;
+    const saturated = new Promise<void>((resolve) => {
+      onSaturated = resolve;
+    });
+    let releaseHeld!: () => void;
+    const holdGate = new Promise<void>((resolve) => {
+      releaseHeld = resolve;
+    });
+    let pr11ActionsCalls = 0;
+    let queuedBeforeInterrupt = false;
+    let interrupted = false;
+    const postsAfterInterrupt: string[] = [];
+
+    const origSave = s.worker.save.bind(s.worker);
+    s.worker.save = ((...args: Parameters<typeof origSave>) => {
+      origSave(...args);
+      const [batch] = args;
+      if (!interrupted && heldCount === heldPaths.size && batch.cloud?.phase === "sending") {
+        queuedBeforeInterrupt = true;
+        // Let requestCodex() synchronously enqueue PR #11's POST into the saturated limiter
+        // before triggering the interruption and releasing the held limiter slots.
+        queueMicrotask(() => {
+          interrupted = true;
+          if (trigger === "pause") {
+            s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
+          }
+          releaseHeld();
+        });
+      }
+    }) as typeof s.worker.save;
+
+    s.worker.client =
+      () =>
+      async (p, m = "GET", body) => {
+        if (m === "POST") {
+          if (interrupted) postsAfterInterrupt.push(p);
+          return baseApi(p, m, body);
+        }
+        if (m === "GET" && heldPaths.has(p)) {
+          const count = (readCounts.get(p) ?? 0) + 1;
+          readCounts.set(p, count);
+          // Call 1 is initialization; call 2 is the post-init feedback recheck inside advanceJob.
+          if (count === 2) {
+            heldCount++;
+            if (heldCount === heldPaths.size) onSaturated();
+            await holdGate;
+            if (trigger === "failure" && p === "issues/12/comments?per_page=100") {
+              throw new GitHubError(500, "GET", p);
+            }
+          }
+        }
+        if (m === "GET" && p.startsWith("actions/runs?") && p.includes(batchItems[0].head_sha)) {
+          pr11ActionsCalls++;
+          // Call 1 is batch-level beforeSend(); call 2 is PR #11's per-PR beforeSend().
+          if (pr11ActionsCalls === 2) {
+            await saturated;
+          }
+        }
+        return baseApi(p, m, body);
+      };
+
+    await s.start();
+    expect(heldCount).toBe(5);
+    expect(queuedBeforeInterrupt).toBeTrue();
+    expect(postsAfterInterrupt).toEqual([]);
+    expect(s.posts).toHaveLength(0);
+    expect(s.current().state).toBe("hold");
+    expect(s.current().cloud?.phase).toBe("review");
+    if (trigger === "pause") {
+      expect(s.current().message).toBe("Revisión interrumpida por una pausa.");
+    }
+  }
+});
+
 test("rechecks Codex feedback before posting a mention when Codex starts or completes during prefetch", async () => {
   const item1 = {
     pr: 11,

@@ -116,6 +116,12 @@ async function fire(ctx: Context, b: CloudBatch, job: Job, validation: boolean):
 
 export class EmptyReviewMessage extends Error {}
 
+class AbortedBeforeSendError extends Error {
+  constructor() {
+    super("Revisión interrumpida");
+  }
+}
+
 export async function routineResult(
   api: API,
   b: Pick<Batch, "base_sha">,
@@ -372,27 +378,49 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
     if (b.state !== "awaiting") return;
     rawSave();
   };
-  ctx = { ...ctx, api: (path, method, data) => limit(() => api(path, method, data)), save };
   let sendingCount = 0;
   let ambiguousFailure = false;
   let aborted = false;
+  const isInterrupted = () => aborted || b.state !== "awaiting" || Boolean(ctx.stopped?.());
+  ctx = {
+    ...ctx,
+    api: (path, method, data) =>
+      limit(async () => {
+        if (isInterrupted()) throw new AbortedBeforeSendError();
+        try {
+          return await api(path, method, data);
+        } catch (error) {
+          aborted = true;
+          throw error;
+        }
+      }),
+    save,
+  };
   // A restart after the outbound request but before persisting its receipt must
   // never duplicate a mention, validation or integration.
   const sendJob: SendFn = async (item, job, fn) => {
-    if (aborted || b.state !== "awaiting") throw Error("Revisión interrumpida");
+    if (isInterrupted()) throw Error("Revisión interrumpida");
     try {
       await ctx.beforeSend(item);
     } catch (error) {
       aborted = true;
       throw error;
     }
-    if (aborted || b.state !== "awaiting" || ctx.stopped?.()) throw Error("Revisión interrumpida");
+    if (isInterrupted()) throw Error("Revisión interrumpida");
     sendingCount++;
     b.cloud.phase = "sending";
     ctx.save();
     try {
       await fn();
     } catch (error) {
+      if (error instanceof AbortedBeforeSendError) {
+        sendingCount--;
+        if (sendingCount === 0 && !ambiguousFailure) {
+          b.cloud.phase = "review";
+          ctx.save();
+        }
+        throw error;
+      }
       if (!isRejected(error)) {
         ambiguousFailure = true;
         aborted = true;
@@ -447,26 +475,31 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
   const initialized = !b.cloud.jobs.length;
   const prefetched = new Map<string, Prefetch>();
   if (initialized) {
-    if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+    if (isInterrupted()) throw Error("Revisión interrumpida");
     const results = await mapWithConcurrency(
       b.items,
       inspectConcurrency,
       async (item) => {
-        if (ctx.stopped?.()) throw Error("Revisión interrumpida");
-        const [source, feedback] = await Promise.all([
-          fromGitHub(ctx.api, b.repo, b.base_sha, item),
-          githubFeedback(ctx.api, item),
-        ]);
-        return {
-          item,
-          source,
-          feedback,
-          job: githubPlan(source, feedback, b.attempt, b.selector),
-        };
+        if (isInterrupted()) throw Error("Revisión interrumpida");
+        try {
+          const [source, feedback] = await Promise.all([
+            fromGitHub(ctx.api, b.repo, b.base_sha, item),
+            githubFeedback(ctx.api, item),
+          ]);
+          return {
+            item,
+            source,
+            feedback,
+            job: githubPlan(source, feedback, b.attempt, b.selector),
+          };
+        } catch (error) {
+          aborted = true;
+          throw error;
+        }
       },
-      ctx.stopped,
+      isInterrupted,
     );
-    if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+    if (isInterrupted()) throw Error("Revisión interrumpida");
     const jobs: Job[] = [];
     for (const { item, source, feedback, job } of results) {
       jobs.push(job);
@@ -488,24 +521,23 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
       !b.primaryReviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
   );
   if (!pending.length) return b.items.length === b.primaryReviews.length;
-  const shouldStop = () => aborted || Boolean(ctx.stopped?.());
   await mapWithConcurrency(
     pending,
     inspectConcurrency,
     async (job) => {
-      if (shouldStop()) throw Error("Revisión interrumpida");
+      if (isInterrupted()) throw Error("Revisión interrumpida");
       try {
         const pre = initialized ? prefetched.get(feedbackKey(job)) : await prefetchJob(ctx, b, job);
-        if (shouldStop()) throw Error("Revisión interrumpida");
+        if (isInterrupted()) throw Error("Revisión interrumpida");
         await advanceJob(ctx, b, job, pre, sendJob);
       } catch (error) {
         aborted = true;
         throw error;
       }
     },
-    shouldStop,
+    isInterrupted,
   );
-  if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+  if (isInterrupted()) throw Error("Revisión interrumpida");
   return b.items.length === b.primaryReviews.length;
 }
 
