@@ -623,6 +623,9 @@ export class Worker {
   findPending(repo: Repo) {
     return this.store.findPending(repo);
   }
+  findPendingForRepos(repos: Repo[]) {
+    return this.store.findPendingForRepos(repos);
+  }
   supersededPRs(repo: Repo) {
     return this.store.supersededPRs(repo);
   }
