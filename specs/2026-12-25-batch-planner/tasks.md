@@ -192,3 +192,7 @@ The follow-up passed strict Biome, TypeScript, 1,807 Bun tests and 177 PC tests 
 - [x] Check the manual merge explanation, specs and local CI.
 
 The command timeout and two marker expiry tests reproduced the stalls on `5026b3c2`. They passed after the changes. The receipt race and manual merge dialog tests passed. Local verification passed with Bun 1.4.5, Git 2.98.0, strict Biome, TypeScript, 1,811 Bun tests and 177 PC CI tests. External services were simulated. No production rollout.
+
+- [x] Verify that a fresh command before the first summary or during preflight prevents a duplicate POST, then permits one request after expiry.
+
+The duplicate POST regression failed on `966194c7` and passed after the fix. Strict Biome, TypeScript, 1,812 Bun tests and 177 PC CI tests passed locally.

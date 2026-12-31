@@ -117,3 +117,5 @@ Keep the expected batch size while checking a surviving source after withdrawal.
 ## Follow-up to the review of 5026b3c2
 
 Read the local receipt once after GitHub feedback arrives. Separate the veto on carrying approval from the one-hour wait for a maintainer command. Persist a last observation for each pending operation and allow a reconciliation pass after a long restart. Keep the dashboard explicit about the manual merge guard.
+
+Check direct commands on the first read and the final review preflight, independently of eligibility for approval reuse. Expired commands still prevent reuse but no longer change the evidence for a fresh second opinion.

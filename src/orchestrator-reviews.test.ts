@@ -1604,3 +1604,30 @@ test("a local receipt arriving during the GitHub read prevents approval reuse", 
   expect(state.writes).toEqual([]);
   expect(proof.reads).toBe(0);
 });
+
+test("a direct command before the first summary also stops a concurrent automatic POST", async () => {
+  for (const arrivesOn of [1, 2]) {
+    const { manual, state, ready } = synchronized();
+    state.comments = [];
+    const inner = manual.client(num);
+    let reads = 0;
+    const command = {
+      id: 89,
+      user: { login: "owner", type: "User" },
+      author_association: "OWNER",
+      body: "@codex review",
+      created_at: new Date().toISOString(),
+    };
+    manual.client = () => async (path, method, body) => {
+      if (path === "issues/32/comments?per_page=100" && ++reads === arrivesOn)
+        state.comments.push(command);
+      return inner(path, method, body);
+    };
+    await manual.advance(ready, authorized, allowScope);
+    expect(state.writes).toEqual([]);
+    expect(await manual.advance(ready, authorized, allowScope)).toBe("review_pending");
+    command.created_at = new Date(Date.now() - 3600001).toISOString();
+    expect(await manual.advance(ready, authorized, allowScope)).toBe("sent");
+    expect(state.writes).toEqual(request);
+  }
+});
