@@ -2265,7 +2265,7 @@ test("batch recovery route enforces auth/origin/CSRF, respects pauses, and repor
   await login();
   const state = async () => await (await send("/data")).json();
   const first = await state();
-  expect(panel.listBatches().items[0]).toMatchObject({
+  expect(first.currentBatches[0]).toMatchObject({
     id: "held1",
     inspected: sha,
     ciUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/99",
@@ -12002,10 +12002,8 @@ test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility with
     code: "has-pr",
     reason: "El lote ya tiene un PR de integración abierto.",
   });
-  for (const id of ["done-batch", "disabled-repo-hold"]) {
-    expect(byId.has(id)).toBeTrue();
-    expect(byId.get(id).recoveryEligibility).toBeUndefined();
-  }
+  expect(byId.get("done-batch").recoveryEligibility).toBeUndefined();
+  expect(byId.get("disabled-repo-hold").recoveryEligibility).toBeUndefined();
 
   const detailRes = await send("/batch?id=eligible-hold");
   expect(detailRes.status).toBe(200);

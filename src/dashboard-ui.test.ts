@@ -1106,6 +1106,21 @@ test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and
     },
     "merging",
   );
+  worker.save(
+    {
+      repo: "alpha",
+      id: "compat-hold-recoverable",
+      attempt: 1,
+      base_sha: "a".repeat(40),
+      started: now - 5_000,
+      state: "hold",
+      session: "cse_compat_session",
+      items: [{ pr: 13, head_sha: "b".repeat(40), paths: ["src/a3.ts"] }],
+    },
+    "hold",
+    "",
+    { code: "missing_files" },
+  );
   const panel = new Dashboard(
     worker,
     new Releases(worker.q.db),
@@ -1138,8 +1153,9 @@ test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and
     expect("currentBatchesTotal" in v2Data).toBeFalse();
 
     // 2. Legacy stitch-ui / open browser tab request (no x-stitch-snapshot header) preserves
-    //    the original latest=1 query: first page of 6 batches and total of 10 (2 active + 8 done),
-    //    and must not receive a cross-version 304 when sending the v2 ETag.
+    //    the original latest=1 query: first page of 6 batches, total of 11 (1 hold + 2 active + 8 done),
+    //    pre-computed recoveryEligibility on recoverable batches, and must not receive a cross-version 304
+    //    when sending the v2 ETag.
     const legacyRes = await panel.handle(
       new Request(origin + "/dashboard/data", {
         headers: { cookie, accept: "application/json", "if-none-match": v2Etag! },
@@ -1151,16 +1167,22 @@ test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and
     expect(legacyEtag).not.toBe(v2Etag);
     const legacyData = (await legacyRes.json()) as Record<string, unknown>;
     expect(Array.isArray(legacyData.currentBatches)).toBeTrue();
-    expect(legacyData.currentBatches as Array<{ id: string }>).toHaveLength(6);
-    expect((legacyData.currentBatches as Array<{ id: string }>).map((b) => b.id)).toEqual([
+    const legacyBatches = legacyData.currentBatches as Array<{
+      id: string;
+      recoveryEligibility?: { eligible: boolean; timeout?: boolean };
+    }>;
+    expect(legacyBatches).toHaveLength(6);
+    expect(legacyBatches.map((b) => b.id)).toEqual([
+      "compat-hold-recoverable",
       "compat-active-2",
       "compat-active-1",
       "compat-done-8",
       "compat-done-7",
       "compat-done-6",
-      "compat-done-5",
     ]);
-    expect(legacyData.currentBatchesTotal).toBe(10);
+    expect(legacyBatches[0]?.recoveryEligibility).toEqual({ eligible: true });
+    expect(legacyBatches[3]?.recoveryEligibility).toBeUndefined();
+    expect(legacyData.currentBatchesTotal).toBe(11);
 
     // 3. Matching v2 ETag returns 304 Not Modified, and sending legacy ETag with v2 header returns 200.
     const v2NotModified = await panel.handle(
