@@ -212,10 +212,10 @@ Verified locally with strict Biome checks (`bun run check`), TypeScript (`bun ru
 - [x] Cover classification, a closed queue, pagination and polling, update the operator guide and run local checks (43).
 - [ ] Fran compares it with Resumen and decides whether it replaces it (43).
 
-## Idle polling and worker history (44–45)
+## Idle polling and worker history (44–47)
 
 - [x] Reduce idle polling while preserving active work, health and wakeups on both workers.
 - [x] Limit periodic history to useful changes and failures without hiding live work or manual actions.
 - [x] Verify transitions and regression tests, update Spanish help and the operator guide and run local checks.
-- [x] Verify held dependency PRs, concurrent reconciliation, job ordering and incomplete workflow evidence (46).
+- [x] Verify held dependency PRs, reason changes, interrupted pagination, concurrent reconciliation, job ordering and incomplete workflow evidence (46).
 - [x] Verify Loop failures, accepted manual actions and release wait transitions. Align dashboard and operator guidance (47).

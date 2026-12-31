@@ -2840,7 +2840,7 @@ test("GitHub polling slows only on clean empty inventories and suppresses unchan
         },
         { preconnect: fetch.preconnect },
       ),
-      60_000,
+      "loop",
     );
   try {
     await poll();

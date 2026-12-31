@@ -61,6 +61,7 @@ type DependencyStatusSnapshot = {
   deferredRepos: string[];
 };
 const minute = 60000;
+export const dependencyRetryMs = 45_000;
 const attention = (s: Status) => s === "blocked" || s === "unresolved";
 class PersistenceError extends Error {}
 
@@ -164,7 +165,10 @@ export class Dependencies {
   }
   private row(repo: string, pr: number) {
     return this.db
-      .query<Row, [string, number]>("SELECT * FROM dependency_prs WHERE repo=? AND pr=?")
+      .query<Row & { reason: string | null }, [string, number]>(
+        `SELECT * FROM dependency_prs LEFT JOIN dependency_pr_reasons USING(repo,pr)
+         WHERE repo=? AND pr=?`,
+      )
       .get(repo, pr);
   }
   private save(x: Dependency, status: Status, pc?: PCRequest, reason?: DependabotReasonCode) {
@@ -218,8 +222,14 @@ export class Dependencies {
     } catch (e) {
       throw new PersistenceError("Failed to persist dependency PR state", { cause: e });
     }
-    if (old?.status !== state || old.head !== x.head || old.base !== x.base) {
-      this.activity?.record(x.repo + " · Dependabot #" + x.pr + " · " + state);
+    if (
+      old?.status !== state ||
+      old.head !== x.head ||
+      old.base !== x.base ||
+      (old.reason ?? undefined) !== storedReason
+    ) {
+      const detail = storedReason ? " · " + storedReason : "";
+      this.activity?.record(x.repo + " · Dependabot #" + x.pr + " · " + state + detail);
       console.log("Dependabot", x.repo, x.pr, x.head.slice(0, 8), state);
     }
     return state;
@@ -262,7 +272,7 @@ export class Dependencies {
         done();
       }
     });
-    return retrySoon ? 45_000 : 5 * minute;
+    return retrySoon ? dependencyRetryMs : 5 * minute;
   }
   private async reconcile(api: API, prior: Row) {
     let settled = false;
@@ -303,9 +313,11 @@ export class Dependencies {
     );
   }
   private async scan(repo: string, api: API, busy: (repo: string) => boolean) {
+    const shouldStop = () => busy(repo) || !active(this.controls, repo);
     const open = new Map<number, { head: string; branch: string }>();
     for (let page = 1; ; page++) {
       const list = await api("pulls?state=open&base=develop&per_page=100&page=" + page);
+      if (shouldStop()) return true;
       if (!Array.isArray(list)) throw Error("Missing PR list");
       for (const p of list)
         if (candidate(p, repo)) open.set(p.number, { head: p.head.sha, branch: p.head.ref });
@@ -320,8 +332,6 @@ export class Dependencies {
     );
     let reconcilePending = false;
     if (stale.length) {
-      const shouldStop = () => busy(repo) || !active(this.controls, repo);
-      if (shouldStop()) return true;
       await mapWithConcurrency(
         stale,
         8,
@@ -343,7 +353,7 @@ export class Dependencies {
       return old && running(old.status) ? -1 : (old?.updated ?? 0);
     };
     for (const [pr, ref] of [...open].sort(([a], [b]) => rank(a) - rank(b))) {
-      if (busy(repo) || !active(this.controls, repo)) return true;
+      if (shouldStop()) return true;
       const old = rowsByPr.get(pr) ?? null;
       if (!this.admitted(old)) continue;
       if (

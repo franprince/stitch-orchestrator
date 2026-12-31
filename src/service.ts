@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { mapWithConcurrency } from "./concurrency";
 import { coordinateWork } from "./coordinate-work";
 import { Dashboard } from "./dashboard";
-import { Dependencies } from "./dependabot";
+import { Dependencies, dependencyRetryMs } from "./dependabot";
 import { projectAPI } from "./github";
 import { statusResponse } from "./health";
 import { ServiceLifecycle } from "./lifecycle";
@@ -278,7 +278,7 @@ if (cmd === "refresh-release") {
   panel.loops?.poll();
   const dependenciesTask = lifecycle.schedule({
     name: "dependencies",
-    intervalMs: 45_000,
+    intervalMs: dependencyRetryMs,
     run: () =>
       worker.activity.poll("Revisar actualizaciones de Dependabot", async () => {
         try {
@@ -291,7 +291,7 @@ if (cmd === "refresh-release") {
         } catch {
           worker.activity.record("Dependabot · Comprobación aplazada");
           console.warn("Dependabot scan deferred");
-          return 45_000;
+          return undefined;
         }
       }),
   });
@@ -454,7 +454,7 @@ if (cmd === "refresh-release") {
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Discover PRs for every import, regardless of integration capabilities.
     panel.metrics.activity = worker.activity;
-    void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
+    void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? "loop" : "standard");
   }
   const releaseHistory =
     process.env.GITHUB_TOKEN && panel.login.ready

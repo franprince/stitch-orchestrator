@@ -1369,14 +1369,15 @@ export class Metrics {
     repos: Repo[] | (() => Repo[]),
     stopped: (r: Repo) => boolean = () => false,
     request: typeof fetch = fetch,
-    interval = 300000,
+    mode: "standard" | "loop" = "standard",
   ) {
     if (this.stopping) return;
     const targets = typeof repos === "function" ? repos() : repos;
     const work = () => this.refresh(targets, stopped, request);
     await (this.activity ? this.activity.poll("Actualizar PRs y checks de GitHub", work) : work());
     if (this.stopping) return;
-    const delay = interval === 60_000 && this.idleInventory(targets, stopped) ? 120_000 : interval;
-    this.pollTimer = setTimeout(() => void this.poll(repos, stopped, request, interval), delay);
+    const delay =
+      mode === "standard" ? 300_000 : this.idleInventory(targets, stopped) ? 120_000 : 60_000;
+    this.pollTimer = setTimeout(() => void this.poll(repos, stopped, request, mode), delay);
   }
 }
