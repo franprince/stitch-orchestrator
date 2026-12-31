@@ -3552,12 +3552,13 @@ test("PR435 restoring Loop must still collect the dispatched Dependabot opinion"
   expect(f.writes).toEqual([["pulls/12/merge", "PUT", { sha: head, merge_method: "merge" }]]);
 });
 
-test("Dependencies.scan reconciles stale PRs concurrently, respects shouldStop, and avoids redundant row lookups", async () => {
+test("Dependencies.scan reconciles stale PRs concurrently with bounded concurrency, respects shouldStop, and avoids redundant row lookups", async () => {
   const f = fixture();
   registeredProject(f.db, store);
   const now = Date.now();
-  // Seed 4 stale PRs (not in open list) and 3 open PRs (recently blocked so they skip advance).
-  for (const prNum of [101, 102, 103, 104]) {
+  // Seed 10 stale PRs (not in open list, > concurrency limit 8) and 3 open PRs (recently blocked so they skip advance).
+  const stalePrs = Array.from({ length: 10 }, (_, i) => 101 + i);
+  for (const prNum of stalePrs) {
     f.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
       store,
       prNum,
@@ -3589,7 +3590,8 @@ test("Dependencies.scan reconciles stale PRs concurrently, respects shouldStop, 
     ]);
   }
 
-  const reconcileBarrier = createBarrier(4, "Dependencies.scan parallel reconcile");
+  let inFlight = 0;
+  let maxInFlight = 0;
   let rowQueries = 0;
   const origQuery = f.db.query.bind(f.db);
   f.db.query = ((sql: string) => {
@@ -3603,8 +3605,14 @@ test("Dependencies.scan reconciles stale PRs concurrently, respects shouldStop, 
     const match = path.match(/^pulls\/(\d+)$/);
     if (match) {
       const prNum = Number(match[1]);
-      await reconcileBarrier();
-      return { number: prNum, state: "closed", merged: false, head: { sha: head } };
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise<void>((resolve) => queueMicrotask(resolve));
+        return { number: prNum, state: "closed", merged: false, head: { sha: head } };
+      } finally {
+        inFlight--;
+      }
     }
     throw Error(`Unexpected path: ${path}`);
   };
@@ -3612,20 +3620,16 @@ test("Dependencies.scan reconciles stale PRs concurrently, respects shouldStop, 
   const deps = new Dependencies(f.db, [store], () => api);
   await deps.tick();
 
-  // All 4 stale PRs should be reconciled to closed.
+  // All 10 stale PRs should be reconciled to closed with bounded concurrency of 8 (detects sequential execution).
   const statuses = f.db
     .query<{ pr: number; status: string }, [string]>(
-      "SELECT pr, status FROM dependency_prs WHERE repo=? AND pr IN (101,102,103,104) ORDER BY pr",
+      "SELECT pr, status FROM dependency_prs WHERE repo=? AND pr BETWEEN 101 AND 110 ORDER BY pr",
     )
     .all(store);
-  expect(statuses).toEqual([
-    { pr: 101, status: "closed" },
-    { pr: 102, status: "closed" },
-    { pr: 103, status: "closed" },
-    { pr: 104, status: "closed" },
-  ]);
-  // Only the 4 save() calls inside reconcile should query this.row; 0 lookups for the 3 open PRs.
-  expect(rowQueries).toBe(4);
+  expect(statuses).toEqual(stalePrs.map((pr) => ({ pr, status: "closed" })));
+  expect(maxInFlight).toBe(8);
+  // Only the 10 save() calls inside reconcile should query this.row; 0 lookups for the 3 open PRs.
+  expect(rowQueries).toBe(10);
 
   // Verify shouldStop halts scheduling additional reconcile calls and exits scan when busy becomes true.
   const f2 = fixture();
@@ -3656,15 +3660,15 @@ test("Dependencies.scan reconciles stale PRs concurrently, respects shouldStop, 
     if (match) {
       const prNum = Number(match[1]);
       reconciled.push(prNum);
-      becomeBusy = true;
-      await new Promise((r) => setTimeout(r, 10));
+      if (reconciled.length === 8) becomeBusy = true;
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
       return { number: prNum, state: "closed", merged: false, head: { sha: head } };
     }
     throw Error(`Unexpected path: ${path}`);
   };
   const deps2 = new Dependencies(f2.db, [store], () => stopApi);
   await deps2.tick(() => becomeBusy);
-  // Concurrency is 8, so at most the initial 8 in-flight calls start before shouldStop halts scheduling.
-  expect(reconciled.length).toBeLessThanOrEqual(8);
+  // Concurrency is 8, so once busy flips during the initial wave of 8, remaining stale PRs are not scheduled.
+  expect(reconciled).toHaveLength(8);
   expect(developChecked).toBe(false);
 });
