@@ -311,7 +311,14 @@ test("#help renders search, four topic tabs, plain-language default copy, and co
 // Runs the #tareas block of the panel on a DOM reduced to classes and text.
 async function tasksView(
   rows: any[],
-  { rollout, loops = [], background = [], initialRepo = "", withEtags = false }: any = {},
+  {
+    rollout,
+    loops = [],
+    background = [],
+    initialRepo = "",
+    withEtags = false,
+    timeOfDay = () => "20:00",
+  }: any = {},
 ) {
   const source = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
   const start = source.indexOf("const taskSteps");
@@ -335,7 +342,7 @@ async function tasksView(
   });
   const view = node("view");
   const repoEl = { value: initialRepo };
-  const state = { open: true, rows, pages: 2, version: 1 };
+  const state = { open: true, rows, pages: 2, version: 1, failRows: false };
   const requests: string[] = [];
   const requestHeaders: Array<string | null> = [];
   let jsonParses = 0;
@@ -377,7 +384,7 @@ async function tasksView(
     workerForm: () => node("form"),
     stopped: () => false,
     plural: (n: number, one: string, many: string) => (n === 1 ? one : many),
-    timeOfDay: () => "20:00",
+    timeOfDay,
     dependabotStates: {},
     captureFocusTarget: () => null,
     restoreFocusIfUnfocused() {},
@@ -388,6 +395,9 @@ async function tasksView(
       requestHeaders.push(inm);
       if (path === "/dashboard/activity") {
         throw Error("tasksPanel must not poll /dashboard/activity directly");
+      }
+      if (state.failRows) {
+        return new Response(null, { status: 503 });
       }
       const url = new URL(path, origin);
       const at = Number(url.searchParams.get("page"));
@@ -602,4 +612,74 @@ test("Tareas forwards repo filter, caches per-page ETags across 304s, invalidate
   view.notifyActivity({ offline: false, at: Date.now() });
   expect(view.text()).not.toContain("No se pudo leer el estado del worker");
   expect(view.requests.some((r) => r.startsWith("/dashboard/activity"))).toBe(false);
+});
+
+test("Tareas keeps the failed source timestamp when the other source keeps succeeding", async () => {
+  const realDateNow = Date.now;
+  const formatUtcTime = (stamp: number) =>
+    new Intl.DateTimeFormat("es-AR", {
+      timeZone: "UTC",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(new Date(stamp));
+  let now = Date.UTC(2026, 0, 1, 10, 0, 0);
+  Date.now = () => now;
+  try {
+    const view = await tasksView(
+      [taskPR(1, "eligible", "Pendiente de verificación antes de enviarlo a la rutina de Claude.")],
+      { initialRepo: "app", withEtags: true, timeOfDay: formatUtcTime },
+    );
+
+    // Activity goes offline after the 10:00 reading.
+    view.notifyActivity({ offline: true });
+    expect(view.text()).toContain("Lo que ves es de las 10:00. Se vuelve a consultar solo.");
+
+    // Repeated successful task polls at 10:05, 10:10, and 10:15 must NOT advance the alert time.
+    for (const [minute, forbidden] of [
+      [5, "10:05"],
+      [10, "10:10"],
+      [15, "10:15"],
+    ] as const) {
+      now = Date.UTC(2026, 0, 1, 10, minute, 0);
+      view.timers.shift()?.();
+      await Bun.sleep(5);
+      expect(view.text()).toContain("Lo que ves es de las 10:00. Se vuelve a consultar solo.");
+      expect(view.text()).not.toContain(forbidden);
+    }
+
+    // If tasks also fail at 10:20, the alert must still reflect the oldest failed source (10:00).
+    now = Date.UTC(2026, 0, 1, 10, 20, 0);
+    view.state.failRows = true;
+    view.timers.shift()?.();
+    await Bun.sleep(5);
+    expect(view.text()).toContain("Lo que ves es de las 10:00. Se vuelve a consultar solo.");
+    expect(view.text()).not.toContain("10:15");
+
+    // Recovery of both sources at 10:25 clears the alert.
+    now = Date.UTC(2026, 0, 1, 10, 25, 0);
+    view.state.failRows = false;
+    view.notifyActivity({ offline: false, at: now });
+    await Bun.sleep(5);
+    expect(view.text()).not.toContain("No se pudo leer el estado del worker");
+
+    // Symmetric case: tasks fail at 10:30 while activity keeps succeeding at 10:35 and 10:40.
+    now = Date.UTC(2026, 0, 1, 10, 30, 0);
+    view.state.failRows = true;
+    view.timers.shift()?.();
+    await Bun.sleep(5);
+    expect(view.text()).toContain("Lo que ves es de las 10:25. Se vuelve a consultar solo.");
+
+    for (const [minute, forbidden] of [
+      [35, "10:35"],
+      [40, "10:40"],
+    ] as const) {
+      now = Date.UTC(2026, 0, 1, 10, minute, 0);
+      view.notifyActivity({ offline: false, at: now });
+      expect(view.text()).toContain("Lo que ves es de las 10:25. Se vuelve a consultar solo.");
+      expect(view.text()).not.toContain(forbidden);
+    }
+  } finally {
+    Date.now = realDateNow;
+  }
 });

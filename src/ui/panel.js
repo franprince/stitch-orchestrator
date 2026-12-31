@@ -7311,17 +7311,31 @@ function createTasksPanel() {
   let inFlightRepo = null;
   let loadSeq = 0;
   let rowsAt = 0;
+  let activityAt = 0;
   let rowsFailed = false;
   let activityFailed = false;
   let signature = "";
+
+  function syncFeedStatus() {
+    feed.failed = rowsFailed || activityFailed;
+    if (rowsFailed && activityFailed) {
+      feed.at = rowsAt && activityAt ? Math.min(rowsAt, activityAt) : 0;
+    } else if (activityFailed) {
+      feed.at = activityAt;
+    } else if (rowsFailed) {
+      feed.at = rowsAt;
+    } else {
+      feed.at = Math.max(rowsAt, activityAt);
+    }
+  }
 
   function syncActivity() {
     if (!activityBoard) return;
     const wasOffline = activityFailed;
     feed.activity = activityBoard.last ?? null;
     activityFailed = Boolean(activityBoard.offline);
-    feed.failed = rowsFailed || activityFailed;
-    if (!activityFailed && activityBoard.at) feed.at = Math.max(feed.at, activityBoard.at);
+    if ((!activityFailed || !activityAt) && activityBoard.at) activityAt = activityBoard.at;
+    syncFeedStatus();
     if (wasOffline && !activityFailed && rowsFailed && tasksView()) void load();
   }
   if (activityBoard?.listeners) {
@@ -7398,11 +7412,12 @@ function createTasksPanel() {
       if (!result || seq !== loadSeq) return;
       rowsFailed = false;
       rowsAt = Date.now();
-      Object.assign(feed, { rows: result.rows, at: rowsAt, failed: activityFailed });
+      feed.rows = result.rows;
+      syncFeedStatus();
     } catch {
       if (seq !== loadSeq) return;
       rowsFailed = true;
-      feed.failed = true;
+      syncFeedStatus();
     } finally {
       if (seq === loadSeq) {
         loading = false;
