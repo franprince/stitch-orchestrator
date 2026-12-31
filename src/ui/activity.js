@@ -358,6 +358,7 @@
 
   const liveCollapseKey = "stitch-live-collapsed";
   let last;
+  let activityEtag = null;
   let offline = false;
   let pending = false;
   let lastWorkerState = null;
@@ -604,24 +605,47 @@
       if (last) updateLog(groupActivity(last, data).operations);
     };
 
+  function publishActivity() {
+    activityBoard.last = last ?? null;
+    activityBoard.offline = offline;
+    if (!offline && last) activityBoard.at = last.now || Date.now();
+    if (activityBoard.listeners) {
+      for (const listener of activityBoard.listeners) listener(activityBoard);
+    }
+  }
+
   async function pollActivity() {
     if (pending || document.hidden) return;
     pending = true;
     let activity;
     try {
-      const response = await fetchDashboard("/dashboard/activity", {
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!response?.ok) throw Error();
-      const snapshot = await response.json();
-      activity = groupActivity(snapshot, data);
-      last = snapshot;
-      offline = false;
+      const init =
+        activityEtag && last
+          ? { signal: AbortSignal.timeout(10000), headers: { "If-None-Match": activityEtag } }
+          : { signal: AbortSignal.timeout(10000) };
+      const response = await fetchDashboard("/dashboard/activity", init);
+      if (!response) return;
+      if (response.status === 304 && last) {
+        const nextEtag = response.headers?.get?.("etag");
+        if (nextEtag) activityEtag = nextEtag;
+        last = { ...last, now: Date.now() };
+        activity = groupActivity(last, data);
+        offline = false;
+      } else {
+        if (!response.ok) throw Error();
+        const nextEtag = response.headers?.get?.("etag");
+        const snapshot = await response.json();
+        activityEtag = nextEtag || null;
+        activity = groupActivity(snapshot, data);
+        last = snapshot;
+        offline = false;
+      }
     } catch {
       offline = true;
     } finally {
       pending = false;
     }
+    publishActivity();
     render(activity);
   }
   void pollActivity();

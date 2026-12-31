@@ -118,46 +118,54 @@ export class MergeHistory {
   }
 
   list(repos: Repo[], params = new URLSearchParams()) {
+    const pageSize = 10;
     const requested = params.get("repo");
     const scope = [...new Set(repos.filter((r) => !requested || r === requested))];
-    const keys = scope.map(() => "?").join(",") || "NULL";
-    const clauses = ["repo IN (" + keys + ")"];
+    if (!scope.length)
+      return { items: [] as Entry[], total: 0, page: 0, pageSize, pages: 1, pending: [] as Repo[] };
+    const keys = scope.map(() => "?").join(",");
+    const filters: string[] = [];
     const values: (string | number)[] = [...scope];
     const base = params.get("base");
     if (base) {
-      clauses.push("base=?");
+      filters.push("base=?");
       values.push(base);
     }
     const q = params.get("q")?.trim();
+    const numeric = Boolean(q && /^#?\d+$/.test(q));
     if (q) {
-      if (/^#?\d+$/.test(q)) {
-        clauses.push("num=?");
+      if (numeric) {
+        filters.push("num=?");
         values.push(q.replace(/^#/, ""));
       } else {
-        clauses.push(
+        filters.push(
           "instr(lower(repo||' '||title||' @'||coalesce(author,'')||' '||branch||' '||base||' '||coalesce(sha,'')),lower(?))>0",
         );
         values.push(q);
       }
     }
-    const where = " FROM github_merges WHERE " + clauses.join(" AND ");
+    const where = (repoExpr: string) =>
+      " FROM github_merges WHERE " + [repoExpr + " IN (" + keys + ")", ...filters].join(" AND ");
     const total = this.db
-      .query<{ total: number }, (string | number)[]>("SELECT count(*) total" + where)
+      .query<{ total: number }, (string | number)[]>("SELECT count(*) total" + where("repo"))
       .get(...values)!.total;
-    const pageSize = 10;
     const pages = Math.max(1, Math.ceil(total / pageSize));
     const n = Number(params.get("page"));
     const page = Number.isSafeInteger(n) ? Math.max(0, Math.min(n, pages - 1)) : 0;
-    const order = params.get("order") === "old" ? "merged,repo,num" : "merged DESC,repo,num DESC";
-    const items = this.db
-      .query<Entry, (string | number)[]>(
-        "SELECT repo,num,title,author,base,branch,merged,sha" +
-          where +
-          " ORDER BY " +
-          order +
-          " LIMIT ? OFFSET ?",
-      )
-      .all(...values, pageSize, page * pageSize);
+    const oldest = params.get("order") === "old";
+    const order = oldest ? "merged,repo,num" : "merged DESC,repo,num DESC";
+    const useTimeIndex = scope.length > 1 && !oldest && !numeric;
+    const items = total
+      ? this.db
+          .query<Entry, (string | number)[]>(
+            "SELECT repo,num,title,author,base,branch,merged,sha" +
+              where(useTimeIndex ? "+repo" : "repo") +
+              " ORDER BY " +
+              order +
+              " LIMIT ? OFFSET ?",
+          )
+          .all(...values, pageSize, page * pageSize)
+      : [];
     const complete = this.db
       .query<{ repo: string }, string[]>(
         "SELECT repo FROM github_merge_history WHERE cursor IS NULL AND repo IN (" + keys + ")",
