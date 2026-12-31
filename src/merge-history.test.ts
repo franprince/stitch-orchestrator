@@ -291,3 +291,177 @@ test("a resumed pre-upgrade cursor participates in cycle detection across restar
   await resume("B", null, 3);
   expect(new MergeHistory(db).list(["repo"])).toMatchObject({ total: 2, pending: [] });
 });
+
+test("multi-repository newest-first selects walk idx_github_merges_time without a temporary B-tree and short-circuit empty results", () => {
+  const db = new Database(":memory:");
+  const merges = new MergeHistory(db);
+  const repos = ["alpha", "beta", "gamma"];
+  for (const [i, repo] of repos.entries()) {
+    merges.save(
+      repo,
+      Array.from({ length: 6 }, (_, n) => ({
+        ...merged(n + 1, n * 3 + i),
+        title: n % 2 === 0 ? `Fix auth ${repo} ${n + 1}` : `Update ${repo} ${n + 1}`,
+        baseRefName: n % 2 === 0 ? "main" : "release/next",
+      })),
+    );
+  }
+  merges.recordCursor("alpha", null);
+
+  const capture = (run: () => unknown) => {
+    const sqls: string[] = [];
+    const original = db.query.bind(db);
+    db.query = ((sql: string) => {
+      sqls.push(sql);
+      return original(sql);
+    }) as typeof db.query;
+    try {
+      run();
+    } finally {
+      db.query = original;
+    }
+    return sqls;
+  };
+  const plan = (sql: string) =>
+    db
+      .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all()
+      .map((row) => row.detail)
+      .join("\n");
+
+  for (const query of ["", "base=main", "q=auth"]) {
+    const sqls = capture(() => merges.list(repos, params(query)));
+    const countSql = sqls.find((s) => s.startsWith("SELECT count(*)"))!;
+    const selectSql = sqls.find((s) => s.startsWith("SELECT repo,num,title"))!;
+    expect(countSql).toContain("WHERE repo IN (");
+    expect(countSql).not.toContain("+repo IN (");
+    expect(selectSql).toContain("WHERE +repo IN (");
+    const selectPlan = plan(selectSql);
+    expect(selectPlan).toContain("USING INDEX idx_github_merges_time");
+    expect(selectPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+  }
+
+  for (const query of ["repo=alpha", "q=%231", "order=old"]) {
+    const sqls = capture(() => merges.list(repos, params(query)));
+    const selectSql = sqls.find((s) => s.startsWith("SELECT repo,num,title"))!;
+    expect(selectSql).toContain("WHERE repo IN (");
+    expect(selectSql).not.toContain("+repo IN (");
+  }
+
+  const zeroTotalSqls = capture(() => {
+    const result = merges.list(repos, params("q=does-not-exist"));
+    expect(result).toEqual({
+      items: [],
+      total: 0,
+      page: 0,
+      pageSize: 10,
+      pages: 1,
+      pending: ["beta", "gamma"],
+    });
+  });
+  expect(zeroTotalSqls.some((s) => s.startsWith("SELECT count(*)"))).toBe(true);
+  expect(zeroTotalSqls.some((s) => s.startsWith("SELECT repo,num,title"))).toBe(false);
+  expect(zeroTotalSqls.some((s) => s.includes("FROM github_merge_history"))).toBe(true);
+
+  for (const [scope, query] of [
+    [[], ""],
+    [repos, "repo=removed"],
+  ] as const) {
+    const emptySqls = capture(() => {
+      expect(merges.list([...scope], params(query))).toEqual({
+        items: [],
+        total: 0,
+        page: 0,
+        pageSize: 10,
+        pages: 1,
+        pending: [],
+      });
+    });
+    expect(emptySqls).toEqual([]);
+  }
+});
+
+test("multi-repository merge listing preserves exact ordering, filtering, and pagination across all modes", () => {
+  const db = new Database(":memory:");
+  const merges = new MergeHistory(db);
+  const repos = ["alpha", "beta"];
+  merges.save("alpha", [
+    { ...merged(1, 10), title: "Auth login", baseRefName: "main", author: { login: "alice" } },
+    { ...merged(2, 10), title: "Docs update", baseRefName: "release/next" },
+    { ...merged(3, 20), title: "Auth refresh", baseRefName: "main" },
+    ...Array.from({ length: 10 }, (_, i) => merged(10 + i, 30 + i)),
+  ]);
+  merges.save("beta", [
+    { ...merged(1, 10), title: "Auth token", baseRefName: "main" },
+    { ...merged(2, 20), title: "Build fix", baseRefName: "main" },
+  ]);
+  merges.save("hidden", [{ ...merged(99, 999), title: "Auth hidden", baseRefName: "main" }]);
+  merges.recordCursor("alpha", null);
+
+  const expected = (query: string, listRepos = repos) => {
+    const p = params(query);
+    const requested = p.get("repo");
+    const scope = [...new Set(listRepos.filter((r) => !requested || r === requested))];
+    const base = p.get("base");
+    const q = p.get("q")?.trim();
+    const oldest = p.get("order") === "old";
+    const rows = db
+      .query<
+        {
+          repo: string;
+          num: number;
+          title: string;
+          author: string | null;
+          base: string;
+          branch: string;
+          merged: number;
+          sha: string | null;
+        },
+        []
+      >("SELECT repo,num,title,author,base,branch,merged,sha FROM github_merges")
+      .all()
+      .filter((r) => scope.includes(r.repo))
+      .filter((r) => !base || r.base === base)
+      .filter((r) => {
+        if (!q) return true;
+        if (/^#?\d+$/.test(q)) return r.num === Number(q.replace(/^#/, ""));
+        const hay =
+          `${r.repo} ${r.title} @${r.author ?? ""} ${r.branch} ${r.base} ${r.sha ?? ""}`.toLowerCase();
+        return hay.includes(q.toLowerCase());
+      })
+      .sort((a, b) => {
+        if (a.merged !== b.merged) return oldest ? a.merged - b.merged : b.merged - a.merged;
+        if (a.repo !== b.repo) return a.repo.localeCompare(b.repo);
+        return oldest ? a.num - b.num : b.num - a.num;
+      });
+    const pageSize = 10;
+    const total = rows.length;
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const n = Number(p.get("page"));
+    const page = Number.isSafeInteger(n) ? Math.max(0, Math.min(n, pages - 1)) : 0;
+    const items = rows.slice(page * pageSize, (page + 1) * pageSize);
+    const pending = scope.filter((r) => r !== "alpha");
+    return { items, total, page, pageSize, pages, pending };
+  };
+
+  for (const query of [
+    "",
+    "page=1",
+    "page=999",
+    "page=-5",
+    "base=main",
+    "q=auth",
+    "q=auth&base=main",
+    "q=1",
+    "q=%231",
+    "order=old",
+    "order=old&page=1",
+    "repo=alpha",
+    "repo=alpha&page=999",
+    "repo=removed",
+    "q=nomatch",
+  ]) {
+    expect(merges.list(repos, params(query))).toEqual(expected(query));
+  }
+  expect(merges.list([], params("page=2"))).toEqual(expected("page=2", []));
+});
