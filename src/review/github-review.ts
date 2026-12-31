@@ -102,8 +102,12 @@ export async function githubFeedback(
     .filter((c) => c.state);
   // A maintainer can request review directly on GitHub, without a local
   // receipt. The bot edits its summary in place, so compare activity times.
-  const summary =
-    summaries.length === 1 ? issueComments.find((c) => c.id === summaries[0].id) : undefined;
+  // Older summaries can remain after a new one answers the command.
+  // at() below still rejects multiple summaries for the same head.
+  const response =
+    summaries.find((c) => c.commit === item.head_sha) ??
+    (summaries.length === 1 ? summaries[0] : undefined);
+  const summary = response && issueComments.find((c) => c.id === response.id);
   const commands = orchestrator
     ? issueComments.filter((c) => {
         if (
@@ -113,12 +117,12 @@ export async function githubFeedback(
           c.body.trim() !== codexCommand
         )
           return false;
-        if (!summary) return true;
+        if (!response || !summary) return true;
         const sent = Date.parse(c.created_at);
         const answered = Date.parse(summary.updated_at ?? summary.created_at);
         return Number.isFinite(sent) && Number.isFinite(answered)
           ? sent >= answered
-          : summaries[0].commit !== item.head_sha && c.id > summary.id;
+          : response.commit !== item.head_sha && c.id > summary.id;
       })
     : [];
   const all = page(rawReviews);

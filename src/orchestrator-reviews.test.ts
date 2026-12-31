@@ -1631,3 +1631,21 @@ test("a direct command before the first summary also stops a concurrent automati
     expect(state.writes).toEqual(request);
   }
 });
+
+test("the live summary answers a command even when an older summary remains", async () => {
+  const { manual, state, ready } = synchronized();
+  const now = Date.now();
+  state.comments.push(
+    {
+      id: 80,
+      user: { login: "owner", type: "User" },
+      author_association: "OWNER",
+      body: "@codex review",
+      created_at: new Date(now - 600_000).toISOString(),
+    },
+    { ...summaryFor(sha), id: 81, updated_at: new Date(now - 120_000).toISOString() },
+  );
+  expect(await manual.advance({ ...ready, codexReview: "CLEAN" }, authorized, allowScope)).toBe(
+    "merged",
+  );
+});

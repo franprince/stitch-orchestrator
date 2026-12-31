@@ -196,3 +196,7 @@ The command timeout and two marker expiry tests reproduced the stalls on `5026b3
 - [x] Verify that a fresh command before the first summary or during preflight prevents a duplicate POST, then permits one request after expiry.
 
 The duplicate POST regression failed on `966194c7` and passed after the fix. Strict Biome, TypeScript, 1,812 Bun tests and 177 PC CI tests passed locally.
+
+- [x] Verify that an answered review request no longer waits when both an older and a current summary exist.
+
+The multiple-summary regression failed on `8626df67` and passed after the fix. Strict Biome, TypeScript, 1,813 Bun tests and 177 PC CI tests passed locally.
