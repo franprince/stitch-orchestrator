@@ -20,13 +20,13 @@ import {
 } from "./ui/frame";
 import { Worker } from "./worker";
 
-function createTestPanel() {
+function createTestPanel(repos = ["nihongo-renshuu"]) {
   const queue = new Queue();
   const panel = new Dashboard(
     new Worker(queue),
     new Releases(queue.db),
-    ["nihongo-renshuu"],
-    ["nihongo-renshuu"],
+    repos,
+    repos,
     new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
   );
   const sid = "a".repeat(64);
@@ -1688,4 +1688,239 @@ test("live activity bar collapses and expands while preserving the chosen state 
   expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
   expect(primary.children[0]).toBe(initialLineNode);
   expect(initialLineNode.querySelector(".live-time")?.textContent).toBe("Hace 3 min");
+});
+
+test("activity.js caches ETags, sends If-None-Match, retains snapshot on 304, and notifies activityBoard listeners", async () => {
+  const script = uiText("activity.js");
+  function element(_tag = "", className = "", ...children: unknown[]) {
+    const attrs = new Map<string, string>();
+    const node: any = {
+      className,
+      children: [...children],
+      dataset: {} as Record<string, string>,
+      textContent: "",
+      title: "",
+      hidden: false,
+      isConnected: true,
+      open: false,
+      setAttribute(name: string, value: string) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name: string) {
+        return attrs.get(name) ?? null;
+      },
+      replaceChildren(...next: unknown[]) {
+        node.children = [...next];
+      },
+      insertBefore(child: unknown, ref: unknown) {
+        const idx = node.children.indexOf(ref);
+        if (idx === -1) node.children.push(child);
+        else node.children.splice(idx, 0, child);
+      },
+      remove() {},
+      closest() {
+        return null;
+      },
+    };
+    return node;
+  }
+  const nodes = new Map<string, ReturnType<typeof element>>();
+  const get = (id: string) => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id)!;
+  };
+  const now = Date.now();
+  const snapshot = {
+    now,
+    worker: { state: "active", updated: new Date(now - 5_000).toISOString() },
+    limit: 4,
+    running: [],
+    batches: [],
+    loops: [],
+    pc: [],
+    releases: [],
+    reservations: [],
+    held: [],
+    checks: [],
+    dependencies: [],
+    events: [],
+  };
+  const seenIfNoneMatch: Array<string | null> = [];
+  let jsonReads = 0;
+  let mode: "200" | "304" | "error" = "200";
+  const etag = 'W/"activity-v1"';
+  const notifications: Array<{ offline: boolean; hasLast: boolean }> = [];
+  const board: any = {
+    rows: new Map(),
+    last: null,
+    offline: false,
+    at: 0,
+    listeners: new Set([
+      (b: any) => notifications.push({ offline: b.offline, hasLast: Boolean(b.last) }),
+    ]),
+  };
+  const poll = new Function(
+    "$",
+    "document",
+    "data",
+    "activityBoard",
+    "el",
+    "div",
+    "span",
+    "icon",
+    "stages",
+    "overview",
+    "renderCapacity",
+    "fetchDashboard",
+    "modelName",
+    script.slice(0, script.indexOf("  void pollActivity();")) + "\nreturn pollActivity; }",
+  )(
+    get,
+    { hidden: false, querySelectorAll: () => [] },
+    { prRepos: ["app"], turns: [] },
+    board,
+    element,
+    element,
+    element,
+    String,
+    {},
+    () => false,
+    () => {},
+    async (_url: string, init?: RequestInit) => {
+      seenIfNoneMatch.push(new Headers(init?.headers).get("if-none-match"));
+      if (mode === "error") throw Error("network");
+      if (mode === "304") return new Response(null, { status: 304, headers: { etag } });
+      const res = Response.json(snapshot, { headers: { etag } });
+      const origJson = res.json.bind(res);
+      res.json = async () => {
+        jsonReads++;
+        return origJson();
+      };
+      return res;
+    },
+    () => "Sonnet",
+  );
+
+  await poll();
+  expect(seenIfNoneMatch).toEqual([null]);
+  expect(jsonReads).toBe(1);
+  expect(board.last).toEqual(snapshot);
+  expect(board.offline).toBe(false);
+  expect(notifications).toEqual([{ offline: false, hasLast: true }]);
+
+  mode = "304";
+  await poll();
+  expect(seenIfNoneMatch).toEqual([null, etag]);
+  expect(jsonReads).toBe(1);
+  expect(board.offline).toBe(false);
+  expect(board.last.worker).toEqual(snapshot.worker);
+  expect(notifications).toEqual([
+    { offline: false, hasLast: true },
+    { offline: false, hasLast: true },
+  ]);
+
+  mode = "error";
+  await poll();
+  expect(board.offline).toBe(true);
+  expect(board.last.worker).toEqual(snapshot.worker);
+  expect(notifications).toEqual([
+    { offline: false, hasLast: true },
+    { offline: false, hasLast: true },
+    { offline: true, hasLast: true },
+  ]);
+});
+
+test("GET /dashboard/activity returns weak ETag, 304 on unchanged state, and batches pending queries across 20 repos", async () => {
+  const manyRepos = Array.from({ length: 20 }, (_, i) => `repo-${String(i + 1).padStart(2, "0")}`);
+  const { panel, cookie } = createTestPanel(manyRepos);
+
+  // Seed 1 active batch and 2 pending batches on inactive repos.
+  panel.worker.save(
+    {
+      repo: manyRepos[0],
+      id: "act-active-1",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "checking",
+      items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["src/a.ts"] }],
+    },
+    "checking",
+  );
+  panel.worker.save(
+    {
+      repo: manyRepos[1],
+      id: "act-pending-1",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "retryQueued",
+      items: [{ pr: 2, head_sha: "b".repeat(40), paths: ["src/b.ts"] }],
+    },
+    "retryQueued",
+  );
+  panel.worker.save(
+    {
+      repo: manyRepos[2],
+      id: "act-pending-2",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "requeued",
+      items: [{ pr: 3, head_sha: "c".repeat(40), paths: ["src/c.ts"] }],
+    },
+    "requeued",
+  );
+
+  let perRepoPendingCalls = 0;
+  let batchedPendingCalls = 0;
+  const origFindPending = panel.worker.findPending.bind(panel.worker);
+  const origFindPendingForRepos = panel.worker.findPendingForRepos.bind(panel.worker);
+  panel.worker.findPending = (r) => {
+    perRepoPendingCalls++;
+    return origFindPending(r);
+  };
+  panel.worker.findPendingForRepos = (rs) => {
+    batchedPendingCalls++;
+    return origFindPendingForRepos(rs);
+  };
+
+  const getActivity = (ifNoneMatch?: string) =>
+    panel.handle(
+      new Request("https://stitch.example/dashboard/activity", {
+        headers: {
+          cookie,
+          ...(ifNoneMatch ? { "if-none-match": ifNoneMatch } : {}),
+        },
+      }),
+    );
+
+  const first = await getActivity();
+  expect(first.status).toBe(200);
+  expect(first.headers.get("cache-control")).toBe("private, no-cache");
+  const etag = first.headers.get("etag");
+  expect(etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/);
+  expect(perRepoPendingCalls).toBe(0);
+  expect(batchedPendingCalls).toBe(1);
+  const body = await first.json();
+  expect(body.reservations.map((r: { repo: string }) => r.repo).sort()).toEqual([
+    manyRepos[1],
+    manyRepos[2],
+  ]);
+
+  // Wait > 2ms so Date.now() advances; matching If-None-Match must still return 304 with 0 B body.
+  await Bun.sleep(5);
+  const second = await getActivity(etag!);
+  expect(second.status).toBe(304);
+  expect(second.headers.get("cache-control")).toBe("private, no-cache");
+  expect(second.headers.get("etag")).toBe(etag);
+  expect(await second.text()).toBe("");
+  expect(perRepoPendingCalls).toBe(0);
+
+  // Recording a new worker event changes the ETag and returns 200.
+  panel.worker.activity.record("Inicio · prueba");
+  const third = await getActivity(etag!);
+  expect(third.status).toBe(200);
+  expect(third.headers.get("etag")).not.toBe(etag);
+  expect(perRepoPendingCalls).toBe(0);
 });
