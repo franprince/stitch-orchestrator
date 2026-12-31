@@ -1,7 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { inspectConcurrency } from "./batch-limits";
 import { parsePositiveInt, runBatchReviewCycle } from "./batch-review";
-import { mapWithConcurrency } from "./concurrency";
 import { github, githubCli } from "./github";
 import { Queue, type Repo, targets } from "./queue";
 import { defaultRoutine, sessionURL } from "./review/contract";
@@ -15,7 +14,7 @@ type MainDeps = {
   env?: Record<string, string | undefined>;
   q?: Queue;
   repos?: Repo[];
-  syncRepo?: (r: Repo, q: Queue, timeoutMs: number) => Promise<void>;
+  syncRepo?: never;
   runCycle?: typeof runBatchReviewCycle;
   serve?: (opts: {
     hostname: string;
@@ -26,6 +25,9 @@ type MainDeps = {
 };
 
 export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
+  if ((deps as Record<string, unknown>).syncRepo !== undefined) {
+    throw Error("Sync cannot be substituted");
+  }
   const env = deps.env ?? process.env;
   const maxConcurrent = parsePositiveInt(env.REVIEW_CONCURRENCY, inspectConcurrency);
   const timeoutMs = parsePositiveInt(env.GITHUB_TIMEOUT_MS, 30000);
@@ -49,25 +51,8 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
     onSync: (r, count) => console.log(r, count),
     onError: (r, e) => console.error(r, String(e)),
   });
-  async function sync(r: Repo) {
-    if (deps.syncRepo) {
-      await deps.syncRepo(r, q!, timeoutMs);
-      return;
-    }
-    await syncer.sync(r);
-  }
   async function refresh() {
-    if (!deps.syncRepo) return (await syncer.refresh(repos)).ok;
-    let ok = true;
-    await mapWithConcurrency(repos, syncConcurrency, async (r) => {
-      try {
-        await sync(r);
-      } catch (e) {
-        ok = false;
-        console.error(r, String(e));
-      }
-    });
-    return ok;
+    return (await syncer.refresh(repos)).ok;
   }
   if (action === "sync") {
     if (!(await refresh())) process.exitCode = 1;
@@ -131,7 +116,7 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
     if (flag === "--done") {
       q.finish(repo, num, sha, "done");
     } else if (flag === "--fire") {
-      await sync(repo);
+      await syncer.sync(repo);
       const { id, token } = defaultRoutine(repo, process.env);
       const session = await dispatch(q, repo, num, sha, id, token);
       console.log(sessionURL(session));

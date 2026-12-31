@@ -524,39 +524,54 @@ test("main serve (inspect) stays read-only and never dispatches reviews, while c
   const repo: Repo = "nihongo-renshuu";
   const sha = "d".repeat(40);
   const q = new Queue();
+  const prevGithubToken = process.env.GITHUB_TOKEN;
   let syncCalls = 0;
   let cycleCalls = 0;
   let dispatchCalls = 0;
   let handler: ((req: Request) => Response | Promise<Response>) | undefined;
   let scheduled = 0;
 
-  await runMain(["serve"], {
-    q,
-    repos: [repo],
-    syncRepo: async (r, queue) => {
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+    url: string | URL | Request,
+  ) => {
+    const href = String(url);
+    if (href.startsWith("https://api.github.com/") && href.includes("pulls?state=open")) {
       syncCalls++;
-      queue.replace(r, [makePull(r, 42, sha)]);
-    },
-    runCycle: async (opts) => {
-      cycleCalls++;
-      return withCycleFetch(
-        [repo],
-        () => async (path) =>
-          path.startsWith("pulls?state=open") ? [makePull(repo, 42, sha)] : [],
-        (async () => {
-          dispatchCalls++;
-          return Response.json({ claude_code_session_id: "session_42" });
-        }) as unknown as typeof fetch,
-        () => runBatchReviewCycle(opts),
-      );
-    },
-    serve: (opts) => {
-      handler = opts.fetch;
-    },
-    schedule: () => {
-      scheduled++;
-    },
-  });
+      return Response.json([makePull(repo, 42, sha)]);
+    }
+    throw Error("Unexpected URL: " + href);
+  }) as unknown as typeof fetch);
+
+  try {
+    process.env.GITHUB_TOKEN = "proc-gh-serve-test";
+    await runMain(["serve"], {
+      q,
+      repos: [repo],
+      runCycle: async (opts) => {
+        cycleCalls++;
+        return withCycleFetch(
+          [repo],
+          () => async (path) =>
+            path.startsWith("pulls?state=open") ? [makePull(repo, 42, sha)] : [],
+          (async () => {
+            dispatchCalls++;
+            return Response.json({ claude_code_session_id: "session_42" });
+          }) as unknown as typeof fetch,
+          () => runBatchReviewCycle(opts),
+        );
+      },
+      serve: (opts) => {
+        handler = opts.fetch;
+      },
+      schedule: () => {
+        scheduled++;
+      },
+    });
+  } finally {
+    fetchSpy.mockRestore();
+    if (prevGithubToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevGithubToken;
+  }
 
   expect(syncCalls).toBe(1);
   expect(cycleCalls).toBe(0);
@@ -1105,6 +1120,7 @@ test("manual review --fire preserves single-active-review limit and rejects a se
   const sha1 = "a".repeat(40);
   const sha2 = "b".repeat(40);
   const q = new Queue();
+  const prevGithubToken = process.env.GITHUB_TOKEN;
   const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
   const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
   let fetchCalls = 0;
@@ -1115,6 +1131,13 @@ test("manual review --fire preserves single-active-review limit and rejects a se
   ) => {
     const href = String(url);
     const headers = (init?.headers ?? {}) as Record<string, string | undefined>;
+    if (href.startsWith("https://api.github.com/")) {
+      return Response.json(
+        href.includes("pulls?state=open")
+          ? [makePull(repo, 10, sha1), makePull(repo, 11, sha2)]
+          : [],
+      );
+    }
     fetchCalls++;
     routineFetchCalls.push({ url: href, auth: headers.Authorization });
     return Response.json({ claude_code_session_id: `session_manual_${fetchCalls}` });
@@ -1123,12 +1146,10 @@ test("manual review --fire preserves single-active-review limit and rejects a se
   const baseDeps = {
     q,
     repos: [repo],
-    syncRepo: async (r: Repo, queue: Queue) => {
-      queue.replace(r, [makePull(r, 10, sha1), makePull(r, 11, sha2)]);
-    },
   };
 
   try {
+    process.env.GITHUB_TOKEN = "proc-gh-manual-limit";
     process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_manual";
     process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_manual";
 
@@ -1180,6 +1201,8 @@ test("manual review --fire preserves single-active-review limit and rejects a se
     ]);
   } finally {
     fetchSpy.mockRestore();
+    if (prevGithubToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevGithubToken;
     if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
     else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
     if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
@@ -1450,10 +1473,13 @@ test("main manual review --fire and automatic cycle preserve original process.en
   const repo: Repo = "nihongo-renshuu";
   const shaManual = "f".repeat(40);
   const shaCycle = "c".repeat(40);
+  const pullManual = makePull(repo, 89, shaManual);
   const pullCycle = makePull(repo, 91, shaCycle);
+  const prevGithubToken = process.env.GITHUB_TOKEN;
   const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
   const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
   const prevExitCode = process.exitCode;
+  let openPulls = [pullManual];
 
   const routineFetchCalls: Array<{ url: string; auth: string | undefined }> = [];
   const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
@@ -1464,7 +1490,7 @@ test("main manual review --fire and automatic cycle preserve original process.en
     const headers = (init?.headers ?? {}) as Record<string, string | undefined>;
     const auth = headers.Authorization;
     if (href.startsWith("https://api.github.com/")) {
-      return Response.json(href.includes("pulls?state=open") ? [pullCycle] : []);
+      return Response.json(href.includes("pulls?state=open") ? openPulls : []);
     }
     if (href.startsWith("https://api.anthropic.com/")) {
       routineFetchCalls.push({ url: href, auth });
@@ -1496,6 +1522,7 @@ test("main manual review --fire and automatic cycle preserve original process.en
   try {
     // 1. Manual dispatch (review --fire) always resolves routine credentials from process.env
     // and ignores deps.env routine overrides as well as any attempted credentials/dispatchReview substitution.
+    process.env.GITHUB_TOKEN = "proc-gh-manual-cred";
     process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_proc_manual";
     process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_proc_manual";
     const qManual = new Queue();
@@ -1505,9 +1532,6 @@ test("main manual review --fire and automatic cycle preserve original process.en
       env: {
         NIHONGO_RENSHUU_ROUTINE_ID: "trig_override",
         NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_override",
-      },
-      syncRepo: async (r: Repo, queue: Queue) => {
-        queue.replace(r, [makePull(r, 89, shaManual)]);
       },
       credentials: fakeCredentials,
       dispatchReview: fakeDispatch,
@@ -1528,6 +1552,7 @@ test("main manual review --fire and automatic cycle preserve original process.en
 
     // 2. Automatic dispatch (cycle) also resolves routine credentials from process.env
     // and ignores deps.env routine overrides as well as any attempted credentials substitution.
+    openPulls = [pullCycle];
     routineFetchCalls.length = 0;
     process.env.GITHUB_TOKEN = "gh-cycle-cred-test";
     process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_proc_cycle";
@@ -1556,6 +1581,8 @@ test("main manual review --fire and automatic cycle preserve original process.en
     ]);
   } finally {
     fetchSpy.mockRestore();
+    if (prevGithubToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevGithubToken;
     if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
     else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
     if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
@@ -1913,6 +1940,74 @@ test("direct runBatchReviewCycle rejects alternative GitHub client substitution 
     expect(qNull.inFlightCount()).toBe(0);
   } finally {
     fetchSpy.mockRestore();
+    if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
+    if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
+  }
+});
+
+test("manual review --fire rejects alternative syncRepo substitution without queue reservations or real dispatches", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha = "e".repeat(40);
+  const prevGithubToken = process.env.GITHUB_TOKEN;
+  const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+  const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+
+  const fetchCalls: Array<{ url: string; auth: string | undefined }> = [];
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+    url: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const href = String(url);
+    const headers = (init?.headers ?? {}) as Record<string, string | undefined>;
+    fetchCalls.push({ url: href, auth: headers.Authorization });
+    return Response.json({ claude_code_session_id: "session_should_not_dispatch" });
+  }) as unknown as typeof fetch);
+
+  let fakeSyncCalls = 0;
+  const fakeSyncRepo = async (r: Repo, queue: Queue) => {
+    fakeSyncCalls++;
+    queue.replace(r, [makePull(r, 95, sha)]);
+  };
+
+  try {
+    process.env.GITHUB_TOKEN = "proc-gh-sync-test";
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_proc_sync";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_proc_sync";
+
+    const q = new Queue();
+    await expect(
+      runMain(["review", repo, "95", sha, "--fire"], {
+        q,
+        repos: [repo],
+        // @ts-expect-error syncRepo cannot be substituted
+        syncRepo: fakeSyncRepo,
+      }),
+    ).rejects.toThrow("Sync cannot be substituted");
+
+    expect(fakeSyncCalls).toBe(0);
+    expect(fetchCalls).toHaveLength(0);
+    expect(q.list()).toHaveLength(0);
+    expect(q.inFlightCount()).toBe(0);
+
+    const qNull = new Queue();
+    await expect(
+      runMain(["review", repo, "95", sha, "--fire"], {
+        q: qNull,
+        repos: [repo],
+        // @ts-expect-error syncRepo cannot be substituted
+        syncRepo: null,
+      }),
+    ).rejects.toThrow("Sync cannot be substituted");
+
+    expect(fetchCalls).toHaveLength(0);
+    expect(qNull.list()).toHaveLength(0);
+    expect(qNull.inFlightCount()).toBe(0);
+  } finally {
+    fetchSpy.mockRestore();
+    if (prevGithubToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevGithubToken;
     if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
     else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
     if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
