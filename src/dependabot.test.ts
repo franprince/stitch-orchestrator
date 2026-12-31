@@ -9,11 +9,13 @@ import { diagnosis } from "./dependency-diagnosis";
 import { restorePlatforms } from "./dependency-lock";
 import { retryDependency } from "./dependency-retry";
 import { candidate, claimDependency, current, inspect, projects } from "./dependency-review";
+import { registeredProject } from "./fixtures/project";
 import type { API } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { declineThermal, managedProjects, requests } from "./pc-queue";
+import { ensureBatchState } from "./project-evidence";
 import { fullName, openDatabase, Queue } from "./queue";
 import { DEPENDABOT_REASON_CODES, formatDependabotReason } from "./reasons";
 import { LoopEffects } from "./review/receipts";
@@ -342,6 +344,30 @@ test("draining finishes the active dependency PR without starting another in the
   await dependency.tick();
   expect(rows()).toContainEqual({ pr: 12, status: "review" });
   dependency.draining = () => true;
+  expect((await f.claim())?.purpose).toBe("dependabot");
+});
+
+test("dependency dispatch and PC pickup respect another PR's saved project turn", async () => {
+  const f = fixture();
+  registeredProject(f.db, store);
+  ensureBatchState(f.db);
+  const reserve = () =>
+    f.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+      store,
+      "w",
+      JSON.stringify({ turn: [{ pr: 8, sha: other, since: Date.now() }] }),
+    ]);
+  const release = () => f.db.run("DELETE FROM project_batch_state WHERE repo=?", [store]);
+  reserve();
+  await f.worker.tick();
+  expect(f.db.query("SELECT 1 FROM dependency_prs").get()).toBeNull();
+  release();
+  await f.worker.tick();
+  expect(f.worker.busy(store)).toBeTrue();
+  f.expire();
+  reserve();
+  expect(await f.claim()).toBeNull();
+  release();
   expect((await f.claim())?.purpose).toBe("dependabot");
 });
 

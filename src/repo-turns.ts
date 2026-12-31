@@ -91,10 +91,12 @@ export function pcReviewBlocked(
   db: Database,
   repo: string,
   pr?: number,
-  offered?: number,
-  identity?: string,
-  kind?: string,
-  sha?: string,
+  {
+    offered,
+    identity,
+    kind,
+    sha,
+  }: { offered?: number; identity?: string; kind?: string; sha?: string } = {},
 ) {
   const independent = !!(pr && identity && independentReview(db, repo, pr, identity));
   if (!pcCapacity(db, repo, offered, independent, kind)) return true;

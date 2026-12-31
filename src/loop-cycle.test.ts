@@ -7747,6 +7747,62 @@ test("only a completed review without a verdict yields its individual turn witho
   }
 });
 
+test("a finished GitHub review stops protecting an unclaimed PC offer from expiry", async () => {
+  const s = await independentFixture();
+  s.board.tasks.pop();
+  const effects = new LoopEffects(s.db);
+  const boot = (now = Date.now()) =>
+    new ProjectBatch(
+      s.db,
+      effects,
+      repo,
+      s.board.workspace,
+      1,
+      () => true,
+      undefined,
+      undefined,
+      now,
+    );
+  const client = s.cycle.client!(repo, 8, head);
+  let running = true;
+  s.cycle.client = () => async (path, method, data) => {
+    if (path !== "issues/8/comments?per_page=100") return client(path, method, data);
+    const code_review = {
+      commit_sha: head,
+      status: running ? "running" : "completed",
+      has_any_findings: false,
+      has_unresolved_findings: false,
+    };
+    return [
+      {
+        id: 1,
+        user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+        body:
+          "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+          JSON.stringify({ code_review }) +
+          " -->",
+      },
+    ];
+  };
+  const afterLimit = () => {
+    const batch = boot(Date.now() + 46 * 60000);
+    batch.refreshTurn(
+      new Map([
+        [8, head],
+        [9, head],
+      ]),
+      new Set(),
+    );
+    return batch.mustWait(9);
+  };
+  await s.boot().tick();
+  expect(afterLimit()).toBeTrue();
+  running = false;
+  await s.boot().tick();
+  expect(effects.codexState(repo, 8, head)).toBe("codex-queued");
+  expect(afterLimit()).toBeFalse();
+});
+
 test("a project finishes one PR before reviewing the next across new commits and manual holds", async () => {
   for (const project of [ownRepo, "bookmark-save", "new-import"]) {
     const s = bookmarkCodexRotation(project, 1);

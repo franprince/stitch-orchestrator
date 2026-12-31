@@ -14,4 +14,4 @@
 
 ## Shared project turns
 
-Use verified imports for discovery and check shared project capacity before executing maintenance or claiming a review.
+Use verified imports for discovery. Check the [saved project selection](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time) and shared capacity before executing maintenance and again inside the PC claim transaction.

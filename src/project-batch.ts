@@ -15,7 +15,8 @@ import { oid } from "./review-patch";
 
 const collectMs = 5 * 60000;
 const individualMs = 45 * 60000;
-type Turn = { pr: number; sha: string; since: number; reconciling?: true };
+type Pending = "reviewing" | "checking" | "merging";
+type Turn = { pr: number; sha: string; since: number } & Partial<Record<Pending, true>>;
 export type Approved = {
   createdAt?: string;
   item: Item;
@@ -284,14 +285,14 @@ export class ProjectBatch {
   yielded(pr: number) {
     return this.expired.has(pr);
   }
-  // A restart must resume live reviews, CI or an unconfirmed write even
-  // when the original review has already used its idle time allowance.
-  reconcile(pr: number, sha: string) {
+  // Reconcile each operation independently. Completing a review releases
+  // its protection without clearing a pending check or an uncertain merge.
+  setPending(pr: number, sha: string, operation: Pending, active: boolean) {
     const selected = this.state.turn?.find((m) => m.pr === pr && m.sha === sha);
-    if (selected && !selected.reconciling && this.current()) {
-      selected.reconciling = true;
-      this.save();
-    }
+    if (!selected || !!selected[operation] === active || !this.current()) return;
+    if (active) selected[operation] = true;
+    else delete selected[operation];
+    this.save();
   }
   // Expire both the priority and the persisted selection before ranking.
   // Never release a live check or uncertain write just because time passed.
@@ -301,7 +302,8 @@ export class ProjectBatch {
     const state = this.state;
     const solo = state.separate?.[0];
     const turn = state.turn ?? [];
-    for (const m of turn) if (m.reconciling && heads.get(m.pr) === m.sha) retained.add(m.pr);
+    for (const m of turn)
+      if ((m.reviewing || m.checking || m.merging) && heads.get(m.pr) === m.sha) retained.add(m.pr);
     const canExpire = (m: Member) => !retained.has(m.pr) && heads.get(m.pr) === m.sha;
     if (solo && canExpire(solo) && individualExpired(solo, state.since, this.now))
       this.expired.add(solo.pr);

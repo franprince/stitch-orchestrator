@@ -395,10 +395,9 @@ export class LoopReview {
         changedWorkflow = additions[0].sha;
       return earlierBase(ancestry, target);
     };
-    if (feedback.running || reviewStatus(row).pending) {
-      group?.reconcile(num, sha);
-      return retain("Esperando la revisión de GitHub.");
-    }
+    const reviewing = !!feedback.running || reviewStatus(row).pending;
+    group?.setPending(num, sha, "reviewing", reviewing);
+    if (reviewing) return retain("Esperando la revisión de GitHub.");
     if (feedback.summary?.state === "UNKNOWN")
       return feedback.summary.completedWithoutVerdict
         ? hold("La revisión de GitHub terminó sin un veredicto verificable. Falta nueva evidencia.")
@@ -926,7 +925,7 @@ export class LoopReview {
       activeCI = true;
       return "blocked";
     });
-    if (activeCI && ci === "blocked") group?.reconcile(num, sha);
+    group?.setPending(num, sha, "checking", activeCI && ci === "blocked");
     if (ci === "blocked")
       return (activeCI ? retain : hold)(
         billing
@@ -965,7 +964,7 @@ export class LoopReview {
       return String(response.sha);
     });
     if (receipt.state === "deferred") return hold(receipt.note);
-    if (receipt.state === "unknown") group?.reconcile(num, sha);
+    group?.setPending(num, sha, "merging", receipt.state === "unknown");
     return receipt.state === "sent"
       ? { action: "merged", note: "Merge confirmado. Sincronizando con Stitch." }
       : retain("Merge por confirmar.");

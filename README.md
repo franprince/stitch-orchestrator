@@ -89,7 +89,7 @@ En Spoty Stats se admite la matriz de scripts conocida de `deployment-persistenc
 
 ## Actualizaciones de Dependabot
 
-El worker busca PRs de Dependabot a `develop` en los proyectos verificados del registro de Loops, incluido el propio orquestador si está importado. Lee el registro en cada ciclo. Procesa un PR por proyecto a la vez y respeta las pausas. Un import necesita permisos de GitHub y CI de PR para poder integrarse.
+El worker busca PRs de Dependabot a `develop` en los proyectos verificados del registro de Loops, incluido el propio orquestador si está importado. Lee el registro en cada ciclo. Procesa un PR por proyecto a la vez y respeta las pausas. Si Loop ya eligió un PR o lote, tanto el worker como la PC esperan a que termine o libere el turno antes de iniciar una revisión de Dependabot. Un import necesita permisos de GitHub y CI de PR para poder integrarse.
 
 El worker verifica la identidad de Dependabot, las firmas y el parche completo. Solo admite archivos de dependencias compatibles, imágenes y cambios de SHA de acciones existentes. Sincroniza ramas desactualizadas con el SHA esperado y reconoce los commits de sincronización por sus dos padres. La PC con `stitch-codex.service` usa la sesión de ChatGPT para revisar la evidencia filtrada. El veredicto queda asociado al contenido en `loop_effects`. Una respuesta perdida no dispara otra consulta.
 
