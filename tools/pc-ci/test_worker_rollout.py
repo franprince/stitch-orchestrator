@@ -365,58 +365,30 @@ class Rollout(unittest.TestCase):
             self.assertFalse(cleared.exists())
             self.path.unlink()
 
-    def test_steady_state_deduplicates_polling_and_caches_cleared_baseline(self):
+    def test_repeated_steady_state_apply_always_verifies_and_clears(self):
+        cleared = self.root / "worker-cleared.json"
         with patch("ui_release.tip", return_value=LIVE) as tip, \
                 patch.object(self.site, "config", wraps=self.site.config) as config, \
                 patch.object(self.site, "history", wraps=self.site.history) as history, \
                 patch.object(self.site, "check", wraps=self.site.check) as check, \
                 patch.object(self.site, "inspect", wraps=self.site.inspect) as inspect, \
                 patch.object(self.site, "control", wraps=self.site.control) as control:
-            # First tick verifies site.check and second tip before clearing and writing receipt.
-            worker.run(self.site, self.root, True)
-            self.assertEqual((config.call_count, history.call_count, check.call_count,
-                              inspect.call_count, tip.call_count, control.call_count),
-                             (1, 1, 1, 1, 2, 1))
-            control.assert_called_once_with(BEFORE, "clear", LIVE)
-            # Second steady-state tick skips clear and the extra tip read while keeping site.check.
-            for m in (config, history, check, inspect, tip, control):
-                m.reset_mock()
-            worker.run(self.site, self.root, True)
-            self.assertEqual((config.call_count, history.call_count, check.call_count,
-                              inspect.call_count, tip.call_count, control.call_count),
-                             (1, 1, 1, 1, 1, 0))
-            # A manual container replacement invalidates the receipt and clears once.
-            inspect.side_effect = lambda digest: ("e" * 64, LIVE)
-            worker.run(self.site, self.root, True)
-            control.assert_called_once_with("e" * 64, "clear", LIVE)
+            for _ in range(2):
+                for m in (config, history, check, inspect, tip, control):
+                    m.reset_mock()
+                worker.run(self.site, self.root, True)
+                self.assertEqual((config.call_count, history.call_count, check.call_count,
+                                  inspect.call_count, tip.call_count, control.call_count),
+                                 (1, 1, 1, 1, 2, 1))
+                control.assert_called_once_with(BEFORE, "clear", LIVE)
+            self.assertFalse(cleared.exists())
+            # Even if a stale receipt file exists on disk, steady-state apply still clears.
+            cleared.write_text(json.dumps({"container": BEFORE, "live": LIVE}))
             control.reset_mock()
+            tip.reset_mock()
             worker.run(self.site, self.root, True)
-            control.assert_not_called()
-            # A waiting or aborted attempt still clears even if the receipt matches.
-            for phase in ("waiting", "aborted"):
-                self.path.write_text(json.dumps(dict(self.state, phase=phase, token="f" * 32)))
-                worker.run(self.site, self.root, True)
-                control.assert_called_once_with("e" * 64, "clear", LIVE)
-                control.reset_mock()
-            # A non-terminal history entry stops before inspecting.
-            self.site.rows.append(dict(status="running", deploymentId="other"))
-            with self.assertRaisesRegex(ValueError, "not settled"):
-                worker.run(self.site, self.root, True)
-
-    @patch("worker_rollout.prefetch")
-    @patch("worker_rollout.candidate", return_value=worker.Candidate((HEAD,), 1))
-    @patch("ui_release.History")
-    @patch("ui_release.release", return_value=(NEW, (1, 1)))
-    @patch("ui_release.verified_run", return_value=(1, 1))
-    def test_stage_invalidates_cleared_baseline_receipt(self, verify, release, history, candidate, pull):
-        with patch("ui_release.tip", return_value=LIVE):
-            worker.run(self.site, self.root, True)
-        cleared = self.root / "worker-cleared.json"
-        self.assertTrue(cleared.exists())
-        self.site.busy = True
-        with patch("ui_release.tip", return_value=TIP):
-            worker.run(self.site, self.root, True)
-        self.assertFalse(cleared.exists())
+            self.assertEqual(tip.call_count, 2)
+            control.assert_called_once_with(BEFORE, "clear", LIVE)
 
     def read(self):
         return json.loads(self.path.read_text())

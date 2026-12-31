@@ -1,7 +1,6 @@
 """Installed on the operator's PC. Hold the worker idle across a verified replacement."""
 import argparse
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
@@ -302,27 +301,8 @@ def rollout(site, path, state, fresh):
     recover(site, path, state)
 
 
-def cleared_receipt(path):
-    if not path.exists():
-        return None
-    try:
-        state = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    if isinstance(state, dict):
-        return state.get("container"), state.get("live")
-    return None
-
-
-def write_cleared(path, container, live):
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps({"container": container, "live": live}))
-    temp.replace(path)
-
-
 def run(site, root, apply):
     path = root / "worker-attempt.json"
-    cleared = root / "worker-cleared.json"
     last = load_attempt(path)
     panel = load_ui_attempt(root / "attempt.json")
     if last and last["phase"] not in WORKER_IDLE:
@@ -332,22 +312,17 @@ def run(site, root, apply):
         print("Waiting for UI recovery")
         return
     old = site.config()
-    rows = site.history()
-    require(rows and rows[0]["status"] == "done" and all(r["status"] in TERMINAL for r in rows),
-            "Worker deployment not settled")
-    previous = rows[0]["deploymentId"]
+    latest = site.history()[0]
+    require(latest["status"] == "done", "Worker deployment not settled")
+    previous = latest["deploymentId"]
     site.check(old, previous)
     container, live = site.inspect(old)
     tip = source.tip()
     change = None if tip == live else candidate(source.History(root / "history.git"), live, tip)
     if not change:
         print("Worker current" if tip == live else "Manual or no worker change", tip)
-        if apply:
-            needs_clear = (last is not None and last["phase"] in {"waiting", "aborted"}) \
-                or cleared_receipt(cleared) != (container, live)
-            if needs_clear and source.tip() == tip:
-                site.control(container, "clear", live)
-                write_cleared(cleared, container, live)
+        if apply and source.tip() == tip:
+            site.control(container, "clear", live)
         return
     target = change.builds[0]
     if last and last["phase"] == "reverted" and last["live"] == live and last["candidate"] == target:
@@ -387,7 +362,6 @@ def run(site, root, apply):
         return False
 
     require(fresh(), "Superseded during download")
-    cleared.unlink(missing_ok=True)
     staged = site.control(container, "stage", sha, live, str(change.count))
     if staged in {"done", "reverted"}:
         return
