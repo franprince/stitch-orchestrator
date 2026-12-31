@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Activity } from "./activity";
 import { failingJobs } from "./ci";
 import { type API, GitHubError } from "./github";
 import { Queue } from "./queue";
@@ -1866,5 +1867,25 @@ test("tick shares the concurrency limit across repositories and internal read wa
   expect(threeCapScheduler.list().map((item) => item.reason?.code)).toEqual([
     "ci_disabled",
     "ci_disabled",
+  ]);
+});
+
+test("release history keeps transitions and drops repeated empty checks", async () => {
+  const scheduler = new Releases(new Queue().db);
+  const log = new Activity();
+  scheduler.activity = log;
+  const tick = () => scheduler.tick([repo], new Date("2026-12-18T12:00:00Z"));
+  await tick();
+  expect(log.snapshot().events).toEqual([]);
+  expect(scheduler.enqueue(repo, "v1")).toBe(true);
+  const release = scheduler.listActive()[0];
+  scheduler.save(release, "checking");
+  scheduler.save(release, "checking");
+  scheduler.save(release, "done");
+  await tick();
+  expect(log.snapshot().events.map((e) => e.description)).toEqual([
+    repo + " · Release · done",
+    repo + " · Release · checking",
+    repo + " · Release en cola",
   ]);
 });

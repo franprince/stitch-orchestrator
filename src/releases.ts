@@ -232,6 +232,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     : { state: "monitoring", runUrl };
 }
 export class Releases {
+  activity?: import("./activity").Activity;
   turns = new RepoTurns();
   readonly controls: ReviewControls;
   readonly policies: ReleasePolicies;
@@ -384,6 +385,7 @@ export class Releases {
       "INSERT OR IGNORE INTO releases SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM releases INDEXED BY idx_releases_active WHERE repo=? AND json_extract(data,'$.state') NOT IN ('done','skipped','failed','blocked'))",
       [repo, version, JSON.stringify(x), repo],
     );
+    if (r.changes) this.activity?.record(repo + " · Release en cola");
     return r.changes === 1;
   }
   // The owner PC checks the billing and runner-loss annotations. Independently
@@ -552,6 +554,7 @@ export class Releases {
       .immediate();
   }
   save(x: Release, state: string, message = "", reason?: ReleaseReason) {
+    const changed = x.state !== state;
     x.state = state;
     x.message = message;
     if (reason) x.reason = reason;
@@ -566,7 +569,10 @@ export class Releases {
       if (!change.changes) throw new ConcurrentRelease();
       this.expected.set(x, data);
     }
-    console.log("Release", x.repo, x.version, state, x.pr || "", x.merge || "", message);
+    if (changed && change.changes) {
+      this.activity?.record(x.repo + " · Release · " + state);
+      console.log("Release", x.repo, x.version, state, x.pr || "", x.merge || "", message);
+    }
   }
   private stop(x: Release, code: ReleaseReason["code"]) {
     const reason = { code };
@@ -1120,6 +1126,7 @@ export class Releases {
             this.expected.set(x, JSON.stringify(x));
             await this.step(x, now.getTime(), concurrency, limit);
           } catch (e) {
+            this.activity?.record(x.repo + " · Error al comprobar la release");
             console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
           }
         }

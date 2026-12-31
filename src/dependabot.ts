@@ -159,6 +159,7 @@ export function dependencyStatus(
 
 export class Dependencies {
   turns = new RepoTurns();
+  activity?: import("./activity").Activity;
   draining = () => false;
   private effects: LoopEffects;
   private controls: ReviewControls;
@@ -233,8 +234,10 @@ export class Dependencies {
     } catch (e) {
       throw new PersistenceError("Failed to persist dependency PR state", { cause: e });
     }
-    if (old?.status !== state || old.head !== x.head)
+    if (old?.status !== state || old.head !== x.head || old.base !== x.base) {
+      this.activity?.record(x.repo + " · Dependabot #" + x.pr + " · " + state);
       console.log("Dependabot", x.repo, x.pr, x.head.slice(0, 8), state);
+    }
     return state;
   }
   busy(repo: string) {
@@ -243,21 +246,29 @@ export class Dependencies {
       .get(repo, dependencyCutoff(Date.now()));
   }
   async tick(occupied: (repo: string) => boolean = () => false) {
+    let retrySoon = false;
     // Loop may have a selected PR waiting for PC pickup without a live worker.
     const busy = (repo: string) => occupied(repo) || liveSelection(this.db, repo).length > 0;
     await mapWithConcurrency([...projects(this.db, this.enabled)], 3, async (repo) => {
       if (!active(this.controls, repo)) return;
+      if (this.busy(repo)) retrySoon = true;
       const collecting = busy(repo);
       const routine = collecting ? runningRoutine(this.db, repo) : undefined;
       if (collecting && (routine?.kind !== "routine-dependency" || routine.state !== "sent"))
         return;
       const done = this.turns.claim(repo, "dependency");
+      // A task or another flow can own the slot without any dependency work.
+      // Only a known pending dependency needs fast retries while locked.
       if (!done) return;
       try {
         const api = this.controls.guard(repo, this.client(repo));
-        if (routine) await collectDependencyOpinion(this.db, this.effects, api, repo, routine.id);
-        else await this.scan(repo, api, busy);
+        if (routine) {
+          retrySoon = true;
+          await collectDependencyOpinion(this.db, this.effects, api, repo, routine.id);
+        } else if (await this.scan(repo, api, busy)) retrySoon = true;
       } catch (e) {
+        retrySoon = true;
+        this.activity?.record(repo + " · Dependabot · Comprobación aplazada");
         console.warn(
           "Dependabot deferred",
           repo,
@@ -267,6 +278,7 @@ export class Dependencies {
         done();
       }
     });
+    return retrySoon ? 45_000 : 5 * minute;
   }
   private async reconcile(api: API, prior: Row) {
     if (Number.isSafeInteger(prior.pr) && prior.pr > 0) {
@@ -274,6 +286,7 @@ export class Dependencies {
       try {
         p = await api("pulls/" + prior.pr);
       } catch (e) {
+        this.activity?.record(prior.repo + " · Dependabot · Conciliación aplazada");
         console.warn(
           "Dependabot reconcile deferred",
           prior.repo,
@@ -288,7 +301,7 @@ export class Dependencies {
           oid.test(p.head.sha) &&
           p.head.sha === prior.head;
         this.save(prior, mergedSameHead ? "merged" : "closed");
-        return;
+        return true;
       }
     }
     if (running(prior.status)) this.save(prior, "blocked", undefined, "pr_unavailable");
@@ -312,15 +325,16 @@ export class Dependencies {
     const rows = this.db
       .query<Row, [string]>("SELECT * FROM dependency_prs WHERE repo=?")
       .all(repo);
+    let reconcilePending = false;
     for (const prior of rows) {
       if (!open.has(prior.pr) && (running(prior.status) || attention(prior.status))) {
-        if (busy(repo) || !active(this.controls, repo)) return;
-        await this.reconcile(api, prior);
+        if (busy(repo) || !active(this.controls, repo)) return true;
+        if (!(await this.reconcile(api, prior))) reconcilePending = true;
       }
     }
-    if (!open.size) return;
+    if (!open.size) return reconcilePending;
     const base = (await api("branches/develop")).commit?.sha;
-    if (!oid.test(base)) return;
+    if (!oid.test(base)) throw Error("Missing base commit");
     // Only one dependency PR consumes a base at a time. Give a pending
     // check priority and rotate past held work so the rest can progress.
     const rank = (pr: number) => {
@@ -328,7 +342,7 @@ export class Dependencies {
       return old && running(old.status) ? -1 : (old?.updated ?? 0);
     };
     for (const [pr, ref] of [...open].sort(([a], [b]) => rank(a) - rank(b))) {
-      if (busy(repo) || !active(this.controls, repo)) return;
+      if (busy(repo) || !active(this.controls, repo)) return true;
       const old = this.row(repo, pr);
       if (!this.admitted(old)) continue;
       if (
@@ -358,6 +372,7 @@ export class Dependencies {
         );
       }
     }
+    return true;
   }
   private async advance(api: API, x: Dependency, old: Row | null, busy: (repo: string) => boolean) {
     const { repo, pr, base, head } = x;

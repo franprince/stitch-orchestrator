@@ -375,6 +375,34 @@ export class PostMergeChecks {
       }
     }
   }
+  async poll(repos: string[], publish: string[], activity: import("./activity").Activity) {
+    const previous = new Map(this.latest);
+    await this.refresh(repos, publish);
+    let pending = false;
+    for (const [repo, entry] of this.latest) {
+      const old = previous.get(repo);
+      // Ignore the read time. Only a new revision or a change in CI is news.
+      if (entry.error) {
+        pending = true;
+        if (old?.error?.code !== entry.error.code)
+          activity.record(repo + " · Error al verificar CI después del merge");
+        continue;
+      }
+      if (entry.runs.some((run) => ["pending", "running", "unknown"].includes(run.state)))
+        pending = true;
+      if (
+        !old
+          ? entry.runs.length > 0
+          : old.error ||
+            old.sha !== entry.sha ||
+            old.branch !== entry.branch ||
+            JSON.stringify(old.runs) !== JSON.stringify(entry.runs) ||
+            JSON.stringify(old.original) !== JSON.stringify(entry.original)
+      )
+        activity.record(repo + " · CI después del merge actualizado");
+    }
+    return pending ? 180_000 : 300_000;
+  }
   snapshot(repos: string[], now = Date.now()): Record<string, PostMerge> {
     return Object.fromEntries(
       repos.flatMap((repo) => {

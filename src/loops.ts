@@ -145,6 +145,15 @@ const local = (o: Order): LoopTask => ({
   automatic: o.item.automatic,
 });
 
+// Compare work identity and progress, excluding the observation timestamp.
+function boardWork(board: Board) {
+  return JSON.stringify([
+    board.tasks.map((t) => [t.id, t.state, t.pr, t.progress]).sort(),
+    board.solutions.map((s) => s.key).sort(),
+    (board.waiting ?? []).map((w) => w.id).sort(),
+  ]);
+}
+
 export class Loops {
   turns = new RepoTurns();
   occupied(repo: string) {
@@ -1317,21 +1326,23 @@ export class Loops {
       this.boards.set(repo, { board, at: Date.now() });
       this.syncRevision++;
       if (
-        !previous ||
-        previous.error ||
-        previous.board.waiting?.length !== board.waiting?.length ||
-        previous.board.solutions.length !== board.solutions.length ||
-        previous.board.tasks.length !== board.tasks.length
-      )
+        previous?.error ||
+        (previous
+          ? boardWork(previous.board) !== boardWork(board)
+          : board.tasks.length || board.solutions.length || board.waiting?.length)
+      ) {
+        this.activity?.record(repo + " · Tareas de Loop actualizadas");
         console.log(
           "Stitch Loop sync",
           repo,
           `goals=${board.goals.length} waiting=${board.waiting?.length ?? 0} solutions=${board.solutions.length} tasks=${board.tasks.length}`,
         );
+      }
     } catch (err) {
       recordStitchLimit(this.db, err);
       if (!current()) return;
       if (!previous?.error) {
+        this.activity?.record(repo + " · Error al sincronizar tareas de Loop");
         const status = err instanceof Error && /^Stitch (\d{3})$/.exec(err.message);
         const reason =
           err instanceof Refused && err.status
@@ -2079,18 +2090,12 @@ export class Loops {
       this.clearPollTimer();
       try {
         const work = () => this.tick();
-        await (this.activity ? this.activity.run("Sincronizar tareas de Loop", work) : work());
+        await (this.activity ? this.activity.poll("Sincronizar tareas de Loop", work) : work());
       } catch {
         console.warn("Stitch Loop sync failed");
       }
       if (this.stopping) return;
       const view = this.snapshot();
-      console.log(
-        "Loop inventory",
-        "cycle=" + this.syncCycle,
-        "ready=" + view.projects.filter((p) => p.ready).length,
-        "errors=" + view.projects.filter((p) => !p.paused && p.error).length,
-      );
       const working =
         view.active ||
         view.projects.some(

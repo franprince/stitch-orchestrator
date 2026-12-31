@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Activity } from "./activity";
 import { type API, GitHubError, postMergeAPI } from "./github";
 import { PostMergeChecks, readPostMerge } from "./post-merge";
 import { fullName } from "./queue";
@@ -746,4 +747,35 @@ test("post-merge tests stay isolated from environment credentials", async () => 
   const tokenName = ["GITHUB", "TOKEN"].join("_");
   expect(source).not.toMatch(envAccess);
   expect(source).not.toContain(tokenName);
+});
+
+test("post-merge polling slows after completion and ignores timestamps while retaining failures", async () => {
+  const repo = "brave-video-downloader";
+  const r = run(repo, 17, "main");
+  let limited = false;
+  const checks = new PostMergeChecks(
+    () => async (path) => {
+      if (path === "branches/main") return { commit: { sha } };
+      if (path === native) return runs(r);
+      return jobs(job(r));
+    },
+    1,
+    1,
+    () => (limited ? 1 : 0),
+  );
+  const log = new Activity();
+  const poll = () => checks.poll([repo], [repo], log);
+  expect(await poll()).toBe(300_000);
+  expect(await poll()).toBe(300_000);
+  expect(log.snapshot().events).toHaveLength(1);
+  r.status = "in_progress";
+  Object.assign(r, { conclusion: null });
+  expect(await poll()).toBe(180_000);
+  expect(log.snapshot().events).toHaveLength(2);
+  limited = true;
+  expect(await poll()).toBe(180_000);
+  expect(log.snapshot().events[0].description).toContain("Error al verificar CI");
+  limited = false;
+  expect(await poll()).toBe(180_000);
+  expect(log.snapshot().events).toHaveLength(4);
 });

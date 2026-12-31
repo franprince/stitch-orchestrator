@@ -153,3 +153,8 @@ Fran requested compact project cards above a single list and then clarified that
 ## Task view for side-by-side evaluation
 
 43. Add a private `#tareas` route and leave Resumen, Loops, Pull requests and Releases as they are. Show every open Stitch PR, unlinked Loop task, Dependabot update and release under whoever holds the next step: working, Fran, the worker or a new commit. Each row shows the **Código → Revisión → CI → develop** path, the blocker, how it resolves and when it is next tried. Group PRs of one project held by the same reason. State a time only when the worker's schedule or a recorded limit supports it, otherwise say **Sin hora**. Show unknown reasons as written. When the worker closes its queue to update, explain it above the tasks with the latest reopening time and the existing postpone action. Do not add navigation until Fran compares both views.
+
+## Idle polling and worker history
+
+44. Fran requested quieter background polling and history on both the projects worker and maintainer. Keep running checks visible while they execute. Omit successful empty passes and repeated unchanged observations from the event history. Keep real transitions, operator actions, failures and the bounded, sanitized log. Independent overlapping tasks must not attribute an unrelated change to an idle pass.
+45. Discover immediately at startup. After an empty scan, allow up to five minutes between Dependabot scans, two minutes between GitHub inventories with Loop and five minutes between settled post-merge checks. Restore normal frequency for pending work and failed reads. Preserve Loop's existing active and idle intervals, manual wakeups, scheduling controls, current selections, health and rollout readiness. Do not change merge gates or access.

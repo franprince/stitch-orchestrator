@@ -3,6 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Activity } from "./activity";
 import { Dashboard } from "./dashboard";
 import { registeredProject } from "./fixtures/project";
 import { advisorFor } from "./loop-advisor";
@@ -6449,4 +6450,26 @@ test("PC offers wait across restarts for every inherited Stitch task in their re
   source.tasks[1].state = "COMPLETED";
   await next[loopsInternal.sync](repo);
   expect(pcReviewBlocked(db, repo, 172)).toBeFalse();
+});
+
+test("Loop history ignores unchanged reads and notices task progress with the same count", async () => {
+  const { loops, source, api } = example();
+  const log = new Activity();
+  loops.activity = log;
+  source.solutions = [];
+  await loops.tick();
+  expect(log.snapshot().events).toHaveLength(0);
+  source.tasks = [task("one")];
+  await loops.tick();
+  source.tasks[0].updated++;
+  await loops.tick();
+  expect(log.snapshot().events).toHaveLength(1);
+  source.tasks[0].state = "COMPLETED";
+  await loops.tick();
+  expect(log.snapshot().events).toHaveLength(2);
+  api.read = async () => {
+    throw Error("private");
+  };
+  await loops.tick();
+  expect(log.snapshot().events[0].description).toContain("Error al sincronizar tareas de Loop");
 });

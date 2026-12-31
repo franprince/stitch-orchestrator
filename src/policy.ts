@@ -23,6 +23,7 @@ function policy(repo: string) {
 }
 
 interface SyncPoliciesOptions {
+  activity?: import("./activity").Activity;
   db: Database;
   repos: readonly string[];
   configuredWorkspace: (repo: string) => string;
@@ -45,6 +46,7 @@ export async function notifyPolicy(
   now?: number,
   verifyWritable?: () => Promise<boolean>,
   canSend?: () => boolean,
+  activity?: import("./activity").Activity,
 ) {
   if (!workspace || !token) return "pending";
   if (stitchBackoffUntil(db, now ?? Date.now()) > 0) return "pending";
@@ -90,6 +92,7 @@ export async function notifyPolicy(
       state,
       ...key,
     ]);
+  activity?.record(repo + " · Política de Stitch · " + state);
   return state;
 }
 
@@ -122,8 +125,10 @@ export async function syncPolicies(options: SyncPoliciesOptions) {
         configured ? undefined : () => verifyImportedWritable(r, ws),
         () =>
           !stopped(r) && (configured ? configuredWorkspace(r) === ws : importedWorkspace(r) === ws),
+        options.activity,
       );
     } catch (err) {
+      options.activity?.record(r + " · Error al sincronizar políticas de Stitch");
       if (recordStitchLimit(db, err, now)) break;
       if (err instanceof WrongProject) continue;
       console.warn("Stitch policy", r, err instanceof Error ? err.message : "unknown");

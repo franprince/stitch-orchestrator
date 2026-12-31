@@ -103,3 +103,7 @@ For 42, add `#live-toggle` (`Ocultar detalle` / `Mostrar detalle`), `#live-summa
 ## Task view for side-by-side evaluation
 
 For 43, add a section in `src/page.ts` and render it from `src/ui/panel.js` with the existing PR list, activity and rollout data. Map worker reasons to a lane, step and timing in one table with a literal fallback. Poll every ten seconds only while the route is open and redraw only on visible changes. Keep the diff inside the files the automatic interface release accepts, with styles in `src/ui/panel.css` and tests in `src/dashboard-ui.test.ts`. No worker or API changes.
+
+## Idle polling and worker history (44–45)
+
+Use the shared service scheduler in both roles. Derive the next delay from local scan results, with bounded discovery for idle repositories. Separate in-flight activity from retained events. Track outcomes at the source and exclude timestamps and bookkeeping writes. Keep user actions and error handling independent of background history. Test idle, active, failure and concurrent paths, then run the local gates and check the guide and dashboard help.

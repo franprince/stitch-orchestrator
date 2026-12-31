@@ -838,6 +838,7 @@ export class Metrics {
     const merged: MergedPull[] = [];
     const other = new Set<number>();
     const knownOther = this.otherOpenPRs(repo);
+    const previousOther = new Set(knownOther);
     const pauseIfStopped = () => {
       if (!stopped(repo)) return false;
       // Pausing is an overlay. Keep the last real attempt and its outcome.
@@ -1292,7 +1293,14 @@ export class Metrics {
         this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);
         this.recordSync(repo, "ok", start);
       })();
-      console.log("Dashboard sync", repo, written);
+      if (
+        written ||
+        previousOther.size !== other.size ||
+        [...other].some((n) => !previousOther.has(n))
+      ) {
+        this.activity?.record(repo + " · PRs y checks de GitHub actualizados");
+        console.log("Dashboard sync", repo, written);
+      }
     } catch (error) {
       this.recordSync(repo, "error", new Date().toISOString(), sanitizeSyncError(error));
       throw error;
@@ -1317,6 +1325,7 @@ export class Metrics {
       try {
         await this.sync(r, request, stopped);
       } catch (error) {
+        this.activity?.record(r + " · Error al actualizar PRs y checks de GitHub");
         console.error("Dashboard sync failed", r, sanitizeSyncError(error));
         return;
       }
@@ -1327,6 +1336,7 @@ export class Metrics {
           () => this.stopping || stopped(r),
         );
       } catch (error) {
+        this.activity?.record(r + " · Historial de merges pendiente");
         console.error("Dashboard merge history pending", r, sanitizeSyncError(error));
       }
     })
@@ -1346,6 +1356,15 @@ export class Metrics {
     if (this.refreshing) await this.refreshing;
   }
 
+  private idleInventory(repos: Repo[], stopped: (r: Repo) => boolean) {
+    // A missing or unfinished history cursor still needs a backfill pass.
+    const idle = this.db.query(`SELECT 1 FROM sync_status
+      JOIN loop_other_pulls USING(repo) JOIN github_merge_history USING(repo)
+      WHERE repo=?1 AND state='ok' AND nums='[]' AND cursor IS NULL
+        AND NOT EXISTS (SELECT 1 FROM metrics WHERE repo=?1 AND json_extract(data,'$.state')='OPEN')`);
+    return repos.every((r) => stopped(r) || !!idle.get(r));
+  }
+
   async poll(
     repos: Repo[] | (() => Repo[]),
     stopped: (r: Repo) => boolean = () => false,
@@ -1353,10 +1372,11 @@ export class Metrics {
     interval = 300000,
   ) {
     if (this.stopping) return;
-    const work = () =>
-      this.refresh(typeof repos === "function" ? repos() : repos, stopped, request);
-    await (this.activity ? this.activity.run("Actualizar PRs y checks de GitHub", work) : work());
+    const targets = typeof repos === "function" ? repos() : repos;
+    const work = () => this.refresh(targets, stopped, request);
+    await (this.activity ? this.activity.poll("Actualizar PRs y checks de GitHub", work) : work());
     if (this.stopping) return;
-    this.pollTimer = setTimeout(() => void this.poll(repos, stopped, request, interval), interval);
+    const delay = interval === 60_000 && this.idleInventory(targets, stopped) ? 120_000 : interval;
+    this.pollTimer = setTimeout(() => void this.poll(repos, stopped, request, interval), delay);
   }
 }

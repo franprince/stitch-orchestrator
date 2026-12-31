@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Activity } from "./activity";
 import { checks, inferredCI, workflows } from "./ci-config";
 import { Dependencies, dependencyStatus } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
@@ -27,6 +28,7 @@ import { DEPENDABOT_REASON_CODES, formatDependabotReason } from "./reasons";
 import { LoopEffects } from "./review/receipts";
 import { completeCodex } from "./review/workstation";
 import { Worker } from "./worker";
+import { bindRole } from "./worker-role";
 
 const base = "a".repeat(40),
   head = "b".repeat(40),
@@ -3550,4 +3552,40 @@ test("PR435 restoring Loop must still collect the dispatched Dependabot opinion"
   await f.restart().tick();
   expect(f.prompts).toHaveLength(1);
   expect(f.writes).toEqual([["pulls/12/merge", "PUT", { sha: head, merge_method: "merge" }]]);
+});
+
+test("both roles slow empty Dependabot scans and keep pending work and failed reads fast", async () => {
+  for (const [role, repo] of [
+    ["projects", store],
+    ["maintainer", "stitch-orchestrator"],
+  ] as const) {
+    const f = fixture(repo);
+    registeredProject(f.db, repo);
+    bindRole(f.db, role, [repo]);
+    const activity = new Activity();
+    let mode = "empty";
+    const scans = new Dependencies(f.db, [repo], () => async (path, method, body) => {
+      if (mode === "empty") return [];
+      if (mode === "failure") throw Error("private");
+      return f.api(path, method, body);
+    });
+    scans.activity = activity;
+    expect(await scans.tick()).toBe(300_000);
+    expect(await scans.tick(() => true)).toBe(300_000);
+    expect(activity.snapshot().events).toEqual([]);
+    mode = "failure";
+    scans.turns.blocked = () => true;
+    expect(await scans.tick()).toBe(300_000);
+    scans.turns.blocked = () => false;
+    expect(await scans.tick()).toBe(45_000);
+    expect(activity.snapshot().events[0].description).toBe(
+      repo + " · Dependabot · Comprobación aplazada",
+    );
+    mode = "open";
+    expect(await scans.tick()).toBe(45_000);
+    expect(await scans.tick(() => true)).toBe(45_000);
+    expect(activity.snapshot().events.some((e) => e.description.includes("Dependabot #12"))).toBe(
+      true,
+    );
+  }
 });
