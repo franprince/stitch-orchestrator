@@ -1562,3 +1562,45 @@ test("a direct request stops approval reuse without fabricating a running bot", 
     "merged",
   );
 });
+
+test("an unanswered command expires without reviving the old approval or duplicating the request", async () => {
+  for (const created_at of [new Date(Date.now() - 3600001).toISOString(), undefined]) {
+    const { manual, state, ready } = synchronized();
+    const command = {
+      id: 80,
+      user: { login: "owner", type: "User" },
+      author_association: "OWNER",
+      body: "@codex review",
+      created_at,
+    };
+    state.comments.push(command, { ...command, id: 81, created_at: new Date().toISOString() });
+    expect(await manual.advance(ready, authorized, allowScope)).toBe("review_pending");
+    state.comments.pop();
+    expect(await manual.advance(ready, authorized, allowScope)).toBe("sent");
+    expect(await manual.advance(ready, authorized, allowScope)).toBe("waiting");
+    expect(state.writes).toEqual(request);
+  }
+});
+
+test("a local receipt arriving during the GitHub read prevents approval reuse", async () => {
+  const { manual, state, controls, ready, proof } = synchronized();
+  const db = new Queue().db;
+  const inner = manual.client(num);
+  const worker = new OrchestratorReviews(
+    db,
+    controls,
+    () => async (path, method, body) => {
+      if (path === "issues/32/comments?per_page=100")
+        db.run("INSERT OR IGNORE INTO orchestrator_reviews VALUES(?,?,?,NULL)", [
+          num,
+          sha,
+          Date.now(),
+        ]);
+      return inner(path, method, body);
+    },
+    manual.mergePull,
+  );
+  await worker.advance(ready, authorized, allowScope);
+  expect(state.writes).toEqual([]);
+  expect(proof.reads).toBe(0);
+});

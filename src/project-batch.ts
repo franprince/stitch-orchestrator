@@ -16,9 +16,30 @@ import { oid } from "./review-patch";
 export const reviewWindow = 4;
 const collectMs = 5 * 60000;
 const individualMs = 45 * 60000;
-type Pending = "reviewing" | "checking" | "merging" | "sourceCI";
-type Turn = { pr: number; sha: string; since: number } & Partial<Record<Pending, true>>;
-const hasPending = (m: Turn) => !!(m.reviewing || m.checking || m.merging || m.sourceCI);
+const operations = ["reviewing", "checking", "merging", "sourceCI"] as const;
+type Pending = (typeof operations)[number];
+const pendingMs = 60 * 60_000;
+// Older selections stored true without an observation time.
+type Turn = { pr: number; sha: string; since: number } & Partial<
+  Record<Pending, true | { observed: number; recheck?: true }>
+>;
+const hasPending = (m: Turn) => operations.some((op) => m[op]);
+
+// A long restart is not evidence that a check finished. Keep its marker
+// visible to the writer for one pass so a live check can renew it.
+function expirePending(member: Turn, now: number) {
+  let changed = false;
+  for (const op of operations) {
+    const marker = member[op];
+    if (!marker) continue;
+    const observed = marker === true ? member.since : marker.observed;
+    if (now - observed < pendingMs) continue;
+    if (marker !== true && marker.recheck) delete member[op];
+    else member[op] = { observed, recheck: true };
+    changed = true;
+  }
+  return changed;
+}
 export type Approved = {
   createdAt?: string;
   item: Item;
@@ -289,10 +310,12 @@ export class ProjectBatch {
   }
   // Reconcile each operation independently. Completing a review releases
   // its protection without clearing a pending check or an uncertain merge.
-  setPending(pr: number, sha: string, operation: Pending, active: boolean) {
+  setPending(pr: number, sha: string, operation: Pending, active: boolean, observed = this.now) {
     const selected = this.state.turn?.find((m) => m.pr === pr && m.sha === sha);
-    if (!selected || !!selected[operation] === active || !this.current()) return;
-    if (active) selected[operation] = true;
+    if (!selected || !this.current()) return;
+    // Re-reading an old merge receipt is not a fresh observation.
+    if (active ? this.now - observed >= pendingMs : !selected[operation]) return;
+    if (active) selected[operation] = { observed };
     else delete selected[operation];
     this.save();
   }
@@ -304,6 +327,8 @@ export class ProjectBatch {
     const state = this.state;
     const solo = state.separate?.[0];
     const turn = state.turn ?? [];
+    let changed = false;
+    for (const m of turn) if (expirePending(m, this.now)) changed = true;
     // The writer needs every selected source even if only one is running CI.
     if (turn.some((m) => heads.get(m.pr) === m.sha && hasPending(m)))
       for (const m of turn) retained.add(m.pr);
@@ -327,7 +352,13 @@ export class ProjectBatch {
       if (!sha || this.expired.has(m.pr)) return [];
       return [sha === m.sha ? m : { pr: m.pr, sha, since: this.now }];
     });
-    if (dropSolo || dropWait || turn.length !== next.length || next.some((m, i) => m !== turn[i]))
+    if (
+      changed ||
+      dropSolo ||
+      dropWait ||
+      turn.length !== next.length ||
+      next.some((m, i) => m !== turn[i])
+    )
       this.setTurn(next);
   }
 

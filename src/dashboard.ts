@@ -770,10 +770,17 @@ export class Dashboard {
       form.get("batch")
     )
       return { result: "invalid" };
-    const current = () =>
-      authorized() &&
-      selectionAllows(liveSelection(this.worker.q.db, ownRepo), target.num, target.sha);
-    if (!current()) return { result: "stale" };
+    const unavailable = () => {
+      if (!authorized()) return { result: "stale" };
+      const selected = liveSelection(this.worker.q.db, ownRepo);
+      if (!selectionAllows(selected, target.num, target.sha))
+        return action === "merge" && !selected.some((m) => m.pr === target.num)
+          ? { result: "turn_busy", reason: queueReason(selected) }
+          : { result: "stale" };
+    };
+    const blocked = unavailable();
+    if (blocked) return blocked;
+    const current = () => !unavailable();
     const owner = this.reviewOwner();
     if (owner !== undefined && owner !== target.num) return { result: "stale" };
     const done = this.worker.turns.claim(ownRepo, "review");
@@ -786,6 +793,7 @@ export class Dashboard {
       if (action === "merge") {
         if (!row?.canMerge) return { result: "stale" };
         const response = await this.protectedReviews.merge(row.num, sha, current);
+        if (response.result === "stale") return unavailable() ?? response;
         if (response.result === "merged") this.metrics.markMerged(row);
         return response;
       }

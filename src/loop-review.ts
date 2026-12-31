@@ -921,10 +921,9 @@ export class LoopReview {
       },
       billing || (revisit && !!resume),
       this.config.env,
-    ).catch(() => {
-      activeCI = true;
-      return "blocked";
-    });
+    ).catch(() => undefined);
+    // A failed read neither clears a live check nor renews it indefinitely.
+    if (!ci) return retain("CI pendiente, omitido o sin verificar.");
     group?.setPending(num, sha, "checking", activeCI && ci === "blocked");
     if (ci === "blocked")
       return (activeCI ? retain : hold)(
@@ -964,7 +963,13 @@ export class LoopReview {
       return String(response.sha);
     });
     if (receipt.state === "deferred") return hold(receipt.note);
-    group?.setPending(num, sha, "merging", receipt.state === "unknown");
+    group?.setPending(
+      num,
+      sha,
+      "merging",
+      receipt.state === "unknown",
+      receipt.state === "unknown" ? receipt.created : undefined,
+    );
     return receipt.state === "sent"
       ? { action: "merged", note: "Merge confirmado. Sincronizando con Stitch." }
       : retain("Merge por confirmar.");

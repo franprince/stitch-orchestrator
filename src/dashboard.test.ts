@@ -16459,7 +16459,7 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
     walk(detailContent).some((n) => n.tagName === "BUTTON" && textOf(n) === "Cerrar"),
   ).toBeTrue();
 
-  // --- 5. confirmMerge: spinner, unavailable recoverable retry, stale + blocked/refused/unknown inline refresh ---
+  // 5. Manual merge
   const mergePR = {
     repo,
     num: 31,
@@ -16477,7 +16477,7 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   const mergeAlert = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
   expect(mergeStatus.getAttribute("role")).toBe("status");
 
-  // 5a. unavailable: shows spinner while in flight, keeps submit enabled for retry, no #notice
+  // 5a. Unavailable allows retry.
   let resolveUnavailable!: () => void;
   fetchHandler = () =>
     new Promise<Response>((resolve) => {
@@ -16495,7 +16495,7 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   expect(mergeCancel.disabled).toBeFalse();
   expect(noticeEl.hidden).toBeTrue();
 
-  // 5b. stale (409): switches Cancelar -> Cerrar, disables submit, offers Actualizar panel
+  // 5b. A stale PR needs a refresh.
   fetchHandler = async () => new Response("", { status: 409 });
   await mergeSubmit.onclick();
   expect(textOf(mergeAlert)).toContain("Actualizá el panel antes de continuar");
@@ -16504,14 +16504,16 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   expect(mergeButtons().some((b) => textOf(b) === "Actualizar panel")).toBeTrue();
   expect(noticeEl.hidden).toBeTrue();
 
-  // 5c. blocked / refused / unknown: shows inline Actualizar panel button and no #notice while open
-  for (const outcome of ["blocked", "refused", "unknown"]) {
+  // 5c. Show the failure and refresh action in the dialog.
+  for (const outcome of ["blocked", "refused", "unknown", "turn_busy"]) {
     env.confirmMerge(mergePR);
     const submitBtn = mergeButtons().find((b) => textOf(b).includes("Confirmar merge"));
-    fetchHandler = async () => Response.json({ result: outcome });
+    fetchHandler = async () =>
+      Response.json({ result: outcome, reason: "En cola. El proyecto termina primero #24." });
     await submitBtn.onclick();
     const alertBox = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
     expect(textOf(alertBox).length).toBeGreaterThan(0);
+    if (outcome === "turn_busy") expect(textOf(alertBox)).toContain("#24. No se envió el merge.");
     expect(submitBtn.disabled).toBeTrue();
     expect(mergeButtons().some((b) => textOf(b) === "Actualizar panel")).toBeTrue();
     expect(noticeEl.hidden).toBeTrue();

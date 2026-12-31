@@ -6,6 +6,7 @@ import { confirmChecks, pendingChecks } from "./loop-checks";
 import { managedWorkflow } from "./managed-ci";
 import { claimGroup, declineThermal, releaseGroup, requests } from "./pc-queue";
 import { type Approved, combinedTree, compatible, ProjectBatch } from "./project-batch";
+import { recordSourceCheck } from "./project-evidence";
 import { occupiedSlots, projectUsage, reserveProject } from "./project-planner";
 import { publishSelection } from "./project-publication";
 import { removeProjects } from "./project-registry";
@@ -1170,4 +1171,52 @@ test("PR435 a split batch keeps the first individual while its CI is running", a
   const after = s.boot(46 * 60_000);
   after.refreshTurn(s.heads, new Set());
   expect(after.mustWait(9)).toBeTrue();
+});
+
+test("each abandoned operation gets a reconciliation pass then stops holding the batch", () => {
+  const hour = 3600000;
+  for (const op of ["reviewing", "checking", "merging", "sourceCI"] as const) {
+    const s = fixture();
+    s.boot();
+    const turn = [8, 9].map((pr) => ({ pr, sha: sha(pr), since: 1 }));
+    s.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+      repo,
+      "w",
+      JSON.stringify({ turn }),
+    ]);
+    s.boot(2).setPending(8, sha(8), op, true);
+    const poll = (now: number) => {
+      const group = s.boot(now);
+      group.refreshTurn(s.heads, new Set());
+      return group;
+    };
+    const restart = poll(hour + 2);
+    expect(restart.mustWait(10)).toBeTrue();
+    if (op === "merging") restart.setPending(8, sha(8), op, true, 2);
+    expect(poll(hour + 3).turnPRs).toEqual([]);
+  }
+});
+
+test("reobserving source CI after a restart protects its peers without renewing a stale review", () => {
+  const s = fixture();
+  registeredProject(s.db, repo, "w", false);
+  s.boot();
+  const now = Date.now();
+  const turn = [8, 9].map((pr) => ({
+    pr,
+    sha: sha(pr),
+    since: now - 3_600_000,
+    ...(pr === 8 ? { reviewing: true, sourceCI: true } : {}),
+  }));
+  s.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ turn })]);
+  const poll = (now: number) => {
+    const group = s.boot(now);
+    group.refreshTurn(s.heads, new Set());
+    return group.turnPRs;
+  };
+  expect(poll(now + 1)).toEqual([8, 9]);
+  recordSourceCheck(s.db, repo, 8, sha(8), true);
+  expect(poll(now + 2)).toEqual([8, 9]);
+  recordSourceCheck(s.db, repo, 8, sha(8), false);
+  expect(poll(now + 3)).toEqual([]);
 });

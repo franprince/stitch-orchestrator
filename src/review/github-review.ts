@@ -89,7 +89,7 @@ async function discussion(api: API, pr: number) {
 export async function githubFeedback(
   api: API,
   item: Pick<Item, "pr" | "head_sha">,
-  options?: { includeEarlier: boolean; confirmedCommand?: number | null },
+  options?: { includeEarlier: boolean; localCommand?: () => number | null | undefined },
 ) {
   const path = "pulls/" + item.pr;
   const [issueComments, rawReviews] = await Promise.all([
@@ -104,25 +104,23 @@ export async function githubFeedback(
   // receipt. The bot edits its summary in place, so compare activity times.
   const summary =
     summaries.length === 1 ? issueComments.find((c) => c.id === summaries[0].id) : undefined;
-  const unanswered =
-    options?.includeEarlier &&
-    summary &&
-    summaries[0].commit !== item.head_sha &&
-    issueComments.find((c) => {
-      if (
-        c.id === options.confirmedCommand ||
-        c.user.type !== "User" ||
-        !["OWNER", "MEMBER", "COLLABORATOR"].includes(c.author_association) ||
-        typeof c.body !== "string" ||
-        c.body.trim() !== codexCommand
-      )
-        return false;
-      const sent = Date.parse(c.created_at);
-      const answered = Date.parse(summary.updated_at ?? summary.created_at);
-      return Number.isFinite(sent) && Number.isFinite(answered)
-        ? sent >= answered
-        : c.id > summary.id;
-    });
+  const commands =
+    options?.includeEarlier && summary && summaries[0].commit !== item.head_sha
+      ? issueComments.filter((c) => {
+          if (
+            c.user.type !== "User" ||
+            !["OWNER", "MEMBER", "COLLABORATOR"].includes(c.author_association) ||
+            typeof c.body !== "string" ||
+            c.body.trim() !== codexCommand
+          )
+            return false;
+          const sent = Date.parse(c.created_at);
+          const answered = Date.parse(summary.updated_at ?? summary.created_at);
+          return Number.isFinite(sent) && Number.isFinite(answered)
+            ? sent >= answered
+            : c.id > summary.id;
+        })
+      : [];
   const all = page(rawReviews);
   const requested = all.some((r) => r.state === "CHANGES_REQUESTED");
   // Classify both commits from the same read. A later request filtered to
@@ -130,7 +128,7 @@ export async function githubFeedback(
   const prior =
     options?.includeEarlier &&
     !requested &&
-    !unanswered &&
+    !commands.length &&
     summaries.length === 1 &&
     summaries[0].state === "CLEAN" &&
     summaries[0].commit !== item.head_sha &&
@@ -146,6 +144,16 @@ export async function githubFeedback(
   const inline = relevant.some((r) => r.state !== "PENDING")
     ? page(await api(path + "/comments?per_page=100"))
     : [];
+
+  // Read once, after the last GitHub request. A local receipt (even an
+  // unconfirmed one) rules out reuse. Only its exact command is local.
+  const local = options?.includeEarlier ? options.localCommand?.() : undefined;
+  const unanswered = commands.filter((c) => c.id !== local);
+  const now = Date.now();
+  const waiting = unanswered.some((c) => {
+    const sent = Date.parse(c.created_at);
+    return sent <= now && now - sent < 3_600_000;
+  });
 
   function at(head: string) {
     const matches = summaries.filter((c) => !c.commit || c.commit === head);
@@ -167,7 +175,7 @@ export async function githubFeedback(
           summary && { id: summary.id, state: summary.state },
           reviews.map((r) => [r.id, r.state, r.body, r.submitted_at]),
           notes.map((n) => [n.id, n.path, n.body, n.updated_at]),
-          ...(unanswered ? [unanswered.id] : []),
+          ...unanswered.map((c) => c.id),
         ]),
       )
       .digest("hex");
@@ -177,7 +185,7 @@ export async function githubFeedback(
     // active review. Do not continually renew the global execution slot.
     const running = summary?.state === "RUNNING" || reviews.some((r) => r.state === "PENDING");
     function classify(): "pending" | "block" | "ok" | "uncertain" | undefined {
-      if (running || unanswered) return "pending";
+      if (running || waiting) return "pending";
       if (notes.length) return "block";
       // The summary may arrive just before the inline comments.
       if (summary?.state === "FINDINGS") return "pending";
@@ -196,7 +204,7 @@ export async function githubFeedback(
       verdict: classify(),
     };
   }
-  const previous = prior && at(prior);
+  const previous = prior && local === undefined && at(prior);
   return {
     ...at(item.head_sha),
     ...(previous && previous.verdict === "ok"

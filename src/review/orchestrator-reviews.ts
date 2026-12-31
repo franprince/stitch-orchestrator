@@ -150,17 +150,19 @@ export class OrchestratorReviews {
     )`);
   }
 
-  private async feedback(
-    api: API,
-    num: number,
-    sha: string,
-    includeEarlier = false,
-    confirmedCommand?: number | null,
-  ) {
+  private async feedback(api: API, num: number, sha: string, includeEarlier = false) {
     const feedback = await githubFeedback(
       api,
       { pr: num, head_sha: sha },
-      { includeEarlier, confirmedCommand },
+      {
+        includeEarlier,
+        localCommand: () =>
+          this.db
+            .query<{ comment_id: number | null }, [number, string]>(
+              "SELECT comment_id FROM orchestrator_reviews WHERE num=? AND sha=?",
+            )
+            .get(num, sha)?.comment_id,
+      },
     );
     // REST may see the running bot before the next dashboard sync. This is
     // evidence of activity only, never a dispatch receipt or an approval.
@@ -199,23 +201,9 @@ export class OrchestratorReviews {
   // Reuse a clean review only for an identical change on the live base. Any
   // feedback or request for the current head takes precedence.
   private async evidence(api: API, num: number, sha: string, base: string, includeEarlier = true) {
-    // Only the exact comment we sent follows the local escalation policy.
-    // Other commands can arrive independently during CI.
-    const receipt = this.db
-      .query<{ comment_id: number | null }, [number, string]>(
-        "SELECT comment_id FROM orchestrator_reviews WHERE num=? AND sha=?",
-      )
-      .get(num, sha);
-    const live = await this.feedback(api, num, sha, includeEarlier, receipt?.comment_id);
+    const live = await this.feedback(api, num, sha, includeEarlier);
     const source = live.earlier;
-    if (
-      !source ||
-      live.verdict !== undefined ||
-      live.requested ||
-      receipt ||
-      this.db.query("SELECT 1 FROM orchestrator_reviews WHERE num=? AND sha=?").get(num, sha)
-    )
-      return { ...live, carried: false };
+    if (!source || live.verdict !== undefined || live.requested) return { ...live, carried: false };
     const { reviewed } = source;
     try {
       if (!(await this.unchanged(api, num, { head: sha, base, reviewed })))

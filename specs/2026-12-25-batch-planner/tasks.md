@@ -184,3 +184,11 @@ The ten new regression cases failed on `0925b09b` and passed after the changes. 
 - [x] Verify that the dashboard explains a selected head change, an external command alone does not report a running bot, and the exact local command remains eligible for a second opinion.
 
 The follow-up passed strict Biome, TypeScript, 1,807 Bun tests and 177 PC tests locally with simulated services.
+
+## Follow-up to the review of 5026b3c2
+
+- [x] Verify direct command timeout, independent commands and receipt races.
+- [x] Verify expiry and renewal of each pending operation across polls and restarts.
+- [x] Check the manual merge explanation, specs and local CI.
+
+The command timeout and two marker expiry tests reproduced the stalls on `5026b3c2`. They passed after the changes. The receipt race and manual merge dialog tests passed. Local verification passed with Bun 1.4.5, Git 2.98.0, strict Biome, TypeScript, 1,811 Bun tests and 177 PC CI tests. External services were simulated. No production rollout.

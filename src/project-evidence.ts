@@ -57,8 +57,8 @@ export function recordSourceCheck(
   db.transaction(() => {
     const state = importedBatchState(db, repo);
     const member = state?.turn?.find((m) => m.pr === pr && m.sha === sha);
-    if (!member || state?.active || !!member.sourceCI === pending) return;
-    if (pending) member.sourceCI = true;
+    if (!member || state?.active || (!pending && !member.sourceCI)) return;
+    if (pending) member.sourceCI = { observed: Date.now() };
     else delete member.sourceCI;
     db.run(
       "UPDATE project_batch_state SET data=? WHERE repo=? AND workspace=(SELECT workspace FROM loop_imports WHERE repo=?)",

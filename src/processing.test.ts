@@ -2594,6 +2594,11 @@ for (const action of ["review", "merge"] as const)
       new URLSearchParams({ repo: ownRepo, pr: "25", sha: sha(25), confirm: "develop" }),
       () => true,
     );
+    if (action === "merge")
+      expect(response).toEqual({
+        result: "turn_busy",
+        reason: "En cola. El proyecto termina primero #24.",
+      });
     expect(batchState(db, ownRepo, "w")?.turn).toEqual([selected]);
     expect(writes, JSON.stringify(response)).toEqual([]);
   });
