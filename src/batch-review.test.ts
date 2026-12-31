@@ -1500,3 +1500,122 @@ test("injected runCycle does not receive implicit process.env secrets when env i
     process.exitCode = prevExitCode ?? 0;
   }
 });
+
+test("main cycle propagates explicit credentials provider and never falls back to environment credentials", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha = "c".repeat(40);
+  const pull = makePull(repo, 91, sha);
+  const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+  const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+  const prevExitCode = process.exitCode;
+
+  const routineFetchCalls: Array<{ url: string; auth: string | undefined }> = [];
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+    url: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const href = String(url);
+    const headers = (init?.headers ?? {}) as Record<string, string | undefined>;
+    const auth = headers.Authorization;
+    if (href.startsWith("https://api.github.com/")) {
+      return Response.json(href.includes("pulls?state=open") ? [pull] : []);
+    }
+    if (href.startsWith("https://api.anthropic.com/")) {
+      routineFetchCalls.push({ url: href, auth });
+      return Response.json({ claude_code_session_id: "session_explicit_cycle" });
+    }
+    throw Error("Unexpected URL: " + href);
+  }) as unknown as typeof fetch);
+
+  try {
+    process.env.GITHUB_TOKEN = "gh-cycle-cred-test";
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_proc";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_proc";
+
+    // Case 1: cycle with explicit credentials and process.env credentials uses only explicit credentials.
+    const providerCalls: Repo[] = [];
+    const credentials = (r: Repo) => {
+      providerCalls.push(r);
+      return { id: "trig_explicit", token: "tok_explicit" };
+    };
+    process.exitCode = 0;
+    const qProc = new Queue();
+    await runMain(["cycle"], {
+      q: qProc,
+      repos: [repo],
+      credentials,
+    });
+
+    expect(process.exitCode).toBe(0);
+    expect(providerCalls).toEqual([repo]);
+    expect(routineFetchCalls).toEqual([
+      {
+        url: "https://api.anthropic.com/v1/claude_code/routines/trig_explicit/fire",
+        auth: "Bearer tok_explicit",
+      },
+    ]);
+
+    // Case 2: cycle with explicit credentials AND explicit env override still uses only explicit credentials.
+    routineFetchCalls.length = 0;
+    providerCalls.length = 0;
+    process.exitCode = 0;
+    const qEnv = new Queue();
+    await runMain(["cycle"], {
+      q: qEnv,
+      repos: [repo],
+      env: {
+        NIHONGO_RENSHUU_ROUTINE_ID: "trig_env",
+        NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_env",
+      },
+      credentials,
+    });
+
+    expect(process.exitCode).toBe(0);
+    expect(providerCalls).toEqual([repo]);
+    expect(routineFetchCalls).toEqual([
+      {
+        url: "https://api.anthropic.com/v1/claude_code/routines/trig_explicit/fire",
+        auth: "Bearer tok_explicit",
+      },
+    ]);
+
+    // Case 3: injected runCycle receives credentials only when explicitly provided.
+    const received: Array<Parameters<typeof runBatchReviewCycle>[0]> = [];
+    const stubCycle: typeof runBatchReviewCycle = async (opts) => {
+      received.push(opts);
+      return {
+        ok: true,
+        syncedRepos: [],
+        failedRepos: [],
+        completed: [],
+        dispatched: [],
+        skipped: [],
+        errors: [],
+        snapshot: { pulls: new Map(), feedback: new Map() },
+      };
+    };
+
+    await runMain(["cycle"], {
+      q: new Queue(),
+      repos: [repo],
+      runCycle: stubCycle,
+    });
+    await runMain(["cycle"], {
+      q: new Queue(),
+      repos: [repo],
+      credentials,
+      runCycle: stubCycle,
+    });
+
+    expect(received).toHaveLength(2);
+    expect("credentials" in received[0]!).toBeFalse();
+    expect(received[1]!.credentials).toBe(credentials);
+  } finally {
+    fetchSpy.mockRestore();
+    if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
+    if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
+    process.exitCode = prevExitCode ?? 0;
+  }
+});

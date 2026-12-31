@@ -95,6 +95,7 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
       timeoutMs,
       syncConcurrency,
       ...(deps.env !== undefined ? { env: deps.env } : {}),
+      ...(deps.credentials !== undefined ? { credentials: deps.credentials } : {}),
     });
     for (const err of result.errors) console.error(err.repo, err.num ?? "", err.message);
     if (!result.ok) process.exitCode = 1;
