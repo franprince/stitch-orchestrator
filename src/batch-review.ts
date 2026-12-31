@@ -130,7 +130,7 @@ type BatchReviewOptions = BatchReviewBaseOptions &
   (
     | {
         request?: undefined;
-        credentials?: (repo: Repo) => { id: string; token: string };
+        credentials?: never;
       }
     | {
         request: typeof fetch;
@@ -162,6 +162,9 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
   if (options.request !== undefined && typeof options.credentials !== "function") {
     throw Error("Injected request transport requires explicit credentials");
   }
+  if (options.request === undefined && options.credentials !== undefined) {
+    throw Error("Routine credentials cannot be substituted with the default transport");
+  }
   const { q, repos } = options;
   const env = options.env ?? process.env;
   const maxConcurrent = Math.max(
@@ -181,7 +184,10 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
   const getClient =
     options.client ??
     ((r: Repo) => (process.env.GITHUB_TOKEN ? github(r, timeoutMs) : githubCli(r, timeoutMs)));
-  const getCredentials = options.credentials ?? ((r: Repo) => defaultRoutine(r, env));
+  const getCredentials =
+    options.request !== undefined
+      ? options.credentials
+      : (r: Repo) => defaultRoutine(r, process.env);
   const request = options.request ?? fetch;
   const getNow = options.now ?? Date.now;
   ensureDispatchHistoryTable(q.db);

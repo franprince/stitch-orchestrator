@@ -1551,3 +1551,99 @@ test("injected runCycle receives concurrency config without env or credentials o
     process.exitCode = prevExitCode ?? 0;
   }
 });
+
+test("direct runBatchReviewCycle with default transport preserves process.env routine credentials and rejects credentials or env substitution", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha = "a".repeat(40);
+  const pull = makePull(repo, 92, sha);
+  const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+  const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+
+  const routineFetchCalls: Array<{ url: string; auth: string | undefined }> = [];
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+    url: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const href = String(url);
+    const headers = (init?.headers ?? {}) as Record<string, string | undefined>;
+    if (href.startsWith("https://api.anthropic.com/")) {
+      routineFetchCalls.push({ url: href, auth: headers.Authorization });
+      return Response.json({ claude_code_session_id: "session_direct_92" });
+    }
+    throw Error("Unexpected URL: " + href);
+  }) as unknown as typeof fetch);
+
+  const api: API = async (path) => (path.startsWith("pulls?state=open") ? [pull] : []);
+  let providerCalls = 0;
+  const fakeCredentials = () => {
+    providerCalls++;
+    return { id: "trig_injected", token: "tok_injected" };
+  };
+
+  try {
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_proc_direct";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_proc_direct";
+
+    // Case 1: passing credentials without an injected request transport must fail closed at both compile time and runtime.
+    const qCred = new Queue();
+    await expect(
+      // @ts-expect-error default transport does not allow substituting routine credentials
+      runBatchReviewCycle({
+        q: qCred,
+        repos: [repo],
+        client: () => api,
+        credentials: fakeCredentials,
+      }),
+    ).rejects.toThrow("Routine credentials cannot be substituted with the default transport");
+    expect(providerCalls).toBe(0);
+    expect(routineFetchCalls).toHaveLength(0);
+    expect(qCred.inFlightCount()).toBe(0);
+
+    // Case 2: passing env routine overrides with default transport must still use process.env credentials.
+    const qEnv = new Queue();
+    const resEnv = await runBatchReviewCycle({
+      q: qEnv,
+      repos: [repo],
+      client: () => api,
+      env: {
+        REVIEW_CONCURRENCY: "2",
+        NIHONGO_RENSHUU_ROUTINE_ID: "trig_env_override",
+        NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_env_override",
+      },
+    });
+    expect(resEnv.ok).toBeTrue();
+    expect(resEnv.dispatched.map((d) => d.num)).toEqual([92]);
+    expect(routineFetchCalls).toEqual([
+      {
+        url: "https://api.anthropic.com/v1/claude_code/routines/trig_proc_direct/fire",
+        auth: "Bearer tok_proc_direct",
+      },
+    ]);
+
+    // Case 3: when process.env omits routine credentials, options.env must never supply them.
+    routineFetchCalls.length = 0;
+    delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+    delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+    const qMissing = new Queue();
+    const resMissing = await runBatchReviewCycle({
+      q: qMissing,
+      repos: [repo],
+      client: () => api,
+      env: {
+        NIHONGO_RENSHUU_ROUTINE_ID: "trig_env_only",
+        NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_env_only",
+      },
+    });
+    expect(resMissing.ok).toBeFalse();
+    expect(resMissing.dispatched).toHaveLength(0);
+    expect(resMissing.errors).toHaveLength(1);
+    expect(routineFetchCalls).toHaveLength(0);
+    expect(qMissing.inFlightCount()).toBe(0);
+  } finally {
+    fetchSpy.mockRestore();
+    if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
+    if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
+  }
+});
