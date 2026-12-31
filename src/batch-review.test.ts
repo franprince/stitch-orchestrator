@@ -4,7 +4,6 @@ import { type API, github } from "./github";
 import { runMain } from "./main";
 import { fullName, type Pull, Queue, type Repo, targets } from "./queue";
 import { ReviewControls } from "./quota";
-import { dispatch } from "./review/routine";
 import { Worker } from "./worker";
 
 const originalToken = process.env.GITHUB_TOKEN;
@@ -1027,79 +1026,89 @@ test("manual review --fire preserves single-active-review limit and rejects a se
   const sha1 = "a".repeat(40);
   const sha2 = "b".repeat(40);
   const q = new Queue();
-  const baseEnv: Record<string, string | undefined> = {
-    NIHONGO_RENSHUU_ROUTINE_ID: "trig_manual",
-    NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_manual",
-  };
+  const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+  const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
   let fetchCalls = 0;
-  const mockFetch = (async () => {
+  const routineFetchCalls: Array<{ url: string; auth: string | undefined }> = [];
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+    url: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const href = String(url);
+    const headers = (init?.headers ?? {}) as Record<string, string | undefined>;
     fetchCalls++;
+    routineFetchCalls.push({ url: href, auth: headers.Authorization });
     return Response.json({ claude_code_session_id: `session_manual_${fetchCalls}` });
-  }) as unknown as typeof fetch;
+  }) as unknown as typeof fetch);
 
   const baseDeps = {
     q,
     repos: [repo],
-    env: baseEnv,
-    credentials: () => ({ id: "trig_manual", token: "tok_manual" }),
     syncRepo: async (r: Repo, queue: Queue) => {
       queue.replace(r, [makePull(r, 10, sha1), makePull(r, 11, sha2)]);
     },
-    dispatchReview: (
-      queue: Queue,
-      r: Repo,
-      n: number,
-      s: string,
-      id: string,
-      token: string,
-      _request?: typeof fetch,
-      maxConcurrent?: number,
-    ) => dispatch(queue, r, n, s, id, token, mockFetch, maxConcurrent),
   };
 
-  // First manual dispatch succeeds and marks PR #10 running.
-  await runMain(["review", repo, "10", sha1, "--fire"], baseDeps);
-  expect(fetchCalls).toBe(1);
-  expect(q.inFlightCount()).toBe(1);
-  expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
-    { num: 10, state: "running" },
-    { num: 11, state: "queued" },
-  ]);
+  try {
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_manual";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_manual";
 
-  // Second manual dispatch must be rejected while PR #10 is still active (default env).
-  await expect(runMain(["review", repo, "11", sha2, "--fire"], baseDeps)).rejects.toThrow(
-    "Busy, draft, stale or already dispatched",
-  );
-  expect(fetchCalls).toBe(1);
-  expect(q.inFlightCount()).toBe(1);
+    // First manual dispatch succeeds and marks PR #10 running.
+    await runMain(["review", repo, "10", sha1, "--fire"], baseDeps);
+    expect(fetchCalls).toBe(1);
+    expect(routineFetchCalls).toEqual([
+      {
+        url: "https://api.anthropic.com/v1/claude_code/routines/trig_manual/fire",
+        auth: "Bearer tok_manual",
+      },
+    ]);
+    expect(q.inFlightCount()).toBe(1);
+    expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
+      { num: 10, state: "running" },
+      { num: 11, state: "queued" },
+    ]);
 
-  // Even when REVIEW_CONCURRENCY is configured > 1 for cycles, manual --fire stays capped at 1.
-  await expect(
-    runMain(["review", repo, "11", sha2, "--fire"], {
-      ...baseDeps,
-      env: { ...baseEnv, REVIEW_CONCURRENCY: "5" },
-    }),
-  ).rejects.toThrow("Busy, draft, stale or already dispatched");
-  expect(fetchCalls).toBe(1);
-  expect(q.inFlightCount()).toBe(1);
-  expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
-    { num: 10, state: "running" },
-    { num: 11, state: "queued" },
-  ]);
+    // Second manual dispatch must be rejected while PR #10 is still active (default env).
+    await expect(runMain(["review", repo, "11", sha2, "--fire"], baseDeps)).rejects.toThrow(
+      "Busy, draft, stale or already dispatched",
+    );
+    expect(fetchCalls).toBe(1);
+    expect(q.inFlightCount()).toBe(1);
 
-  // Once the first review is marked --done, the second manual dispatch succeeds.
-  await runMain(["review", repo, "10", sha1, "--done"], baseDeps);
-  expect(q.inFlightCount()).toBe(0);
-  await runMain(["review", repo, "11", sha2, "--fire"], baseDeps);
-  expect(fetchCalls).toBe(2);
-  expect(q.inFlightCount()).toBe(1);
-  expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
-    { num: 10, state: "done" },
-    { num: 11, state: "running" },
-  ]);
+    // Even when REVIEW_CONCURRENCY is configured > 1 for cycles, manual --fire stays capped at 1.
+    await expect(
+      runMain(["review", repo, "11", sha2, "--fire"], {
+        ...baseDeps,
+        env: { REVIEW_CONCURRENCY: "5" },
+      }),
+    ).rejects.toThrow("Busy, draft, stale or already dispatched");
+    expect(fetchCalls).toBe(1);
+    expect(q.inFlightCount()).toBe(1);
+    expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
+      { num: 10, state: "running" },
+      { num: 11, state: "queued" },
+    ]);
+
+    // Once the first review is marked --done, the second manual dispatch succeeds.
+    await runMain(["review", repo, "10", sha1, "--done"], baseDeps);
+    expect(q.inFlightCount()).toBe(0);
+    await runMain(["review", repo, "11", sha2, "--fire"], baseDeps);
+    expect(fetchCalls).toBe(2);
+    expect(q.inFlightCount()).toBe(1);
+    expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
+      { num: 10, state: "done" },
+      { num: 11, state: "running" },
+    ]);
+  } finally {
+    fetchSpy.mockRestore();
+    if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
+    if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
+  }
 });
 
-test("main cycle preserves process.env.GITHUB_TOKEN for GitHub client selection and propagates configured env for routine credentials", async () => {
+test("main cycle preserves process.env.GITHUB_TOKEN for GitHub client selection and original process.env routine credentials", async () => {
   const repo: Repo = "nihongo-renshuu";
   const sha = "c".repeat(40);
   const pull = makePull(repo, 77, sha);
@@ -1146,9 +1155,9 @@ test("main cycle preserves process.env.GITHUB_TOKEN for GitHub client selection 
   }) as unknown as typeof fetch);
 
   try {
-    // Case 1: process.env omits GITHUB_TOKEN while configured env passes one.
+    // Case 1: process.env omits GITHUB_TOKEN while configured env passes overrides.
     // Cycle must preserve the original process.env.GITHUB_TOKEN mechanism (using githubCli)
-    // and still use the configured routine credentials.
+    // and original process.env routine credentials.
     delete process.env.GITHUB_TOKEN;
     process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_process_env";
     process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_process_env";
@@ -1170,14 +1179,14 @@ test("main cycle preserves process.env.GITHUB_TOKEN for GitHub client selection 
     expect(githubFetchCalls).toHaveLength(0);
     expect(routineFetchCalls).toEqual([
       {
-        url: "https://api.anthropic.com/v1/claude_code/routines/trig_configured_cli/fire",
-        auth: "Bearer tok_configured_cli",
+        url: "https://api.anthropic.com/v1/claude_code/routines/trig_process_env/fire",
+        auth: "Bearer tok_process_env",
       },
     ]);
 
-    // Case 2: process.env sets GITHUB_TOKEN while configured env passes a different token.
+    // Case 2: process.env sets GITHUB_TOKEN while configured env passes different tokens.
     // Cycle must use GitHub REST API with process.env.GITHUB_TOKEN (never the env override)
-    // and use the configured routine credentials.
+    // and original process.env routine credentials.
     spawnCalls.length = 0;
     githubFetchCalls.length = 0;
     routineFetchCalls.length = 0;
@@ -1203,8 +1212,8 @@ test("main cycle preserves process.env.GITHUB_TOKEN for GitHub client selection 
     expect(githubFetchCalls.every((c) => c.auth === "Bearer proc-gh-token")).toBeTrue();
     expect(routineFetchCalls).toEqual([
       {
-        url: "https://api.anthropic.com/v1/claude_code/routines/trig_configured_api/fire",
-        auth: "Bearer tok_configured_api",
+        url: "https://api.anthropic.com/v1/claude_code/routines/trig_process_env/fire",
+        auth: "Bearer tok_process_env",
       },
     ]);
   } finally {
@@ -1355,86 +1364,125 @@ test("injected request transport requires explicit credentials and never receive
   }
 });
 
-test("injected manual dispatchReview requires explicit credentials and never receives environment routine authorization", async () => {
+test("main manual review --fire and automatic cycle preserve original process.env routine credentials and disallow provider substitution", async () => {
   const repo: Repo = "nihongo-renshuu";
-  const sha = "f".repeat(40);
+  const shaManual = "f".repeat(40);
+  const shaCycle = "c".repeat(40);
+  const pullCycle = makePull(repo, 91, shaCycle);
   const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
   const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+  const prevExitCode = process.exitCode;
 
-  const receivedCredentials: Array<{ id: string; token: string }> = [];
-  let syncCalls = 0;
-  const syncRepo = async (r: Repo, queue: Queue) => {
-    syncCalls++;
-    queue.replace(r, [makePull(r, 89, sha)]);
-  };
-  const injectedDispatch = (async (
-    _queue: Queue,
-    _r: Repo,
-    _n: number,
-    _s: string,
-    id: string,
-    token: string,
+  const routineFetchCalls: Array<{ url: string; auth: string | undefined }> = [];
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+    url: string | URL | Request,
+    init?: RequestInit,
   ) => {
-    receivedCredentials.push({ id, token });
-    return "session_injected_manual_89";
-  }) as typeof dispatch;
+    const href = String(url);
+    const headers = (init?.headers ?? {}) as Record<string, string | undefined>;
+    const auth = headers.Authorization;
+    if (href.startsWith("https://api.github.com/")) {
+      return Response.json(href.includes("pulls?state=open") ? [pullCycle] : []);
+    }
+    if (href.startsWith("https://api.anthropic.com/")) {
+      routineFetchCalls.push({ url: href, auth });
+      return Response.json({ claude_code_session_id: "session_orig_cred" });
+    }
+    throw Error("Unexpected URL: " + href);
+  }) as unknown as typeof fetch);
+
+  let providerCalls = 0;
+  let injectedDispatchCalls = 0;
+  const fakeCredentials = () => {
+    providerCalls++;
+    return { id: "trig_injected", token: "tok_injected" };
+  };
+  const fakeDispatch = async () => {
+    injectedDispatchCalls++;
+    return "session_injected";
+  };
+
+  void ({
+    // @ts-expect-error runMain does not allow substituting routine credentials
+    credentials: fakeCredentials,
+  } satisfies Parameters<typeof runMain>[1]);
+  void ({
+    // @ts-expect-error runMain does not allow substituting dispatchReview
+    dispatchReview: fakeDispatch,
+  } satisfies Parameters<typeof runMain>[1]);
 
   try {
-    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_env_secret";
-    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_env_secret";
-
-    // Case 1: omitting credentials while injecting dispatchReview must fail closed and never leak process.env credentials.
-    const qEnv = new Queue();
-    await expect(
-      // @ts-expect-error injected dispatchReview requires explicit credentials
-      runMain(["review", repo, "89", sha, "--fire"], {
-        q: qEnv,
-        repos: [repo],
-        syncRepo,
-        dispatchReview: injectedDispatch,
-      }),
-    ).rejects.toThrow("Injected dispatchReview requires explicit credentials");
-    expect(receivedCredentials).toHaveLength(0);
-    expect(syncCalls).toBe(0);
-
-    // Case 2: omitting credentials with explicit env override must also fail closed and never leak env credentials.
-    const qCfgEnv = new Queue();
-    await expect(
-      // @ts-expect-error injected dispatchReview requires explicit credentials
-      runMain(["review", repo, "89", sha, "--fire"], {
-        q: qCfgEnv,
-        repos: [repo],
-        env: {
-          NIHONGO_RENSHUU_ROUTINE_ID: "trig_cfg_secret",
-          NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_cfg_secret",
-        },
-        syncRepo,
-        dispatchReview: injectedDispatch,
-      }),
-    ).rejects.toThrow("Injected dispatchReview requires explicit credentials");
-    expect(receivedCredentials).toHaveLength(0);
-    expect(syncCalls).toBe(0);
-
-    // Case 3: providing explicit credentials with an injected dispatchReview passes only those explicit credentials.
-    const qExplicit = new Queue();
-    await runMain(["review", repo, "89", sha, "--fire"], {
-      q: qExplicit,
+    // 1. Manual dispatch (review --fire) always resolves routine credentials from process.env
+    // and ignores deps.env routine overrides as well as any attempted credentials/dispatchReview substitution.
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_proc_manual";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_proc_manual";
+    const qManual = new Queue();
+    const manualDeps = {
+      q: qManual,
       repos: [repo],
-      syncRepo,
-      credentials: () => ({ id: "trig_explicit", token: "tok_explicit" }),
-      dispatchReview: injectedDispatch,
-    });
-    expect(syncCalls).toBe(1);
-    expect(receivedCredentials).toEqual([{ id: "trig_explicit", token: "tok_explicit" }]);
+      env: {
+        NIHONGO_RENSHUU_ROUTINE_ID: "trig_override",
+        NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_override",
+      },
+      syncRepo: async (r: Repo, queue: Queue) => {
+        queue.replace(r, [makePull(r, 89, shaManual)]);
+      },
+      credentials: fakeCredentials,
+      dispatchReview: fakeDispatch,
+    };
+    await runMain(
+      ["review", repo, "89", shaManual, "--fire"],
+      manualDeps as Parameters<typeof runMain>[1],
+    );
+
+    expect(providerCalls).toBe(0);
+    expect(injectedDispatchCalls).toBe(0);
+    expect(routineFetchCalls).toEqual([
+      {
+        url: "https://api.anthropic.com/v1/claude_code/routines/trig_proc_manual/fire",
+        auth: "Bearer tok_proc_manual",
+      },
+    ]);
+
+    // 2. Automatic dispatch (cycle) also resolves routine credentials from process.env
+    // and ignores deps.env routine overrides as well as any attempted credentials substitution.
+    routineFetchCalls.length = 0;
+    process.env.GITHUB_TOKEN = "gh-cycle-cred-test";
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_proc_cycle";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_proc_cycle";
+    process.exitCode = 0;
+    const qCycle = new Queue();
+    const cycleDeps = {
+      q: qCycle,
+      repos: [repo],
+      env: {
+        REVIEW_CONCURRENCY: "2",
+        NIHONGO_RENSHUU_ROUTINE_ID: "trig_override",
+        NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_override",
+      },
+      credentials: fakeCredentials,
+    };
+    await runMain(["cycle"], cycleDeps as Parameters<typeof runMain>[1]);
+
+    expect(process.exitCode).toBe(0);
+    expect(providerCalls).toBe(0);
+    expect(routineFetchCalls).toEqual([
+      {
+        url: "https://api.anthropic.com/v1/claude_code/routines/trig_proc_cycle/fire",
+        auth: "Bearer tok_proc_cycle",
+      },
+    ]);
   } finally {
+    fetchSpy.mockRestore();
     if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
     else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
     if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
     else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
+    process.exitCode = prevExitCode ?? 0;
   }
 });
 
-test("injected runCycle does not receive implicit process.env secrets when env is omitted", async () => {
+test("injected runCycle receives concurrency config without env or credentials overrides", async () => {
   const repo: Repo = "nihongo-renshuu";
   const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
   const prevGithubToken = process.env.GITHUB_TOKEN;
@@ -1462,34 +1510,37 @@ test("injected runCycle does not receive implicit process.env secrets when env i
     process.env.UNRELATED_PROC_VALUE = "proc_only";
     process.exitCode = 0;
 
-    // Case 1: omitting deps.env must not pass implicit process.env to an injected runCycle.
-    const qImplicit = new Queue();
+    // Case 1: omitting deps.env passes neither env nor credentials to runCycle.
     await runMain(["cycle"], {
-      q: qImplicit,
+      q: new Queue(),
       repos: [repo],
       runCycle: stubCycle,
     });
 
-    expect(received).toHaveLength(1);
-    expect("env" in received[0]!).toBeFalse();
-    expect(received[0]!.env).toBeUndefined();
-
-    // Case 2: providing an explicit deps.env passes only that object, without process.env secrets.
-    const explicitEnv: Record<string, string | undefined> = { REVIEW_CONCURRENCY: "2" };
-    const qExplicit = new Queue();
-    await runMain(["cycle"], {
-      q: qExplicit,
+    // Case 2: providing deps.env passes parsed concurrency/timeout settings without forwarding env or credentials.
+    const explicitDeps = {
+      q: new Queue(),
       repos: [repo],
-      env: explicitEnv,
+      env: {
+        REVIEW_CONCURRENCY: "2",
+        SYNC_CONCURRENCY: "3",
+        GITHUB_TIMEOUT_MS: "12000",
+        NIHONGO_RENSHUU_ROUTINE_ID: "trig_env",
+        NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_env",
+      },
+      credentials: () => ({ id: "trig_injected", token: "tok_injected" }),
       runCycle: stubCycle,
-    });
+    };
+    await runMain(["cycle"], explicitDeps as Parameters<typeof runMain>[1]);
 
     expect(received).toHaveLength(2);
+    expect("env" in received[0]!).toBeFalse();
+    expect("credentials" in received[0]!).toBeFalse();
     expect(received[1]!.maxConcurrent).toBe(2);
-    expect(received[1]!.env).toBe(explicitEnv);
-    expect(received[1]!.env?.NIHONGO_RENSHUU_ROUTINE_TOKEN).toBeUndefined();
-    expect(received[1]!.env?.GITHUB_TOKEN).toBeUndefined();
-    expect(received[1]!.env?.UNRELATED_PROC_VALUE).toBeUndefined();
+    expect(received[1]!.syncConcurrency).toBe(3);
+    expect(received[1]!.timeoutMs).toBe(12000);
+    expect("env" in received[1]!).toBeFalse();
+    expect("credentials" in received[1]!).toBeFalse();
   } finally {
     if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
     else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
@@ -1497,125 +1548,6 @@ test("injected runCycle does not receive implicit process.env secrets when env i
     else process.env.GITHUB_TOKEN = prevGithubToken;
     if (prevUnrelated === undefined) delete process.env.UNRELATED_PROC_VALUE;
     else process.env.UNRELATED_PROC_VALUE = prevUnrelated;
-    process.exitCode = prevExitCode ?? 0;
-  }
-});
-
-test("main cycle propagates explicit credentials provider and never falls back to environment credentials", async () => {
-  const repo: Repo = "nihongo-renshuu";
-  const sha = "c".repeat(40);
-  const pull = makePull(repo, 91, sha);
-  const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
-  const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
-  const prevExitCode = process.exitCode;
-
-  const routineFetchCalls: Array<{ url: string; auth: string | undefined }> = [];
-  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
-    url: string | URL | Request,
-    init?: RequestInit,
-  ) => {
-    const href = String(url);
-    const headers = (init?.headers ?? {}) as Record<string, string | undefined>;
-    const auth = headers.Authorization;
-    if (href.startsWith("https://api.github.com/")) {
-      return Response.json(href.includes("pulls?state=open") ? [pull] : []);
-    }
-    if (href.startsWith("https://api.anthropic.com/")) {
-      routineFetchCalls.push({ url: href, auth });
-      return Response.json({ claude_code_session_id: "session_explicit_cycle" });
-    }
-    throw Error("Unexpected URL: " + href);
-  }) as unknown as typeof fetch);
-
-  try {
-    process.env.GITHUB_TOKEN = "gh-cycle-cred-test";
-    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_proc";
-    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_proc";
-
-    // Case 1: cycle with explicit credentials and process.env credentials uses only explicit credentials.
-    const providerCalls: Repo[] = [];
-    const credentials = (r: Repo) => {
-      providerCalls.push(r);
-      return { id: "trig_explicit", token: "tok_explicit" };
-    };
-    process.exitCode = 0;
-    const qProc = new Queue();
-    await runMain(["cycle"], {
-      q: qProc,
-      repos: [repo],
-      credentials,
-    });
-
-    expect(process.exitCode).toBe(0);
-    expect(providerCalls).toEqual([repo]);
-    expect(routineFetchCalls).toEqual([
-      {
-        url: "https://api.anthropic.com/v1/claude_code/routines/trig_explicit/fire",
-        auth: "Bearer tok_explicit",
-      },
-    ]);
-
-    // Case 2: cycle with explicit credentials AND explicit env override still uses only explicit credentials.
-    routineFetchCalls.length = 0;
-    providerCalls.length = 0;
-    process.exitCode = 0;
-    const qEnv = new Queue();
-    await runMain(["cycle"], {
-      q: qEnv,
-      repos: [repo],
-      env: {
-        NIHONGO_RENSHUU_ROUTINE_ID: "trig_env",
-        NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_env",
-      },
-      credentials,
-    });
-
-    expect(process.exitCode).toBe(0);
-    expect(providerCalls).toEqual([repo]);
-    expect(routineFetchCalls).toEqual([
-      {
-        url: "https://api.anthropic.com/v1/claude_code/routines/trig_explicit/fire",
-        auth: "Bearer tok_explicit",
-      },
-    ]);
-
-    // Case 3: injected runCycle receives credentials only when explicitly provided.
-    const received: Array<Parameters<typeof runBatchReviewCycle>[0]> = [];
-    const stubCycle: typeof runBatchReviewCycle = async (opts) => {
-      received.push(opts);
-      return {
-        ok: true,
-        syncedRepos: [],
-        failedRepos: [],
-        completed: [],
-        dispatched: [],
-        skipped: [],
-        errors: [],
-        snapshot: { pulls: new Map(), feedback: new Map() },
-      };
-    };
-
-    await runMain(["cycle"], {
-      q: new Queue(),
-      repos: [repo],
-      runCycle: stubCycle,
-    });
-    await runMain(["cycle"], {
-      q: new Queue(),
-      repos: [repo],
-      credentials,
-      runCycle: stubCycle,
-    });
-
-    expect(received).toHaveLength(2);
-    expect("credentials" in received[0]!).toBeFalse();
-    expect(received[1]!.credentials).toBe(credentials);
-  } finally {
-    fetchSpy.mockRestore();
-    if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
-    else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
-    if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
-    else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
     process.exitCode = prevExitCode ?? 0;
   }
 });
