@@ -5,6 +5,7 @@ import { routineCommit } from "./cloud-review";
 import { sessionLabel } from "./providers";
 import { isAbortError, type LoopEffects, nextRetryAt, pcOfferCutoff } from "./receipts";
 import { confirmRoutine, triggerRoutine } from "./sessions";
+import { isSafeVerdictReason } from "./verdict-safety";
 
 export type Decision = { action: "start" | "discard" | "defer"; choice: number; reason: string };
 export function parseDecision(value: unknown, count: number): Decision {
@@ -35,11 +36,7 @@ export function parseDecision(value: unknown, count: number): Decision {
 export function selectionAnswer(body: string, count: number) {
   const value = JSON.parse(body);
   const decision = parseDecision(value, count);
-  if (
-    value.action !== decision.action ||
-    sensitivePatch(decision.reason) ||
-    /[<>\x60\p{Cc}]|https?:/iu.test(value.reason)
-  )
+  if (value.action !== decision.action || !isSafeVerdictReason(value.reason))
     throw Error("Invalid selection reply");
   return decision;
 }

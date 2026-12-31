@@ -7,6 +7,7 @@ import { decision, decisionSchema } from "./primary-review";
 import { fingerprint, type LoopEffects } from "./receipts";
 import { executionRisk } from "./review-cli";
 import { routineReview } from "./sessions";
+import { isSafeVerdictReason } from "./verdict-safety";
 
 const verdicts = ["approve", "complete", "repair", "obsolete", "wait"] as const;
 export type Verdict = { verdict: (typeof verdicts)[number]; path: string; reason: string };
@@ -160,12 +161,7 @@ export class ProjectReviews {
           },
         );
         const value = decision(reply.text, verdicts, paths);
-        if (
-          value.reason.length > 500 ||
-          sensitivePatch(value.reason) ||
-          /[<>\x60]|https?:|[\r\n]/i.test(value.reason)
-        )
-          throw Error("Unsafe verdict");
+        if (!isSafeVerdictReason(value.reason)) throw Error("Unsafe verdict");
         return JSON.stringify(value);
       },
       {
