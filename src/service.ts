@@ -503,12 +503,17 @@ if (cmd === "refresh-release") {
       let delay = 120_000;
       try {
         if (!configured) {
-          if (lastCycle !== "unconfigured")
+          if (lastCycle !== "unconfigured") {
             worker.activity.record("Ciclo omitido · Faltan credenciales o proyectos");
-          lastCycle = "unconfigured";
+            console.log("Paused: credentials or enabled repositories missing");
+            lastCycle = "unconfigured";
+          }
         } else if (worker.controls.stopped("*")) {
-          if (lastCycle !== "paused") worker.activity.record("Ciclo omitido · Pausa global");
-          lastCycle = "paused";
+          if (lastCycle !== "paused") {
+            worker.activity.record("Ciclo omitido · Pausa global");
+            console.log("Worker tick skipped: global pause active");
+            lastCycle = "paused";
+          }
         } else {
           await worker.activity.poll("Comprobar releases y despliegues", () =>
             releases.tick(releaseRepos),
