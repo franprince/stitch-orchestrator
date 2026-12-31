@@ -82,6 +82,10 @@ export function dependencyStatus(
     if (!allowed.length) return [];
     const placeholders = allowed.map(() => "?").join(",");
     const withReasons = hasTable(db, "dependency_pr_reasons");
+    const reasonSelect = withReasons ? "r.reason" : "NULL AS reason";
+    const reasonJoin = withReasons
+      ? "LEFT JOIN dependency_pr_reasons r ON r.repo=p.repo AND r.pr=p.pr"
+      : "";
     return db
       .query<
         Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated"> & {
@@ -89,30 +93,18 @@ export function dependencyStatus(
         },
         string[]
       >(
-        withReasons
-          ? `SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,NULL AS reason FROM dependency_prs p
-             WHERE p.repo IN (${placeholders}) AND p.status IN (${runningDependencySql})
-             UNION ALL
-             SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,r.reason FROM dependency_prs p
-             LEFT JOIN dependency_pr_reasons r ON r.repo=p.repo AND r.pr=p.pr
-             WHERE p.repo IN (${placeholders}) AND p.status IN ('blocked','unresolved')
-             UNION ALL
-             SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
-               SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-               WHERE repo IN (${placeholders}) AND status NOT IN (${runningDependencySql},'blocked','unresolved')
-               ORDER BY updated DESC LIMIT 10
-             )`
-          : `SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
-             WHERE repo IN (${placeholders}) AND status IN (${runningDependencySql})
-             UNION ALL
-             SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
-             WHERE repo IN (${placeholders}) AND status IN ('blocked','unresolved')
-             UNION ALL
-             SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
-               SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-               WHERE repo IN (${placeholders}) AND status NOT IN (${runningDependencySql},'blocked','unresolved')
-               ORDER BY updated DESC LIMIT 10
-             )`,
+        `SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,NULL AS reason FROM dependency_prs p
+         WHERE p.repo IN (${placeholders}) AND p.status IN (${runningDependencySql})
+         UNION ALL
+         SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,${reasonSelect} FROM dependency_prs p
+         ${reasonJoin}
+         WHERE p.repo IN (${placeholders}) AND p.status IN ('blocked','unresolved')
+         UNION ALL
+         SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
+           SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+           WHERE repo IN (${placeholders}) AND status NOT IN (${runningDependencySql},'blocked','unresolved')
+           ORDER BY updated DESC LIMIT 10
+         )`,
       )
       .all(...allowed, ...allowed, ...allowed);
   })();
@@ -124,32 +116,24 @@ export function dependencyStatus(
   const recent: DependencyStatusItem[] = [];
   const deferred = new Set<string>();
   for (const row of rows) {
+    const item: DependencyStatusItem = {
+      repo: row.repo,
+      pr: row.pr,
+      branch: row.branch,
+      status: row.status,
+      started: row.started,
+      updated: row.updated,
+    };
     if (running(row.status)) {
       const busy = row.updated > cutoff && batchSet.has(row.repo);
-      active.push({
-        repo: row.repo,
-        pr: row.pr,
-        branch: row.branch,
-        status: row.status,
-        started: row.started,
-        updated: row.updated,
-        busy,
-      });
+      active.push({ ...item, busy });
       if (busy) deferred.add(row.repo);
     } else {
       const reason =
         attention(row.status) && typeof row.reason === "string" && reasonCodes.has(row.reason)
           ? (row.reason as DependabotReasonCode)
           : undefined;
-      recent.push({
-        repo: row.repo,
-        pr: row.pr,
-        branch: row.branch,
-        status: row.status,
-        started: row.started,
-        updated: row.updated,
-        ...(reason ? { reason } : {}),
-      });
+      recent.push(reason ? { ...item, reason } : item);
     }
   }
   active.sort((a, b) => b.updated - a.updated);
