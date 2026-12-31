@@ -65,6 +65,49 @@ type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
 type PreflightResult =
   { ok: true; api: API } | { ok: false; response: { result: string; retryAt?: number } };
 
+type WritablePROptions = {
+  strictMerged?: boolean;
+  branch?: string;
+  base?: string;
+  baseMatch?: "equal" | "different";
+};
+
+function finalizePreflight(
+  guard: PreflightResult,
+  authorized: () => boolean,
+  paused: () => boolean,
+): PreflightResult {
+  if (!guard.ok) return guard;
+  if (!authorized() || paused()) return { ok: false, response: { result: "stale" } };
+  const retryAt = githubRetryAt();
+  if (retryAt) return { ok: false, response: { result: "rate_limited", retryAt } };
+  return guard;
+}
+
+async function fetchWithDevelop<T>(api: API, load: () => Promise<T>, includeDevelop = true) {
+  if (!includeDevelop) return { data: await load(), developSha: undefined as string | undefined };
+  const [data, develop] = await Promise.all([load(), api("branches/develop")]);
+  return {
+    data,
+    developSha: typeof develop?.commit?.sha === "string" ? develop.commit.sha : undefined,
+  };
+}
+
+function isWritableOrchestratorPR(
+  pr: Parameters<typeof writablePR>[0],
+  num: number,
+  sha: string,
+  options?: WritablePROptions,
+) {
+  if (!writablePR(pr, ownRepo, num, sha, { strictMerged: options?.strictMerged })) return false;
+  if (options && "branch" in options && pr.head.ref !== options.branch) return false;
+  if (options?.base !== undefined) {
+    const match = pr.base?.sha === options.base;
+    if (options.baseMatch === "different" ? match : !match) return false;
+  }
+  return true;
+}
+
 function feedbackWait(feedback: Feedback) {
   if (feedback.requested || feedback.verdict === "block" || feedback.summary?.state === "UNKNOWN")
     return "blocked";
@@ -211,17 +254,25 @@ export class OrchestratorReviews {
       }
       // Re-read the PR last. Neither the dashboard cache nor a review of an
       // earlier revision can authorize a write to the current branch.
-      const [pr, develop] = automatic
-        ? await Promise.all([api("pulls/" + num), api("branches/develop")])
-        : [await api("pulls/" + num), undefined];
+      const { data: pr, developSha } = await fetchWithDevelop(
+        api,
+        () => api("pulls/" + num),
+        Boolean(automatic),
+      );
       if (
-        !writablePR(pr, ownRepo, num, sha, { strictMerged: Boolean(automatic) }) ||
-        (automatic && (pr.base.sha !== automatic.base || pr.head.ref !== automatic.branch))
+        !isWritableOrchestratorPR(
+          pr,
+          num,
+          sha,
+          automatic
+            ? { strictMerged: true, base: automatic.base, branch: automatic.branch }
+            : { strictMerged: false },
+        )
       )
         return "stale";
       if (action === "merge" && (pr.mergeable !== true || pr.mergeable_state !== "clean"))
         return "blocked";
-      if (automatic && develop?.commit?.sha !== automatic.base) return "stale";
+      if (automatic && developSha !== automatic.base) return "stale";
     } catch (e) {
       if ((e instanceof GitHubError && e.status === 429) || githubRetryAt()) return "rate_limited";
       return "unavailable";
@@ -262,11 +313,12 @@ export class OrchestratorReviews {
     this.merging.add(num);
     let reserved = false;
     try {
-      const guard = await this.preflight(num, sha, "merge", automatic);
+      const guard = finalizePreflight(
+        await this.preflight(num, sha, "merge", automatic),
+        authorized,
+        () => this.paused(),
+      );
       if (!guard.ok) return guard.response;
-      if (!authorized() || this.paused()) return { result: "stale" };
-      const retryAt = githubRetryAt();
-      if (retryAt) return { result: "rate_limited", retryAt };
       if (
         !this.db.run("INSERT OR IGNORE INTO orchestrator_merges VALUES(?,?,'unknown')", [num, sha])
           .changes
@@ -288,8 +340,7 @@ export class OrchestratorReviews {
       if (e instanceof GitHubError) {
         if (reserved && isGitHubRefusal(e, [405, 409]))
           this.db.run("DELETE FROM orchestrator_merges WHERE num=? AND sha=?", [num, sha]);
-        if (e instanceof GitHubError && e.status === 429)
-          return { result: "rate_limited", retryAt: githubRetryAt() };
+        if (e.status === 429) return { result: "rate_limited", retryAt: githubRetryAt() };
         if (e.status === 409) return { result: "stale" };
         if (e.status === 405) return { result: "blocked" };
         if (isGitHubRefusal(e)) return { result: "refused" };
@@ -322,12 +373,11 @@ export class OrchestratorReviews {
     const feedback = await this.feedback(api, num, sha);
     const wait = feedbackWait(feedback);
     if (wait) return wait;
-    const [pr, develop] = await Promise.all([api("pulls/" + num), api("branches/develop")]);
+    const { data: pr, developSha } = await fetchWithDevelop(api, () => api("pulls/" + num));
     if (
-      !writablePR(pr, ownRepo, num, sha) ||
+      !isWritableOrchestratorPR(pr, num, sha, { base, baseMatch: "different" }) ||
       pr.mergeable !== true ||
-      pr.base.sha === base ||
-      develop?.commit?.sha !== base ||
+      developSha !== base ||
       !current()
     )
       return "stale";
@@ -364,20 +414,18 @@ export class OrchestratorReviews {
     if (this.db.query("SELECT 1 FROM orchestrator_merges WHERE num=? AND sha=?").get(num, sha))
       return "unknown";
     const api = this.controls.guard(ownRepo, this.client(num));
-    const [source, develop] = await Promise.all([
+    const { data: source, developSha: base } = await fetchWithDevelop(api, () =>
       inspectSource(api, ownRepo, num, sha),
-      api("branches/develop"),
-    ]);
+    );
     if (!source.item || source.item.conflict || inspectionOnly(source.item) || !current())
       return "blocked";
     const pr = source.pull;
-    const base = develop?.commit?.sha;
     checkedBase = base;
     if (
+      !base ||
       !oid.test(base) ||
       !oid.test(pr.base?.sha) ||
-      !writablePR(pr, ownRepo, num, sha) ||
-      pr.head.ref !== source.item.branch ||
+      !isWritableOrchestratorPR(pr, num, sha, { branch: source.item.branch }) ||
       !current()
     )
       return "stale";
@@ -493,11 +541,10 @@ export class OrchestratorReviews {
   }
 
   async send(num: number, sha: string, authorized: () => boolean) {
-    const guard = await this.preflight(num, sha, "review");
+    const guard = finalizePreflight(await this.preflight(num, sha, "review"), authorized, () =>
+      this.paused(),
+    );
     if (!guard.ok) return guard.response;
-    if (!authorized() || this.paused()) return { result: "stale" };
-    const retryAt = githubRetryAt();
-    if (retryAt) return { result: "rate_limited", retryAt };
     const claim = this.db.run(
       "INSERT OR IGNORE INTO orchestrator_reviews(num,sha,requested) VALUES(?,?,?)",
       [num, sha, Date.now()],
