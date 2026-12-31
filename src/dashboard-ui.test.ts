@@ -3,6 +3,7 @@ import { Dashboard } from "./dashboard";
 import * as dashboardQuery from "./dashboard-query";
 import { dashboardUI } from "./dashboard-ui";
 import { GitHubLogin } from "./oauth";
+import * as processing from "./processing";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { dashboardAssets, uiText } from "./ui/frame";
@@ -568,6 +569,17 @@ test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and dedu
   ]);
 
   const spy = spyOn(dashboardQuery, "queryBatches");
+  const realProcessingFor = processing.processingFor;
+  const processingSpy = spyOn(processing, "processingFor").mockImplementation((ctx) => {
+    const res = realProcessingFor(ctx);
+    return {
+      ...res,
+      turns: (rows) =>
+        res
+          .turns(rows)
+          .map((turn) => (turn.repo === "gamma" ? { ...turn, batchId: "completed-done" } : turn)),
+    };
+  });
   try {
     const snap = panel.snapshot(token) as Record<string, unknown>;
     expect(spy).toHaveBeenCalledTimes(1);
@@ -594,6 +606,7 @@ test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and dedu
     expect(turns.filter((t) => t.batchId).map((t) => [t.repo, t.batchId])).toEqual([
       ["alpha", "active-merging"],
       ["beta", "active-closing"],
+      ["gamma", "completed-done"],
       ["delta", "queued-retry"],
     ]);
 
@@ -625,5 +638,6 @@ test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and dedu
     expect(missingBatchResults.status).toBe(503);
   } finally {
     spy.mockRestore();
+    processingSpy.mockRestore();
   }
 });
