@@ -35,8 +35,17 @@ export function batchState(db: Database, repo: string, workspace: string): Batch
   return row ? JSON.parse(row.data) : undefined;
 }
 
-export function importedBatchState(db: Database, repo: string): BatchState | undefined {
-  if (!hasTable(db, "project_batch_state") || !hasTable(db, "loop_imports")) return;
+export function importedBatchState(
+  db: Database,
+  repo: string,
+  tables?: Set<string>,
+): BatchState | undefined {
+  if (
+    tables
+      ? !tables.has("project_batch_state") || !tables.has("loop_imports")
+      : !hasTable(db, "project_batch_state") || !hasTable(db, "loop_imports")
+  )
+    return;
   const row = db
     .query<{ data: string }, [string]>(
       "SELECT data FROM project_batch_state JOIN loop_imports USING(repo,workspace) WHERE repo=?",
@@ -69,6 +78,26 @@ export function recordSourceCheck(
 
 export function activeProjectBatch(db: Database, repo: string) {
   return importedBatchState(db, repo)?.active;
+}
+
+export function activeProjectBatches(db: Database, tables?: Set<string>) {
+  const active = new Map<string, NonNullable<BatchState["active"]>>();
+  if (
+    tables
+      ? !tables.has("project_batch_state") || !tables.has("loop_imports")
+      : !hasTable(db, "project_batch_state") || !hasTable(db, "loop_imports")
+  )
+    return active;
+  const rows = db
+    .query<{ repo: string; data: string }, []>(
+      "SELECT repo,data FROM project_batch_state JOIN loop_imports USING(repo,workspace) WHERE json_extract(data,'$.active') IS NOT NULL",
+    )
+    .all();
+  for (const row of rows) {
+    const state: BatchState = JSON.parse(row.data);
+    if (state.active) active.set(row.repo, state.active);
+  }
+  return active;
 }
 
 // Only the worker reconciles holds, expiry and head changes. Readers outside
@@ -147,9 +176,15 @@ export function liveSelection(
   repo: string,
   now = Date.now(),
   state = importedBatchState(db, repo),
+  tables?: Set<string>,
 ) {
   const members = selectedMembers(state);
-  if (state?.active || !members.length || !hasTable(db, "project_selection_idle")) return members;
+  if (
+    state?.active ||
+    !members.length ||
+    (tables ? !tables.has("project_selection_idle") : !hasTable(db, "project_selection_idle"))
+  )
+    return members;
   const idle = db
     .query<{ since: number }, [string]>(
       "SELECT i.since FROM project_selection_idle i JOIN loop_imports USING(repo,workspace) WHERE repo=?",
@@ -203,31 +238,47 @@ export function runningBotReview(db: Database, now: number) {
     .get(ownRepo, now - 180000)?.num;
 }
 
-// Both PC claimants and the worker consult the same receipts. Queued offers
-// are not running. An unconfirmed submission retains its existing hour lease.
-export function runningRoutine(db: Database, repo: string) {
-  if (!hasTable(db, "loop_effects")) return;
-  return db
-    .query<
-      {
-        state: string;
-        created: number;
-        kind: string;
-        id: string;
-        subject: string;
-        pr: number | null;
-        sha: string | null;
-      },
-      [string, number]
-    >(`
-  SELECT id,state,created,kind,subject,json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha
-  FROM loop_effects e WHERE repo=? AND created>? AND state IN ('sent','unknown')
+type RunningRoutine = {
+  state: string;
+  created: number;
+  kind: string;
+  id: string;
+  subject: string;
+  pr: number | null;
+  sha: string | null;
+};
+
+const runningRoutineSelect =
+  "SELECT id,state,created,kind,subject,json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha";
+const runningRoutineWhere = `created>? AND state IN ('sent','unknown')
   AND (kind IN ('routine-review','routine-opinion','routine-selection','routine-dependency','routine-scope')
     OR (kind IN ('review','dependency-review','dependency-diagnosis') AND json_extract(result,'$.claim') IS NOT NULL))
   AND (state='unknown' OR json_extract(result,'$.session') IS NOT NULL OR json_extract(result,'$.claim') IS NOT NULL)
   AND json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.decision') IS NULL
   AND json_extract(result,'$.empty') IS NULL AND json_extract(result,'$.failed') IS NULL
-  AND e.rowid=(SELECT rowid FROM loop_effects WHERE repo=e.repo AND kind=e.kind AND subject=e.subject ORDER BY created DESC,rowid DESC LIMIT 1)
-  ORDER BY created,rowid LIMIT 1`)
+  AND e.rowid=(SELECT rowid FROM loop_effects WHERE repo=e.repo AND kind=e.kind AND subject=e.subject ORDER BY created DESC,rowid DESC LIMIT 1)`;
+
+// Both PC claimants and the worker consult the same receipts. Queued offers
+// are not running. An unconfirmed submission retains its existing hour lease.
+export function runningRoutine(db: Database, repo: string, tables?: Set<string>) {
+  if (tables ? !tables.has("loop_effects") : !hasTable(db, "loop_effects")) return;
+  return db
+    .query<RunningRoutine, [string, number]>(
+      `${runningRoutineSelect} FROM loop_effects e WHERE repo=? AND ${runningRoutineWhere} ORDER BY created,rowid LIMIT 1`,
+    )
     .get(repo, Date.now() - 3600000);
+}
+
+export function runningRoutines(db: Database, now = Date.now(), tables?: Set<string>) {
+  const routines = new Map<string, RunningRoutine>();
+  if (tables ? !tables.has("loop_effects") : !hasTable(db, "loop_effects")) return routines;
+  const rows = db
+    .query<RunningRoutine & { repo: string }, [number]>(
+      `${runningRoutineSelect},repo FROM loop_effects e WHERE ${runningRoutineWhere} ORDER BY e.created,e.rowid`,
+    )
+    .all(now - 3600000);
+  for (const { repo, ...routine } of rows) {
+    if (!routines.has(repo)) routines.set(repo, routine);
+  }
+  return routines;
 }

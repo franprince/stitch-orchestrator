@@ -98,6 +98,8 @@ export class LoopEffects {
     );CREATE INDEX IF NOT EXISTS loop_effects_subject ON loop_effects(repo,kind,subject,created);
     CREATE INDEX IF NOT EXISTS loop_effects_kind_created ON loop_effects(kind,created);
     CREATE INDEX IF NOT EXISTS idx_loop_effects_repo_kind_created ON loop_effects(repo,kind,created);
+    CREATE INDEX IF NOT EXISTS idx_loop_effects_active_created ON loop_effects(created)
+      WHERE state IN ('sent','unknown');
     CREATE INDEX IF NOT EXISTS idx_loop_effects_codex_retry ON loop_effects(state,created)
       WHERE state='retry' AND json_extract(result,'$.provider')='codex';
     CREATE TABLE IF NOT EXISTS loop_effect_retries(id TEXT PRIMARY KEY,retry_at INTEGER NOT NULL)`);
