@@ -565,6 +565,7 @@ export function dashboardPage(
     </section>
   </section>
   ${loops}
+  <section id="tasks-view" aria-label="Tareas" hidden></section>
   ${flow}
   <div id="overview-schedule" class="flex" hidden>
     ${icon("rocket")}<span>Próxima ventana</span>
