@@ -12,7 +12,12 @@ const flowCookie = "__Host-stitch-oauth";
 const flowKeyDomain = "stitch-oauth-flow-v1\0";
 const secret = () => randomBytes(32).toString("base64url");
 type Config = { client: string; key: string; owner: string };
-type Flow = { state: string; verifier: string; expires: number };
+export type ReturnPath = "/dashboard" | "/dashboard/ci";
+type Flow = { state: string; verifier: string; expires: number; next: ReturnPath };
+
+function sanitizeReturnPath(next?: string | null): ReturnPath {
+  return next === "/dashboard/ci" ? "/dashboard/ci" : "/dashboard";
+}
 
 function safeEqual(a: string, b: string) {
   const ab = Buffer.from(a, "utf8");
@@ -68,15 +73,21 @@ export class GitHubLogin {
         state: parsed.state,
         verifier: parsed.verifier,
         expires: parsed.expires,
+        next: sanitizeReturnPath(typeof parsed.next === "string" ? parsed.next : null),
       };
     } catch {
       return null;
     }
   }
-  begin(headers: Headers) {
+  begin(headers: Headers, next?: string | null) {
     const state = secret(),
       verifier = secret();
-    const token = this.seal({ state, verifier, expires: Date.now() + 600000 });
+    const token = this.seal({
+      state,
+      verifier,
+      expires: Date.now() + 600000,
+      next: sanitizeReturnPath(next),
+    });
     headers.set(
       "Set-Cookie",
       flowCookie + "=" + token + "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600",
@@ -90,7 +101,7 @@ export class GitHubLogin {
     });
     return "https://github.com/login/oauth/authorize?" + params;
   }
-  async finish(req: Request) {
+  async finish(req: Request): Promise<ReturnPath | null> {
     const u = new URL(req.url);
     const cookieToken =
       req.headers
@@ -109,7 +120,7 @@ export class GitHubLogin {
       !code ||
       u.searchParams.has("error")
     )
-      return false;
+      return null;
     const result = await this.request("https://github.com/login/oauth/access_token", {
       method: "POST",
       redirect: "error",
@@ -123,9 +134,9 @@ export class GitHubLogin {
       }),
       signal: AbortSignal.timeout(12000),
     });
-    if (!result.ok) return false;
+    if (!result.ok) return null;
     const token = (await result.json()).access_token;
-    if (!token || typeof token !== "string") return false;
+    if (!token || typeof token !== "string") return null;
     const user = await this.request("https://api.github.com/user", {
       headers: {
         Authorization: "Bearer " + token,
@@ -135,6 +146,6 @@ export class GitHubLogin {
       redirect: "error",
       signal: AbortSignal.timeout(12000),
     });
-    return user.ok && String((await user.json()).id) === this.config.owner;
+    return user.ok && String((await user.json()).id) === this.config.owner ? flow.next : null;
   }
 }

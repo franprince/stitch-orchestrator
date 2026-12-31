@@ -4,13 +4,19 @@ import { brand, dashboardAssets, frame, gatePage } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
 import type { DashboardSnapshot } from "./ui/snapshot";
 
-export function loginPage(error: boolean, stylesheet = dashboardAssets.commonCss.path) {
+export function loginPage(
+  error: boolean,
+  stylesheet = dashboardAssets.commonCss.path,
+  next?: string,
+) {
+  const loginHref =
+    next === "/dashboard/ci" ? "/dashboard/login?next=%2Fdashboard%2Fci" : "/dashboard/login";
   return gatePage(
     "Acceso",
     `<h1>Panel privado</h1>
     <p>Usá tu cuenta autorizada para ver la actividad de los proyectos y gestionar releases.</p>
     ${error ? '<p role="alert">No se pudo verificar el acceso. Volvé a iniciar sesión con la cuenta autorizada.</p>' : ""}
-    <a class="btn primary" href="/dashboard/login">Ingresar con GitHub →</a>`,
+    <a class="btn primary" href="${loginHref}">Ingresar con GitHub →</a>`,
     '<a href="/">← Estado del servicio</a>',
     false,
     stylesheet,
