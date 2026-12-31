@@ -18,7 +18,7 @@ function requiredJobs(repo: string, managed: boolean, env: Env) {
     for (const [file, name] of orchestratorJobs) required.set(".github/workflows/" + file, [name]);
   } else {
     const policy = resolveCI(repo, env);
-    if (policy.explicit && !policy.jobsConfigured) return required;
+    if (policy.explicit && !policy.jobsConfigured) return null;
     if (policy.jobsConfigured) {
       const path = ".github/workflows/" + policy.workflow;
       required.set(path, policy.jobs);
@@ -32,6 +32,52 @@ function requiredJobs(repo: string, managed: boolean, env: Env) {
   return required;
 }
 
+// The rollup identifies checks by name. Workflow and run identity are
+// verified independently before merge.
+export function rollupJobs(repo: string, managed = false, env: Env = {}) {
+  try {
+    const required = requiredJobs(repo, managed, env);
+    return required && Array.from(required.values()).flat();
+  } catch {
+    // Invalid CI settings must not prevent inventory synchronization.
+    return null;
+  }
+}
+
+type Rollup = {
+  state: string;
+  contexts?: {
+    totalCount: number;
+    nodes: (
+      | { __typename: "CheckRun"; name: string; status: string; conclusion: string | null }
+      | { __typename: "StatusContext"; state: string }
+    )[];
+  };
+};
+
+export function successfulRollup(rollup: Rollup | null | undefined, required: string[] | null) {
+  if (!required || rollup?.state !== "SUCCESS") return false;
+  const contexts = rollup.contexts;
+  const nodes = contexts?.nodes;
+  if (!Array.isArray(nodes) || !nodes.length || nodes.length !== contexts?.totalCount) return false;
+  const passed = new Set<string>();
+  let hasChecks = false;
+  for (const node of nodes) {
+    if (node?.__typename === "StatusContext") {
+      if (node.state !== "SUCCESS") return false;
+      continue;
+    }
+    if (node?.__typename !== "CheckRun" || node.status !== "COMPLETED" || !node.name) return false;
+    hasChecks = true;
+    if (node.conclusion === "SKIPPED" && !required.includes(node.name)) continue;
+    if (node.conclusion !== "SUCCESS" || node.name === "Await integration") return false;
+    passed.add(node.name);
+  }
+  // A legacy status alone can signal CI on a status-only project. It
+  // cannot turn an entirely skipped set of checks into a successful run.
+  return (!hasChecks || passed.size > 0) && required.every((name) => passed.has(name));
+}
+
 // This is a ranking hint only. In particular, it cannot authorize a merge,
 // start a PC check, or substitute for the integration branch's own CI.
 export async function successfulActions(
@@ -43,7 +89,7 @@ export async function successfulActions(
   const { repo, pr, head, branch, base } = target;
   const required = requiredJobs(repo, managed, env);
   // Runs alone cannot tell us which workflows or jobs failed to start.
-  if (!required.size) return false;
+  if (!required?.size) return false;
   const result = await actions.runs(head);
   const runs = result?.workflow_runs;
   if (!Array.isArray(runs) || !runs.length || runs.length !== result.total_count) return false;

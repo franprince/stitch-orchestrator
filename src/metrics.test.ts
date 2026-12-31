@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { registeredProject } from "./fixtures/project";
 import { Metrics, summarize } from "./metrics";
 import type { Repo } from "./queue";
 
@@ -2308,6 +2309,84 @@ test("lightweight open-PR scan retries older PRs with incomplete file pagination
   expect(moreFilesCallsPoll3).toBe(0);
 });
 
+const checkRun = (name = "Verify", conclusion = "SUCCESS") => ({
+  __typename: "CheckRun",
+  name,
+  status: "COMPLETED",
+  conclusion,
+});
+function rollup(state = "SUCCESS", nodes: unknown[] = [checkRun()]) {
+  return { state, contexts: { totalCount: nodes.length, nodes } };
+}
+
+test("a successful rollup needs actual CI, including every configured job", () => {
+  const pr = makePR(615);
+  const hint = (project: string, statusCheckRollup: unknown) =>
+    summarize(
+      {
+        ...pr,
+        commits: { totalCount: 1, nodes: [{ commit: { oid: pr.headRefOid, statusCheckRollup } }] },
+      },
+      project,
+    ).ciPassedHead;
+  const skip = checkRun("verify", "SKIPPED");
+  const optional = checkRun("Production health", "SKIPPED");
+  const status = { __typename: "StatusContext", state: "SUCCESS" };
+  for (const invalid of [
+    { state: "SUCCESS" },
+    rollup("SUCCESS", []),
+    rollup("SUCCESS", [skip, optional]),
+    rollup("SUCCESS", [skip, checkRun("Preview"), status]),
+    rollup("SUCCESS", [checkRun("Preview")]),
+    rollup("SUCCESS", [{ ...checkRun("verify"), status: "IN_PROGRESS" }]),
+    rollup("SUCCESS", [checkRun("verify", "NEUTRAL")]),
+    { state: "SUCCESS", contexts: { totalCount: 2, nodes: [checkRun("verify")] } },
+  ])
+    expect(hint("spoty-stats", invalid)).toBeUndefined();
+  expect(hint("spoty-stats", rollup("SUCCESS", [checkRun("verify"), optional]))).toBe(
+    pr.headRefOid,
+  );
+  const build = "Build and smoke test container";
+  const control = "stitch-orchestrator";
+  expect(
+    hint(control, rollup("SUCCESS", [checkRun(), checkRun(build, "SKIPPED")])),
+  ).toBeUndefined();
+  expect(hint(control, rollup("SUCCESS", [checkRun(), checkRun(build), optional]))).toBe(
+    pr.headRefOid,
+  );
+  expect(hint("new-import", rollup("SUCCESS", [status]))).toBe(pr.headRefOid);
+  expect(hint("new-import", rollup("SUCCESS", [status, skip]))).toBeUndefined();
+  expect(hint("new-import", rollup("SUCCESS", [checkRun("Await integration")]))).toBeUndefined();
+});
+
+test("full inventory honors managed and explicitly configured jobs together", async () => {
+  const db = new Database(":memory:");
+  registeredProject(db, "sample-app");
+  const metrics = new Metrics(db, { SAMPLE_APP_CI_JOBS: "Tests" });
+  const checks = [checkRun("Tests"), checkRun("Stitch verify")];
+  const pulls = [checks.slice(0, 1), checks.slice(1), checks].map((jobs, i) => {
+    const p = makePR(20 + i);
+    return {
+      ...p,
+      commits: {
+        totalCount: 1,
+        nodes: [{ commit: { oid: p.headRefOid, statusCheckRollup: rollup("SUCCESS", jobs) } }],
+      },
+    };
+  });
+  await metrics.sync("sample-app", (async (_url: unknown, init: RequestInit) => {
+    const { query } = JSON.parse(String(init.body));
+    expect(query).toContain("contexts(first:100)");
+    return pageResponse(pulls);
+  }) as typeof fetch);
+  expect(
+    metrics
+      .rows()
+      .filter((r) => r.ciPassedHead)
+      .map((r) => r.num),
+  ).toEqual([22]);
+});
+
 test("a green rollup only hints at readiness on the exact latest head", () => {
   const pr = makePR(156);
   for (const [oid, state] of [
@@ -2318,14 +2397,14 @@ test("a green rollup only hints at readiness on the exact latest head", () => {
     const row = summarize(
       {
         ...pr,
-        commits: { totalCount: 1, nodes: [{ commit: { oid, statusCheckRollup: { state } } }] },
+        commits: { totalCount: 1, nodes: [{ commit: { oid, statusCheckRollup: rollup(state) } }] },
       },
       repo,
     );
-    expect(row.ciHead).toBe(
+    expect(row.ciPassedHead).toBe(
       oid === pr.headRefOid && state === "SUCCESS" ? pr.headRefOid : undefined,
     );
-    expect(summarize(pr, repo, row).ciHead).toBeUndefined();
+    expect(summarize(pr, repo, row).ciPassedHead).toBeUndefined();
   }
 });
 
@@ -2360,7 +2439,7 @@ test("a denied optional CI rollup retries the same page without partial data, on
     return pageResponse([makePR(8, { baseRefOid: "base-8" })]);
   }) as typeof fetch;
   await metrics.sync(repo, request);
-  expect(metrics.rows().map((r) => [r.num, r.ciHead])).toEqual([[8, undefined]]);
+  expect(metrics.rows().map((r) => [r.num, r.ciPassedHead])).toEqual([[8, undefined]]);
   await metrics.sync(repo, request);
   await metrics.sync("spoty-stats", request);
   expect(calls).toEqual([
@@ -2432,7 +2511,7 @@ test("denied develop metadata is optional and never supplies partial PR data", a
 
 test("lightweight open-PR scan refreshes CI rollup signal from SUCCESS to FAILURE and back without revision or updatedAt changes", async () => {
   const db = new Database(":memory:");
-  const metrics = new Metrics(db);
+  const metrics = new Metrics(db, {});
   const olderUpdated = new Date(baseTime - 3_600_000).toISOString();
   const headSha = "sha-ci-21";
   const prWithRollup = (state: string) => ({
@@ -2445,16 +2524,16 @@ test("lightweight open-PR scan refreshes CI rollup signal from SUCCESS to FAILUR
     }),
     commits: {
       totalCount: 1,
-      nodes: [{ commit: { oid: headSha, statusCheckRollup: { state } } }],
+      nodes: [{ commit: { oid: headSha, statusCheckRollup: rollup(state) } }],
     },
   });
 
-  // Initial sync caches PR #21 with a green CI rollup (ciHead = headSha).
+  // Initial sync caches PR #21 with a green CI rollup (ciPassedHead = headSha).
   await metrics.sync(repo, (async () =>
     pageResponse([prWithRollup("SUCCESS")], false, null)) as unknown as typeof fetch);
-  expect(metrics.pullRows(repo, 21)[0].ciHead).toBe(headSha);
+  expect(metrics.pullRows(repo, 21)[0].ciPassedHead).toBe(headSha);
 
-  const runLightweightRollup = async (state: string) => {
+  const runLightweightRollup = async (state: string, jobs = [checkRun()]) => {
     db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
     const queries: string[] = [];
     await metrics.sync(repo, (async (_url: unknown, init: RequestInit) => {
@@ -2475,7 +2554,7 @@ test("lightweight open-PR scan refreshes CI rollup signal from SUCCESS to FAILUR
               mergeable: "MERGEABLE",
               ...(body.query.includes("statusCheckRollup") && {
                 commits: {
-                  nodes: [{ commit: { oid: headSha, statusCheckRollup: { state } } }],
+                  nodes: [{ commit: { oid: headSha, statusCheckRollup: rollup(state, jobs) } }],
                 },
               }),
             },
@@ -2493,12 +2572,18 @@ test("lightweight open-PR scan refreshes CI rollup signal from SUCCESS to FAILUR
     return queries;
   };
 
+  const skipped = await runLightweightRollup("SUCCESS", [checkRun("Verify", "SKIPPED")]);
+  expect(skipped[1]).toContain("contexts(first:100)");
+  expect(metrics.pullRows(repo, 21)[0].ciPassedHead).toBeUndefined();
+  await runLightweightRollup("SUCCESS");
+  expect(metrics.pullRows(repo, 21)[0].ciPassedHead).toBe(headSha);
+
   // CI changes from SUCCESS to FAILURE with the exact same revision and updatedAt.
   const failQueries = await runLightweightRollup("FAILURE");
   expect(failQueries).toHaveLength(2);
   expect(failQueries[1]).toContain("query OpenPRConflicts");
   expect(failQueries[1]).toContain("statusCheckRollup");
-  expect(metrics.pullRows(repo, 21)[0].ciHead).toBeUndefined();
+  expect(metrics.pullRows(repo, 21)[0].ciPassedHead).toBeUndefined();
   const storedAfterFailure = db
     .query<{ data: string }, [Repo, number]>("SELECT data FROM metrics WHERE repo=? AND num=?")
     .get(repo, 21)?.data;
@@ -2508,13 +2593,13 @@ test("lightweight open-PR scan refreshes CI rollup signal from SUCCESS to FAILUR
   const passQueries = await runLightweightRollup("SUCCESS");
   expect(passQueries).toHaveLength(2);
   expect(passQueries[1]).toContain("query OpenPRConflicts");
-  expect(metrics.pullRows(repo, 21)[0].ciHead).toBe(headSha);
+  expect(metrics.pullRows(repo, 21)[0].ciPassedHead).toBe(headSha);
   const storedAfterSuccess = db
     .query<{ data: string }, [Repo, number]>("SELECT data FROM metrics WHERE repo=? AND num=?")
     .get(repo, 21)?.data;
   expect(storedAfterSuccess).toBe(JSON.stringify(summarize(prWithRollup("SUCCESS"), repo)));
 
-  // If statusCheckRollup is denied during OpenPRConflicts, retry without rollup and discard stale ciHead.
+  // If statusCheckRollup is denied during OpenPRConflicts, retry without rollup and discard stale ciPassedHead.
   db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
   const openConflictHints: boolean[] = [];
   await metrics.sync(repo, (async (_url: unknown, init: RequestInit) => {
@@ -2572,7 +2657,7 @@ test("lightweight open-PR scan refreshes CI rollup signal from SUCCESS to FAILUR
     );
   }) as typeof fetch);
   expect(openConflictHints).toEqual([true, false]);
-  expect(metrics.pullRows(repo, 21)[0].ciHead).toBeUndefined();
+  expect(metrics.pullRows(repo, 21)[0].ciPassedHead).toBeUndefined();
 });
 
 test("Actions refreshes a denied rollup during cooldown without trusting skipped jobs or stale results", async () => {
@@ -2605,6 +2690,10 @@ test("Actions refreshes a denied rollup during cooldown without trusting skipped
                 0,
                 "commit",
                 "statusCheckRollup",
+                "contexts",
+                "nodes",
+                0,
+                "conclusion",
               ],
             },
           ],
@@ -2649,7 +2738,7 @@ test("Actions refreshes a denied rollup during cooldown without trusting skipped
   }) as typeof fetch;
   for (outcome of ["success", "skipped", "success", "denied"]) {
     await metrics.sync(project, request);
-    expect(metrics.rows()[0].ciHead).toBe(outcome === "success" ? sha : undefined);
+    expect(metrics.rows()[0].ciPassedHead).toBe(outcome === "success" ? sha : undefined);
   }
   expect([denied, scans, jobs]).toEqual([1, 3, 4]);
 });

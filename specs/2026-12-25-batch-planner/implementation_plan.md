@@ -139,3 +139,7 @@ Store the Claude base at dispatch and repair old receipts on exact replay with t
 ## Review follow-up for #460
 
 Resolve required jobs from the verified project configuration before granting an Actions hint (24). Track whether the project declared its jobs independently of any gate or workflow override. Keep merge defaults unchanged. Keep the three concurrent lookups and six-second budget. Rotate the first group by PR number per project after timeouts, independently of GitHub response order and the planner's selection order (20, 24). Use explicit environments in tests and a controlled deadline to exercise repeated timeouts. Share the Claude receipt identity check between timeout handling and exact replay (20).
+
+## Skipped checks and selection priority
+
+Read check names, execution results and commit statuses with the existing inventory queries. Share the required job list with Actions. Reject incomplete results, isolate optional field denials and refresh priority even when only job conclusions change. Store verified hints separately from legacy aggregate-only evidence. Exercise the same selection with both roles, including approvals and compatible peers (20, 24).

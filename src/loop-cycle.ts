@@ -583,7 +583,7 @@ export class LoopCycle {
           continue;
         const tip = row.developOid;
         const currentBase = !tip || !row.baseSha || row.baseSha === tip;
-        const green = confirmed(row) || (currentBase && row.ciHead === row.sha);
+        const green = confirmed(row) || (currentBase && row.ciPassedHead === row.sha);
         const feedback = reviewStatus(row);
         const botApproval = currentBase && feedback.approved;
         const last = this.inspectedProgress.get(visitKey(t));
