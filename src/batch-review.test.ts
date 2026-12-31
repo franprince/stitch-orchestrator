@@ -1647,3 +1647,71 @@ test("direct runBatchReviewCycle with default transport preserves process.env ro
     else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
   }
 });
+
+test("direct runBatchReviewCycle rejects credential substitution when passing real fetch explicitly as request", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha = "b".repeat(40);
+  const pull = makePull(repo, 93, sha);
+  const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+  const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+  const realFetch = globalThis.fetch;
+
+  const routineFetchCalls: Array<{ url: string; auth: string | undefined }> = [];
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+    url: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const href = String(url);
+    const headers = (init?.headers ?? {}) as Record<string, string | undefined>;
+    routineFetchCalls.push({ url: href, auth: headers.Authorization });
+    return Response.json({ claude_code_session_id: "session_should_not_send" });
+  }) as unknown as typeof fetch);
+
+  const api: API = async (path) => (path.startsWith("pulls?state=open") ? [pull] : []);
+  let providerCalls = 0;
+  const altCredentials = () => {
+    providerCalls++;
+    return { id: "trig_alt", token: "tok_alt" };
+  };
+
+  try {
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_proc_real";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_proc_real";
+
+    // Case 1: passing the current global fetch explicitly with alternative credentials must fail closed.
+    const qCurrentFetch = new Queue();
+    await expect(
+      runBatchReviewCycle({
+        q: qCurrentFetch,
+        repos: [repo],
+        client: () => api,
+        request: globalThis.fetch,
+        credentials: altCredentials,
+      }),
+    ).rejects.toThrow("Routine credentials cannot be substituted with the default transport");
+    expect(providerCalls).toBe(0);
+    expect(routineFetchCalls).toHaveLength(0);
+    expect(qCurrentFetch.inFlightCount()).toBe(0);
+
+    // Case 2: passing the original real fetch reference explicitly with alternative credentials must also fail closed.
+    const qRealFetch = new Queue();
+    await expect(
+      runBatchReviewCycle({
+        q: qRealFetch,
+        repos: [repo],
+        client: () => api,
+        request: realFetch,
+        credentials: altCredentials,
+      }),
+    ).rejects.toThrow("Routine credentials cannot be substituted with the default transport");
+    expect(providerCalls).toBe(0);
+    expect(routineFetchCalls).toHaveLength(0);
+    expect(qRealFetch.inFlightCount()).toBe(0);
+  } finally {
+    fetchSpy.mockRestore();
+    if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
+    if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
+  }
+});

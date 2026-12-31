@@ -158,12 +158,19 @@ export function parsePositiveInt(raw: string | undefined, fallback: number): num
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : fallback;
 }
 
+const defaultFetch = globalThis.fetch;
+
 export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<BatchReviewResult> {
-  if (options.request !== undefined && typeof options.credentials !== "function") {
+  const isDefaultTransport =
+    options.request === undefined ||
+    options.request === globalThis.fetch ||
+    options.request === defaultFetch;
+  if (isDefaultTransport) {
+    if (options.credentials !== undefined) {
+      throw Error("Routine credentials cannot be substituted with the default transport");
+    }
+  } else if (typeof options.credentials !== "function") {
     throw Error("Injected request transport requires explicit credentials");
-  }
-  if (options.request === undefined && options.credentials !== undefined) {
-    throw Error("Routine credentials cannot be substituted with the default transport");
   }
   const { q, repos } = options;
   const env = options.env ?? process.env;
@@ -185,10 +192,10 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
     options.client ??
     ((r: Repo) => (process.env.GITHUB_TOKEN ? github(r, timeoutMs) : githubCli(r, timeoutMs)));
   const getCredentials =
-    options.request !== undefined
+    !isDefaultTransport && typeof options.credentials === "function"
       ? options.credentials
       : (r: Repo) => defaultRoutine(r, process.env);
-  const request = options.request ?? fetch;
+  const request = isDefaultTransport ? globalThis.fetch : (options.request ?? globalThis.fetch);
   const getNow = options.now ?? Date.now;
   ensureDispatchHistoryTable(q.db);
 
