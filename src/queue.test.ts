@@ -803,6 +803,17 @@ test("routine dispatch encapsulates mandatory reservation and credential validat
   expect(calls).toBe(0);
   expect(q.list()[0].state).toBe("queued");
 
+  // Releasing the reservation inside afterClaim aborts dispatch and sends no requests.
+  await expect(
+    dispatch(q, repo, 1, sha, "trig_test", "mock", request, 1, {
+      afterClaim: () => {
+        q.finish(repo, 1, sha, "queued");
+      },
+    }),
+  ).rejects.toThrow("Busy, draft, stale or already dispatched");
+  expect(calls).toBe(0);
+  expect(q.list()[0].state).toBe("queued");
+
   // Rejected routine response runs onRejected atomically with returning the job to queued.
   let rejectedHookRan = false;
   const rejectedRequest = Object.assign(async () => new Response("{}", { status: 429 }), {

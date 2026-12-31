@@ -135,7 +135,15 @@ export async function dispatch(
       .transaction(() => {
         hooks.beforeClaim?.();
         q.claim(repo, num, sha, maxConcurrent);
-        hooks.afterClaim?.();
+        if (hooks.afterClaim) {
+          hooks.afterClaim();
+          const reserved = q.db
+            .query<{ 1: number }, [Repo, number, string]>(
+              "SELECT 1 FROM jobs WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state='starting'",
+            )
+            .get(repo, num, sha);
+          if (!reserved) throw Error("Busy, draft, stale or already dispatched");
+        }
       })
       .immediate();
   } else {
