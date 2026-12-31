@@ -24,8 +24,20 @@ const workflowPath = "contents/" + managedWorkflow + "?ref=";
 const commitShaPattern = /^[a-f0-9]{40}$/;
 const maxWorkflowBlobCacheEntries = 256;
 
-export type WorkflowBlob = { sha: string; direct: boolean };
+type WorkflowBlob = { sha: string; direct: boolean };
 export type WorkflowBlobCache = Map<string, WorkflowBlob | undefined>;
+type Settled<T> = { ok: true; value: T } | { ok: false; reason: unknown };
+
+function settle<T>(run: () => Promise<T>): Promise<Settled<T>> {
+  try {
+    return Promise.resolve(run()).then(
+      (value): Settled<T> => ({ ok: true, value }),
+      (reason): Settled<T> => ({ ok: false, reason }),
+    );
+  } catch (reason) {
+    return Promise.resolve({ ok: false, reason });
+  }
+}
 
 async function trustedBlob(
   api: API,
@@ -66,12 +78,12 @@ export async function managedProject(
   repo: string,
   cache?: WorkflowBlobCache,
 ): Promise<WorkflowBlob | undefined> {
-  const [infoResult, catalogResult, branchResult] = await Promise.allSettled([
-    api(""),
-    api("actions/workflows?per_page=100"),
-    api("branches/develop"),
+  const [infoResult, catalogResult, branchResult] = await Promise.all([
+    settle(() => api("")),
+    settle(() => api("actions/workflows?per_page=100")),
+    settle(() => api("branches/develop")),
   ]);
-  if (infoResult.status === "rejected") throw infoResult.reason;
+  if (!infoResult.ok) throw infoResult.reason;
   const info = infoResult.value;
   if (
     info?.full_name !== fullName(repo) ||
@@ -82,7 +94,7 @@ export async function managedProject(
   )
     throw Error("Unverified repository");
   if (!info.private) return;
-  if (catalogResult.status === "rejected") throw catalogResult.reason;
+  if (!catalogResult.ok) throw catalogResult.reason;
   const catalog = catalogResult.value;
   if (!Array.isArray(catalog?.workflows) || catalog.total_count !== catalog.workflows.length)
     throw Error("Incomplete workflow catalog");
@@ -92,7 +104,7 @@ export async function managedProject(
     )
   )
     return;
-  if (branchResult.status === "rejected") throw branchResult.reason;
+  if (!branchResult.ok) throw branchResult.reason;
   const branch = branchResult.value;
   if (branch?.name !== "develop" || !commitShaPattern.test(branch?.commit?.sha))
     throw Error("Unverified develop");
