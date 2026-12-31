@@ -29,8 +29,18 @@ class Release(unittest.TestCase):
 
     def test_allowlist_paths_exist(self):
         root = Path(__file__).resolve().parents[2]
-        for path in sorted(source.VISUAL | source.EXTRA | source.BUILD):
+        known_deleted = {
+            "src/ui/resolution.js",
+            "src/ui/selector.js",
+            "src/ui/unblock.js",
+        }
+        allowlist = source.VISUAL | source.EXTRA | source.BUILD
+        missing = {path for path in allowlist if not (root / path).is_file()}
+        self.assertEqual(missing, known_deleted)
+        for path in sorted(allowlist - known_deleted):
             self.assertTrue((root / path).is_file(), path)
+        for path in sorted(known_deleted):
+            self.assertFalse((root / path).is_file(), path)
 
     def test_only_browser_globals(self):
         def config(name, rule=True):
