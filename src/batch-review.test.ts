@@ -1041,6 +1041,7 @@ test("manual review --fire preserves single-active-review limit and rejects a se
     q,
     repos: [repo],
     env: baseEnv,
+    credentials: () => ({ id: "trig_manual", token: "tok_manual" }),
     syncRepo: async (r: Repo, queue: Queue) => {
       queue.replace(r, [makePull(r, 10, sha1), makePull(r, 11, sha2)]);
     },
@@ -1346,6 +1347,85 @@ test("injected request transport requires explicit credentials and never receive
     expect(res.ok).toBeTrue();
     expect(res.dispatched.map((d) => d.num)).toEqual([88]);
     expect(injectedAuthHeaders).toEqual(["Bearer tok_explicit"]);
+  } finally {
+    if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
+    if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
+  }
+});
+
+test("injected manual dispatchReview requires explicit credentials and never receives environment routine authorization", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha = "f".repeat(40);
+  const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+  const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+
+  const receivedCredentials: Array<{ id: string; token: string }> = [];
+  let syncCalls = 0;
+  const syncRepo = async (r: Repo, queue: Queue) => {
+    syncCalls++;
+    queue.replace(r, [makePull(r, 89, sha)]);
+  };
+  const injectedDispatch = (async (
+    _queue: Queue,
+    _r: Repo,
+    _n: number,
+    _s: string,
+    id: string,
+    token: string,
+  ) => {
+    receivedCredentials.push({ id, token });
+    return "session_injected_manual_89";
+  }) as typeof dispatch;
+
+  try {
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_env_secret";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_env_secret";
+
+    // Case 1: omitting credentials while injecting dispatchReview must fail closed and never leak process.env credentials.
+    const qEnv = new Queue();
+    await expect(
+      // @ts-expect-error injected dispatchReview requires explicit credentials
+      runMain(["review", repo, "89", sha, "--fire"], {
+        q: qEnv,
+        repos: [repo],
+        syncRepo,
+        dispatchReview: injectedDispatch,
+      }),
+    ).rejects.toThrow("Injected dispatchReview requires explicit credentials");
+    expect(receivedCredentials).toHaveLength(0);
+    expect(syncCalls).toBe(0);
+
+    // Case 2: omitting credentials with explicit env override must also fail closed and never leak env credentials.
+    const qCfgEnv = new Queue();
+    await expect(
+      // @ts-expect-error injected dispatchReview requires explicit credentials
+      runMain(["review", repo, "89", sha, "--fire"], {
+        q: qCfgEnv,
+        repos: [repo],
+        env: {
+          NIHONGO_RENSHUU_ROUTINE_ID: "trig_cfg_secret",
+          NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_cfg_secret",
+        },
+        syncRepo,
+        dispatchReview: injectedDispatch,
+      }),
+    ).rejects.toThrow("Injected dispatchReview requires explicit credentials");
+    expect(receivedCredentials).toHaveLength(0);
+    expect(syncCalls).toBe(0);
+
+    // Case 3: providing explicit credentials with an injected dispatchReview passes only those explicit credentials.
+    const qExplicit = new Queue();
+    await runMain(["review", repo, "89", sha, "--fire"], {
+      q: qExplicit,
+      repos: [repo],
+      syncRepo,
+      credentials: () => ({ id: "trig_explicit", token: "tok_explicit" }),
+      dispatchReview: injectedDispatch,
+    });
+    expect(syncCalls).toBe(1);
+    expect(receivedCredentials).toEqual([{ id: "trig_explicit", token: "tok_explicit" }]);
   } finally {
     if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
     else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;

@@ -11,22 +11,36 @@ import { createSyncer, parseSyncConcurrency } from "./sync";
 
 const pollMs = 900000;
 
-interface MainDeps {
+type MainBaseDeps = {
   env?: Record<string, string | undefined>;
   q?: Queue;
   repos?: Repo[];
   syncRepo?: (r: Repo, q: Queue, timeoutMs: number) => Promise<void>;
   runCycle?: typeof runBatchReviewCycle;
-  dispatchReview?: typeof dispatch;
   serve?: (opts: {
     hostname: string;
     port: number;
     fetch: (req: Request) => Response | Promise<Response>;
   }) => unknown;
   schedule?: (fn: () => void, ms: number) => unknown;
-}
+};
+
+type MainDeps = MainBaseDeps &
+  (
+    | {
+        dispatchReview?: undefined;
+        credentials?: (repo: Repo) => { id: string; token: string };
+      }
+    | {
+        dispatchReview: typeof dispatch;
+        credentials: (repo: Repo) => { id: string; token: string };
+      }
+  );
 
 export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
+  if (deps.dispatchReview !== undefined && typeof deps.credentials !== "function") {
+    throw Error("Injected dispatchReview requires explicit credentials");
+  }
   const env = deps.env ?? process.env;
   const maxConcurrent = parsePositiveInt(env.REVIEW_CONCURRENCY, inspectConcurrency);
   const timeoutMs = parsePositiveInt(env.GITHUB_TIMEOUT_MS, 30000);
@@ -128,7 +142,7 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
       q.finish(repo, num, sha, "done");
     } else if (flag === "--fire") {
       await sync(repo);
-      const { id, token } = defaultRoutine(repo, env);
+      const { id, token } = deps.credentials ? deps.credentials(repo) : defaultRoutine(repo, env);
       const session = await dispatchReview(q, repo, num, sha, id, token);
       console.log(sessionURL(session));
     } else throw Error("Expected --fire or --done");
