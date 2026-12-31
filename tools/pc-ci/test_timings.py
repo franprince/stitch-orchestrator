@@ -91,6 +91,20 @@ class TimingTests(unittest.TestCase):
         result = collect(lines, "unit")
         self.assertEqual(result["events"], [[2, "stitch-0123456789abcdef · vm"]])
 
+    def test_ci_logs_collect_skips_timing_events_with_invalid_timestamp(self):
+        from ci_logs import collect
+
+        valid_msg = 'Stitch timing {"runner":"stitch-0123456789abcdef","phase":"vm"}'
+        lines = [
+            json.dumps({"MESSAGE": valid_msg}),
+            json.dumps({"MESSAGE": valid_msg, "__REALTIME_TIMESTAMP": None}),
+            json.dumps({"MESSAGE": valid_msg, "__REALTIME_TIMESTAMP": "not-a-number"}),
+            json.dumps({"MESSAGE": valid_msg, "__REALTIME_TIMESTAMP": 4000}),
+            json.dumps({"MESSAGE": "Processed o/r 1 2", "__REALTIME_TIMESTAMP": 5000}),
+        ]
+        result = collect(lines, "unit")
+        self.assertEqual(result["events"], [[5, "Processed o/r 1 2"], [4, "stitch-0123456789abcdef · vm"]])
+
     def test_run_jobs_path(self):
         self.assertEqual(
             timings.run_jobs_path({"repo": "owner/repo.name", "target": "stitch-pc-42"}),

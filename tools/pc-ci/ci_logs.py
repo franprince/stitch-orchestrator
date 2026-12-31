@@ -30,7 +30,10 @@ def collect(lines, unit):
             name, phase = record["runner"], record["phase"]
             if (re.fullmatch(r"stitch-[0-9a-f]{16}", name)
                     and phase in ("jit", "prepare", "vm", "exit", "cleanup", "end")):
-                events.append([int(entry["__REALTIME_TIMESTAMP"]) // 1000, f"{name} · {phase}"])
+                try:
+                    events.append([int(entry["__REALTIME_TIMESTAMP"]) // 1000, f"{name} · {phase}"])
+                except (ValueError, KeyError, TypeError):
+                    continue
         elif isinstance(msg, str) and EVENT.fullmatch(msg):
             events.append([int(entry["__REALTIME_TIMESTAMP"]) // 1000, msg])
     rows = list(reports(lines, unit))[-30:]
