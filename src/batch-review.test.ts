@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { runBatchReviewCycle } from "./batch-review";
 import { type API, github } from "./github";
 import { runMain } from "./main";
-import { fullName, type Pull, Queue, type Repo } from "./queue";
+import { fullName, type Pull, Queue, type Repo, targets } from "./queue";
 import { ReviewControls } from "./quota";
 import { dispatch } from "./review/routine";
 import { Worker } from "./worker";
@@ -1202,5 +1202,66 @@ test("main cycle propagates configured env for GitHub client selection and routi
     if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
     else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
     process.exitCode = prevExitCode ?? 0;
+  }
+});
+
+test("main cycle enforces configured SYNC_CONCURRENCY across multiple repositories", async () => {
+  const repos = Object.keys(targets) as Repo[];
+  expect(repos.length).toBeGreaterThanOrEqual(4);
+  const prevExitCode = process.exitCode;
+
+  for (const configured of [2, 1]) {
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const queriedRepos: string[] = [];
+    const pending: Array<() => void> = [];
+
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+      url: string | URL | Request,
+    ) => {
+      const href = String(url);
+      if (href.includes("/pulls?state=open")) {
+        queriedRepos.push(href);
+        inFlight++;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        await new Promise<void>((resolve) => {
+          pending.push(resolve);
+        });
+        inFlight--;
+        return Response.json([]);
+      }
+      throw Error("Unexpected URL: " + href);
+    }) as unknown as typeof fetch);
+
+    try {
+      process.exitCode = 0;
+      const q = new Queue();
+      const cyclePromise = runMain(["cycle"], {
+        q,
+        repos,
+        env: {
+          GITHUB_TOKEN: "cfg-gh-token",
+          SYNC_CONCURRENCY: String(configured),
+        },
+      });
+
+      let completed = 0;
+      while (completed < repos.length) {
+        await new Promise((r) => setTimeout(r, 10));
+        const release = pending.shift();
+        if (release) {
+          completed++;
+          release();
+        }
+      }
+
+      await cyclePromise;
+      expect(process.exitCode).toBe(0);
+      expect(queriedRepos).toHaveLength(repos.length);
+      expect(peakInFlight).toBe(configured);
+    } finally {
+      fetchSpy.mockRestore();
+      process.exitCode = prevExitCode ?? 0;
+    }
   }
 });
