@@ -49,15 +49,15 @@ function initialized(db: Database) {
 }
 
 export function freshChecks(db: Database, repo: string) {
-  const ready = new Map<number, string>();
+  const ready = new Map<number, Pick<Target, "head" | "base">>();
   if (!initialized(db)) return ready;
   const now = Date.now();
   for (const row of db
-    .query<{ pr: number; head: string }, [string, number, number]>(
-      "SELECT pr,json_extract(data,'$.head') head FROM loop_checks WHERE repo=? AND confirmed>=requested AND confirmed>? AND confirmed<=?",
+    .query<Pick<Target, "pr" | "head" | "base">, [string, number, number]>(
+      "SELECT pr,json_extract(data,'$.head') head,json_extract(data,'$.base') base FROM loop_checks WHERE repo=? AND confirmed>=requested AND confirmed>? AND confirmed<=?",
     )
     .all(repo, now - lifetime, now))
-    ready.set(row.pr, row.head);
+    ready.set(row.pr, row);
   return ready;
 }
 
