@@ -8439,21 +8439,24 @@ function selectionRotation(project = "bookmark-save", size = 4) {
       return { action: "hold", note: "checking", retainTurn: true };
     };
   };
-  return { ...fixture, row, retain, visited };
+  const greenDuringTurn = async (count: number) => {
+    row(8).ciHead = row(8).sha;
+    visited.length = 0;
+    await fixture.tick(count);
+    return visited;
+  };
+  return { ...fixture, row, retain, visited, greenDuringTurn };
 }
 
 test("a ready selection uses compatible peers at the same stage without collecting new work", async () => {
   for (const expected of [[16], [16, 17]]) {
-    const { s, project, row, tick, insert, retain, visited } = selectionRotation();
+    const { s, project, row, tick, insert, retain, visited, greenDuringTurn } = selectionRotation();
     for (const n of expected) insert(n, "approve", row(n).sha);
     retain();
     await tick(expected.length);
     expect(visited).toEqual(expected);
     expect(batchState(s.db, project, "w")?.turn?.map((m) => m.pr)).toEqual(expected);
-    row(8).ciHead = row(8).sha;
-    visited.length = 0;
-    await tick(expected.length);
-    expect(visited).toEqual(expected);
+    expect(await greenDuringTurn(expected.length)).toEqual(expected);
   }
 });
 
@@ -8633,20 +8636,29 @@ test("both split workers keep the same individual turn when another PR turns gre
     ["maintainer", ownRepo],
     ["projects", "spoty-stats"],
   ] as const) {
-    const { s, row, tick, insert, retain, visited } = selectionRotation(project, 1);
+    const { s, row, tick, insert, retain, visited, greenDuringTurn } = selectionRotation(
+      project,
+      1,
+    );
     bindRole(s.db, role, [project]);
     insert(16, "approve", row(16).sha);
     insert(17, "approve", row(17).sha);
     retain();
     await tick(1);
     expect(visited, role).toEqual([16]);
-    row(8).ciHead = row(8).sha;
-    visited.length = 0;
-    await tick(1);
-    expect(visited, role).toEqual([16]);
+    expect(await greenDuringTurn(1), role).toEqual([16]);
     expect(
       batchState(s.db, project, "w")?.turn?.map((m) => m.pr),
       role,
     ).toEqual([16]);
   }
+});
+
+test("undated approvals break ties by PR number before the pre-sync limit", async () => {
+  const { s, insert, tick } = bookmarkCodexRotation();
+  for (const pr of [17, 16, 8]) insert(pr, "approve");
+  s.db.run("UPDATE loop_effects SET created=created-1000 WHERE id='receipt17'");
+  s.db.run("UPDATE loop_effects SET created=created-500 WHERE id='receipt16'");
+  expect((await tick()).slice(0, 2)).toEqual([8, 16]);
+  expect((await tick())[0]).toBe(17);
 });

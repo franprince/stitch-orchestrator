@@ -221,3 +221,7 @@ The five reported regressions reproduced on `1c390710`. Also checked that a save
 - [x] Verify identical priority and individual turns on both workers, plus passive rotation when a remote result is absent.
 
 The missing-result regression failed on `7a142076`. Local verification passed with strict Biome, TypeScript, 1,825 Bun tests and 177 PC CI tests. Split-worker tests use separate in-memory databases. No deployment.
+
+- [x] Order undated approvals by PR number before applying the pre-sync limit. Check the grouping exception in the rendered dashboard help.
+
+The reverse receipt order regression failed on `b0648067`. Strict Biome, TypeScript, 1,826 Bun tests and 177 PC CI tests passed locally.

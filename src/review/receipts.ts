@@ -195,6 +195,8 @@ export class LoopEffects {
       .get(repo, Date.now() - delay(1), base);
   }
   recentReviews(repo: string, includePCResults = false) {
+    const approved =
+      "json_extract(result,'$.vote.verdict')='approve' AND json_extract(result,'$.failed') IS NULL";
     return this.db
       .query<
         {
@@ -213,12 +215,11 @@ export class LoopEffects {
         `SELECT json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha,
           json_extract(result,'$.base') base, e.id receipt, json_extract(result,'$.id') id, created,
           json_extract(result,'$.provider') IS 'codex' pcResult,
-          json_extract(result,'$.vote.verdict')='approve' AND json_extract(result,'$.failed') IS NULL approved,
+          ${approved} approved,
           (json_extract(result,'$.provider') IS NOT 'codex' AND json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending
         FROM loop_effects e
         WHERE repo=? AND kind='routine-review' AND state='sent'
-          AND (created>? OR (?3=1 AND json_extract(result,'$.vote.verdict')='approve'
-            AND json_extract(result,'$.failed') IS NULL))
+          AND (created>? OR (?3=1 AND ${approved}))
           AND (json_extract(result,'$.provider') IS NOT 'codex' OR
             (?3=1 AND json_extract(result,'$.purpose')='review'
             AND json_extract(result,'$.autonomous')=1 AND json_extract(result,'$.claim') IS NOT NULL

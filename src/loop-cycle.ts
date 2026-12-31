@@ -103,6 +103,8 @@ const goalError = "No se pudo confirmar el estado del objetivo. Se volverá a co
 const GOAL_CONCURRENCY = 4;
 const admissionLifetime = 15 * 60_000;
 const progressRank = 1.9;
+const collectionRank = 1.8;
+const knownBaseOf = (row: Row) => row.developOid ?? row.baseSha;
 const stages = { ordinary: 0, approved: 1, green: 2, both: 3 } as const;
 type ProgressVisit = {
   receipt?: string;
@@ -114,6 +116,21 @@ type ProgressVisit = {
   tip?: string;
   reviewOnly: boolean;
 };
+// A passive result returns to rotation. An approval, green CI or an
+// elapsed wait can earn another inspection, never admission.
+function earnsVisit(next: ProgressVisit, last?: ProgressVisit) {
+  return (
+    !last ||
+    (next.receipt && last.receipt !== next.receipt) ||
+    (next.expired && !last.expired) ||
+    (next.superseded && !last.superseded) ||
+    (next.tip && next.tip !== last.tip) ||
+    (last.reviewOnly && !next.reviewOnly) ||
+    (next.green && !last.green) ||
+    (next.approved && !last.approved) ||
+    (next.retryAt && next.retryAt !== last.retryAt)
+  );
+}
 const setGoalProgress = (
   goal: Goal,
   progress: string,
@@ -392,7 +409,7 @@ export class LoopCycle {
     const ready = freshChecks(this.db, repo);
     const confirmed = (row: Row) => {
       const check = ready.get(row.num);
-      const base = row.developOid ?? row.baseSha;
+      const base = knownBaseOf(row);
       return check?.head === row.sha && (!base || check.base === base);
     };
     const group = project
@@ -545,8 +562,8 @@ export class LoopCycle {
       return visit?.approved ? stages.approved : stages.ordinary;
     };
     // Leave room for pending results and repairs on pre-sync snapshots.
-    let undatedApprovals = 0;
-    const deferredApprovals = new Set<string>();
+    const undatedApprovals: LoopTask[] = [];
+    const priorityVisits = new Set<string>();
     let returned: string | undefined;
     if (group) {
       for (const t of relevant
@@ -581,7 +598,7 @@ export class LoopCycle {
           row.base === "develop" &&
           !feedback.blocked
         ) {
-          const knownBase = tip ?? row.baseSha;
+          const knownBase = knownBaseOf(row);
           const matchesBase = (value?: string | null) =>
             !!value && (!knownBase || value === knownBase);
           const currentVote = matchesBase(vote?.base);
@@ -595,7 +612,7 @@ export class LoopCycle {
           const superseded = !!(offer?.queued && tip && offer.base !== tip);
           const expired = !!offer?.queued && offer.created <= pcOfferCutoff(now);
           if (green || approved || recheck || superseded || expired) {
-            progress.set(t.id, {
+            const next = {
               receipt: currentVote || recheck ? vote?.receipt : undefined,
               expired,
               superseded,
@@ -604,8 +621,12 @@ export class LoopCycle {
               retryAt: retries.get(n),
               tip,
               reviewOnly: peers.has(t.id),
-            });
-            if (legacy && approved && undatedApprovals++ >= 2) deferredApprovals.add(t.id);
+            };
+            progress.set(t.id, next);
+            if (earnsVisit(next, last)) {
+              if (legacy && approved) undatedApprovals.push(t);
+              else priorityVisits.add(t.id);
+            }
           }
         }
         if (!legacy || !job || job.sha !== row.sha || (t.state === "COMPLETED" && job.approved))
@@ -622,6 +643,9 @@ export class LoopCycle {
         }
       }
     }
+    // Receipt timestamps determine rotation, never PR age. Apply the
+    // pre-sync limit only after ordering the approvals due for a visit.
+    for (const t of undatedApprovals.sort(byAge).slice(0, 2)) priorityVisits.add(t.id);
     // Give at most one stuck task an evidence request per cycle. Never
     // displace a live PC confirmation or a selected group member.
     const recovery = (() => {
@@ -656,27 +680,9 @@ export class LoopCycle {
         // changed task once before the PC check expires.
         if (t.state === "COMPLETED" && this.held(repo, t.id, sha)?.progress) return 2;
       }
-      // A receipt is dated when offered, often before the last visit.
-      // A new approval, green CI or elapsed wait earns one inspection,
-      // never admission. A passive result goes back into rotation.
-      const next = progress.get(t.id);
-      if (next && !deferredApprovals.has(t.id)) {
-        const last = this.inspectedProgress.get(visitKey(t));
-        if (
-          !last ||
-          (next.receipt && last.receipt !== next.receipt) ||
-          (next.expired && !last.expired) ||
-          (next.superseded && !last.superseded) ||
-          (next.tip && next.tip !== last.tip) ||
-          (last.reviewOnly && !next.reviewOnly) ||
-          (next.green && !last.green) ||
-          (next.approved && !last.approved) ||
-          (next.retryAt && next.retryAt !== last.retryAt)
-        )
-          return progressRank;
-      }
+      if (priorityVisits.has(t.id)) return progressRank;
       // A collection window precedes selection and may yield to finished work.
-      if (!peers.size && t.pr && sha && group?.priority(t.pr, sha)) return 1.8;
+      if (!peers.size && t.pr && sha && group?.priority(t.pr, sha)) return collectionRank;
       if (recovery?.t === t) return 1.75;
       // Inspect each revision oldest first. Rotate actual visits behind
       // untouched sources even when a full pass takes several minutes.
