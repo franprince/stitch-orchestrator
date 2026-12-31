@@ -5319,6 +5319,18 @@ dialog .selector-consent:has(input:disabled) {
   padding-inline-start: 1rem;
   overflow-wrap: anywhere;
 }
+.rollout-controls.rollout-pink {
+  border-inline-start-color: var(--pink);
+}
+.rollout-controls.rollout-pink h3 {
+  color: var(--pink);
+}
+.rollout-controls.rollout-orange {
+  border-inline-start-color: var(--orange);
+}
+.rollout-controls.rollout-orange h3 {
+  color: var(--orange);
+}
 .rollout-actions {
   flex-wrap: wrap;
   gap: 0.75rem 1rem;
@@ -5367,6 +5379,12 @@ dialog .selector-consent:has(input:disabled) {
 }
 .task-alert-copy p {
   color: var(--soft);
+}
+.task-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
 }
 .task-totals {
   display: grid;
