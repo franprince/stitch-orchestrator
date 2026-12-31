@@ -1282,3 +1282,74 @@ test("main cycle enforces configured SYNC_CONCURRENCY across multiple repositori
     }
   }
 });
+
+test("injected request transport requires explicit credentials and never receives environment routine authorization", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha = "f".repeat(40);
+  const pull = makePull(repo, 88, sha);
+  const prevRoutineId = process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+  const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+
+  const injectedAuthHeaders: Array<string | null> = [];
+  const injectedTransport = (async (_url: string | URL | Request, init?: RequestInit) => {
+    injectedAuthHeaders.push(new Headers(init?.headers).get("authorization"));
+    return Response.json({ claude_code_session_id: "session_injected_88" });
+  }) as unknown as typeof fetch;
+
+  const api: API = async (path) => (path.startsWith("pulls?state=open") ? [pull] : []);
+
+  try {
+    process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_env_secret";
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_env_secret";
+
+    // Case 1: omitting credentials while injecting request must fail closed and never leak process.env credentials.
+    const qEnv = new Queue();
+    await expect(
+      // @ts-expect-error injected request transport requires explicit credentials
+      runBatchReviewCycle({
+        q: qEnv,
+        repos: [repo],
+        client: () => api,
+        request: injectedTransport,
+      }),
+    ).rejects.toThrow("Injected request transport requires explicit credentials");
+    expect(injectedAuthHeaders).toHaveLength(0);
+    expect(qEnv.inFlightCount()).toBe(0);
+
+    // Case 2: omitting credentials with explicit env override must also fail closed and never leak env credentials.
+    const qCfgEnv = new Queue();
+    await expect(
+      // @ts-expect-error injected request transport requires explicit credentials
+      runBatchReviewCycle({
+        q: qCfgEnv,
+        repos: [repo],
+        env: {
+          NIHONGO_RENSHUU_ROUTINE_ID: "trig_cfg_secret",
+          NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_cfg_secret",
+        },
+        client: () => api,
+        request: injectedTransport,
+      }),
+    ).rejects.toThrow("Injected request transport requires explicit credentials");
+    expect(injectedAuthHeaders).toHaveLength(0);
+    expect(qCfgEnv.inFlightCount()).toBe(0);
+
+    // Case 3: providing explicit credentials with an injected request transport uses only the explicit credentials.
+    const qExplicit = new Queue();
+    const res = await runBatchReviewCycle({
+      q: qExplicit,
+      repos: [repo],
+      client: () => api,
+      credentials: () => ({ id: "trig_explicit", token: "tok_explicit" }),
+      request: injectedTransport,
+    });
+    expect(res.ok).toBeTrue();
+    expect(res.dispatched.map((d) => d.num)).toEqual([88]);
+    expect(injectedAuthHeaders).toEqual(["Bearer tok_explicit"]);
+  } finally {
+    if (prevRoutineId === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_ID;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_ID = prevRoutineId;
+    if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
+  }
+});

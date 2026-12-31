@@ -115,7 +115,7 @@ type CycleSnapshot = {
   feedback: Map<string, Feedback>;
 };
 
-type BatchReviewOptions = {
+type BatchReviewBaseOptions = {
   q: Queue;
   repos: readonly Repo[];
   maxConcurrent?: number;
@@ -123,10 +123,20 @@ type BatchReviewOptions = {
   syncConcurrency?: number;
   env?: Record<string, string | undefined>;
   client?: (repo: Repo) => API;
-  credentials?: (repo: Repo) => { id: string; token: string };
-  request?: typeof fetch;
   now?: () => number;
 };
+
+type BatchReviewOptions = BatchReviewBaseOptions &
+  (
+    | {
+        request?: undefined;
+        credentials?: (repo: Repo) => { id: string; token: string };
+      }
+    | {
+        request: typeof fetch;
+        credentials: (repo: Repo) => { id: string; token: string };
+      }
+  );
 
 type BatchReviewResult = {
   ok: boolean;
@@ -149,6 +159,9 @@ export function parsePositiveInt(raw: string | undefined, fallback: number): num
 }
 
 export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<BatchReviewResult> {
+  if (options.request !== undefined && typeof options.credentials !== "function") {
+    throw Error("Injected request transport requires explicit credentials");
+  }
   const { q, repos } = options;
   const env = options.env ?? process.env;
   const maxConcurrent = Math.max(
