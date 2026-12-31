@@ -325,12 +325,24 @@ export class Dependencies {
     const rows = this.db
       .query<Row, [string]>("SELECT * FROM dependency_prs WHERE repo=?")
       .all(repo);
+    const rowsByPr = new Map(rows.map((r) => [r.pr, r]));
+    const stale = rows.filter(
+      (prior) => !open.has(prior.pr) && (running(prior.status) || attention(prior.status)),
+    );
     let reconcilePending = false;
-    for (const prior of rows) {
-      if (!open.has(prior.pr) && (running(prior.status) || attention(prior.status))) {
-        if (busy(repo) || !active(this.controls, repo)) return true;
-        if (!(await this.reconcile(api, prior))) reconcilePending = true;
-      }
+    if (stale.length) {
+      const shouldStop = () => busy(repo) || !active(this.controls, repo);
+      if (shouldStop()) return true;
+      await mapWithConcurrency(
+        stale,
+        8,
+        async (prior) => {
+          if (shouldStop()) return;
+          if (!(await this.reconcile(api, prior))) reconcilePending = true;
+        },
+        shouldStop,
+      );
+      if (shouldStop()) return true;
     }
     if (!open.size) return reconcilePending;
     const base = (await api("branches/develop")).commit?.sha;
@@ -338,12 +350,12 @@ export class Dependencies {
     // Only one dependency PR consumes a base at a time. Give a pending
     // check priority and rotate past held work so the rest can progress.
     const rank = (pr: number) => {
-      const old = rows.find((r) => r.pr === pr);
+      const old = rowsByPr.get(pr);
       return old && running(old.status) ? -1 : (old?.updated ?? 0);
     };
     for (const [pr, ref] of [...open].sort(([a], [b]) => rank(a) - rank(b))) {
       if (busy(repo) || !active(this.controls, repo)) return true;
-      const old = this.row(repo, pr);
+      const old = rowsByPr.get(pr) ?? null;
       if (!this.admitted(old)) continue;
       if (
         old &&

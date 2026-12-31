@@ -3589,3 +3589,124 @@ test("both roles slow empty Dependabot scans and keep pending work and failed re
     );
   }
 });
+
+test("Dependencies.scan reconciles stale PRs concurrently with bounded concurrency, respects shouldStop, and avoids redundant row lookups", async () => {
+  const f = fixture();
+  registeredProject(f.db, store);
+  const now = Date.now();
+  // Seed 10 stale PRs (not in open list, > concurrency limit 8) and 3 open PRs (recently blocked so they skip advance).
+  const stalePrs = Array.from({ length: 10 }, (_, i) => 101 + i);
+  for (const prNum of stalePrs) {
+    f.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      prNum,
+      `dependabot/bun/stale-${prNum}`,
+      base,
+      head,
+      "blocked",
+      now - 60_000,
+      now - 60_000,
+      null,
+    ]);
+  }
+  const openPrs = [201, 202, 203].map((num) => ({
+    ...structuredClone(f.pr),
+    number: num,
+    head: { ...structuredClone(f.pr.head), ref: `dependabot/bun/open-${num}` },
+  }));
+  for (const prNum of [201, 202, 203]) {
+    f.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      prNum,
+      `dependabot/bun/open-${prNum}`,
+      base,
+      head,
+      "blocked",
+      now - 30_000,
+      now - 30_000,
+      null,
+    ]);
+  }
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let rowQueries = 0;
+  const origQuery = f.db.query.bind(f.db);
+  f.db.query = ((sql: string) => {
+    if (sql === "SELECT * FROM dependency_prs WHERE repo=? AND pr=?") rowQueries++;
+    return origQuery(sql);
+  }) as typeof f.db.query;
+
+  const api: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return openPrs;
+    if (path === "branches/develop") return { commit: { sha: base } };
+    const match = path.match(/^pulls\/(\d+)$/);
+    if (match) {
+      const prNum = Number(match[1]);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise<void>((resolve) => queueMicrotask(resolve));
+        return { number: prNum, state: "closed", merged: false, head: { sha: head } };
+      } finally {
+        inFlight--;
+      }
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+
+  const deps = new Dependencies(f.db, [store], () => api);
+  await deps.tick();
+
+  // All 10 stale PRs should be reconciled to closed with bounded concurrency of 8 (detects sequential execution).
+  const statuses = f.db
+    .query<{ pr: number; status: string }, [string]>(
+      "SELECT pr, status FROM dependency_prs WHERE repo=? AND pr BETWEEN 101 AND 110 ORDER BY pr",
+    )
+    .all(store);
+  expect(statuses).toEqual(stalePrs.map((pr) => ({ pr, status: "closed" })));
+  expect(maxInFlight).toBe(8);
+  // Only the 10 save() calls inside reconcile should query this.row; 0 lookups for the 3 open PRs.
+  expect(rowQueries).toBe(10);
+
+  // Verify shouldStop halts scheduling additional reconcile calls and exits scan when busy becomes true.
+  const f2 = fixture();
+  registeredProject(f2.db, store);
+  for (let prNum = 301; prNum <= 312; prNum++) {
+    f2.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      prNum,
+      `dependabot/bun/stop-${prNum}`,
+      base,
+      head,
+      "blocked",
+      now - 60_000,
+      now - 60_000,
+      null,
+    ]);
+  }
+  let becomeBusy = false;
+  let developChecked = false;
+  const reconciled: number[] = [];
+  const stopApi: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return [f2.pr];
+    if (path === "branches/develop") {
+      developChecked = true;
+      return { commit: { sha: base } };
+    }
+    const match = path.match(/^pulls\/(\d+)$/);
+    if (match) {
+      const prNum = Number(match[1]);
+      reconciled.push(prNum);
+      if (reconciled.length === 8) becomeBusy = true;
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
+      return { number: prNum, state: "closed", merged: false, head: { sha: head } };
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  const deps2 = new Dependencies(f2.db, [store], () => stopApi);
+  await deps2.tick(() => becomeBusy);
+  // Concurrency is 8, so once busy flips during the initial wave of 8, remaining stale PRs are not scheduled.
+  expect(reconciled).toHaveLength(8);
+  expect(developChecked).toBe(false);
+});
