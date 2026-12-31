@@ -213,24 +213,29 @@ test("consecutive cycles against unchanged repositories reuse conditional ETag 3
   }) as unknown as typeof fetch;
 
   const q = new Queue();
-  const client = (r: Repo) => github(r, { request: mockFetch, timeoutMs: 5000 });
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(mockFetch);
+  try {
+    const client = (r: Repo) => github(r, 5000);
 
-  await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 2,
-    client,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request: mockFetch,
-  });
-  await runBatchReviewCycle({
-    q,
-    repos: [repo],
-    maxConcurrent: 2,
-    client,
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request: mockFetch,
-  });
+    await runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 2,
+      client,
+      credentials: () => ({ id: "trig_test", token: "tok" }),
+      request: mockFetch,
+    });
+    await runBatchReviewCycle({
+      q,
+      repos: [repo],
+      maxConcurrent: 2,
+      client,
+      credentials: () => ({ id: "trig_test", token: "tok" }),
+      request: mockFetch,
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
 
   expect(fullDownloads).toBe(1);
   expect(ifNoneMatchHeaders).toEqual([null, '"pulls-v1"']);
@@ -382,15 +387,21 @@ test("stalled repository lookup aborts after configured timeout rather than hang
   }) as unknown as typeof fetch;
 
   const start = Date.now();
-  const res = await runBatchReviewCycle({
-    q,
-    repos: [slowRepo, fastRepo],
-    maxConcurrent: 2,
-    timeoutMs: 60,
-    client: (r) => github(r, { request: mockFetch, timeoutMs: 60 }),
-    credentials: () => ({ id: "trig_test", token: "tok" }),
-    request: mockFetch,
-  });
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(mockFetch);
+  let res: Awaited<ReturnType<typeof runBatchReviewCycle>>;
+  try {
+    res = await runBatchReviewCycle({
+      q,
+      repos: [slowRepo, fastRepo],
+      maxConcurrent: 2,
+      timeoutMs: 60,
+      client: (r) => github(r, 60),
+      credentials: () => ({ id: "trig_test", token: "tok" }),
+      request: mockFetch,
+    });
+  } finally {
+    fetchSpy.mockRestore();
+  }
   const elapsed = Date.now() - start;
 
   expect(elapsed).toBeLessThan(1500);
@@ -1087,7 +1098,7 @@ test("manual review --fire preserves single-active-review limit and rejects a se
   ]);
 });
 
-test("main cycle propagates configured env for GitHub client selection and routine credentials instead of process.env", async () => {
+test("main cycle preserves process.env.GITHUB_TOKEN for GitHub client selection and propagates configured env for routine credentials", async () => {
   const repo: Repo = "nihongo-renshuu";
   const sha = "c".repeat(40);
   const pull = makePull(repo, 77, sha);
@@ -1134,10 +1145,10 @@ test("main cycle propagates configured env for GitHub client selection and routi
   }) as unknown as typeof fetch);
 
   try {
-    // Case 1: process.env has GITHUB_TOKEN and process routine credentials,
-    // while configured env omits GITHUB_TOKEN and provides distinct routine credentials.
-    // Cycle must use githubCli (Bun.spawn) and the configured routine credentials.
-    process.env.GITHUB_TOKEN = "proc-gh-token";
+    // Case 1: process.env omits GITHUB_TOKEN while configured env passes one.
+    // Cycle must preserve the original process.env.GITHUB_TOKEN mechanism (using githubCli)
+    // and still use the configured routine credentials.
+    delete process.env.GITHUB_TOKEN;
     process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_process_env";
     process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_process_env";
     process.exitCode = 0;
@@ -1147,6 +1158,7 @@ test("main cycle propagates configured env for GitHub client selection and routi
       q: qCli,
       repos: [repo],
       env: {
+        GITHUB_TOKEN: "ignored-cfg-gh-token",
         NIHONGO_RENSHUU_ROUTINE_ID: "trig_configured_cli",
         NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_configured_cli",
       },
@@ -1162,13 +1174,13 @@ test("main cycle propagates configured env for GitHub client selection and routi
       },
     ]);
 
-    // Case 2: process.env omits GITHUB_TOKEN and has process routine credentials,
-    // while configured env provides GITHUB_TOKEN and distinct routine credentials.
-    // Cycle must use GitHub REST API with the configured GITHUB_TOKEN and configured routine credentials.
+    // Case 2: process.env sets GITHUB_TOKEN while configured env passes a different token.
+    // Cycle must use GitHub REST API with process.env.GITHUB_TOKEN (never the env override)
+    // and use the configured routine credentials.
     spawnCalls.length = 0;
     githubFetchCalls.length = 0;
     routineFetchCalls.length = 0;
-    delete process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = "proc-gh-token";
     process.env.NIHONGO_RENSHUU_ROUTINE_ID = "trig_process_env";
     process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_process_env";
     process.exitCode = 0;
@@ -1178,7 +1190,7 @@ test("main cycle propagates configured env for GitHub client selection and routi
       q: qRest,
       repos: [repo],
       env: {
-        GITHUB_TOKEN: "cfg-gh-token",
+        GITHUB_TOKEN: "ignored-cfg-gh-token",
         NIHONGO_RENSHUU_ROUTINE_ID: "trig_configured_api",
         NIHONGO_RENSHUU_ROUTINE_TOKEN: "tok_configured_api",
       },
@@ -1187,7 +1199,7 @@ test("main cycle propagates configured env for GitHub client selection and routi
     expect(process.exitCode).toBe(0);
     expect(spawnCalls).toHaveLength(0);
     expect(githubFetchCalls.length).toBeGreaterThan(0);
-    expect(githubFetchCalls.every((c) => c.auth === "Bearer cfg-gh-token")).toBeTrue();
+    expect(githubFetchCalls.every((c) => c.auth === "Bearer proc-gh-token")).toBeTrue();
     expect(routineFetchCalls).toEqual([
       {
         url: "https://api.anthropic.com/v1/claude_code/routines/trig_configured_api/fire",
@@ -1209,19 +1221,23 @@ test("main cycle enforces configured SYNC_CONCURRENCY across multiple repositori
   const repos = Object.keys(targets) as Repo[];
   expect(repos.length).toBeGreaterThanOrEqual(4);
   const prevExitCode = process.exitCode;
+  process.env.GITHUB_TOKEN = "sync-test-gh";
 
   for (const configured of [2, 1]) {
     let inFlight = 0;
     let peakInFlight = 0;
     const queriedRepos: string[] = [];
+    const authHeaders: Array<string | null> = [];
     const pending: Array<() => void> = [];
 
     const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
       url: string | URL | Request,
+      init?: RequestInit,
     ) => {
       const href = String(url);
       if (href.includes("/pulls?state=open")) {
         queriedRepos.push(href);
+        authHeaders.push(new Headers(init?.headers).get("authorization"));
         inFlight++;
         if (inFlight > peakInFlight) peakInFlight = inFlight;
         await new Promise<void>((resolve) => {
@@ -1240,7 +1256,6 @@ test("main cycle enforces configured SYNC_CONCURRENCY across multiple repositori
         q,
         repos,
         env: {
-          GITHUB_TOKEN: "cfg-gh-token",
           SYNC_CONCURRENCY: String(configured),
         },
       });
@@ -1259,6 +1274,8 @@ test("main cycle enforces configured SYNC_CONCURRENCY across multiple repositori
       expect(process.exitCode).toBe(0);
       expect(queriedRepos).toHaveLength(repos.length);
       expect(peakInFlight).toBe(configured);
+      expect(authHeaders).toHaveLength(repos.length);
+      expect(authHeaders.every((h) => h === "Bearer sync-test-gh")).toBeTrue();
     } finally {
       fetchSpy.mockRestore();
       process.exitCode = prevExitCode ?? 0;

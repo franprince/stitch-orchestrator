@@ -167,10 +167,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
   );
   const getClient =
     options.client ??
-    ((r: Repo) =>
-      env.GITHUB_TOKEN
-        ? github(r, { timeoutMs, token: env.GITHUB_TOKEN })
-        : githubCli(r, timeoutMs));
+    ((r: Repo) => (process.env.GITHUB_TOKEN ? github(r, timeoutMs) : githubCli(r, timeoutMs)));
   const getCredentials = options.credentials ?? ((r: Repo) => defaultRoutine(r, env));
   const request = options.request ?? fetch;
   const getNow = options.now ?? Date.now;

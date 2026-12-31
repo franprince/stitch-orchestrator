@@ -11,19 +11,6 @@ import { reviewCommand, routineRead, selectionRead } from "./review/contract";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
 
-type GitHubOptions = {
-  timeoutMs?: number;
-  request?: typeof fetch;
-  token?: string;
-};
-
-type RepositoryOptions = {
-  timeoutMs?: number;
-  token?: string;
-  signal?: AbortSignal;
-  env?: Record<string, string | undefined>;
-};
-
 // Keep write authority at the GitHub boundary. The planner never selects
 // a reviewer or a project from a list of credentials.
 export function publicationAccess(
@@ -42,12 +29,11 @@ export function publicationAccess(
   };
 }
 
-export function github(repo: Repo, options?: GitHubOptions): API {
+export function github(repo: Repo, timeoutMs = 30000): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
-  return repository(repo, options?.request, false, {
-    timeoutMs: options?.timeoutMs,
-    token: options?.token,
-  });
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 1)
+    throw RangeError("Invalid timeout");
+  return repository(repo, undefined, false, undefined, process.env, timeoutMs);
 }
 
 // Manual conflict resolution never registers the orchestrator as a batch
@@ -193,8 +179,8 @@ let restToken: string | undefined;
 let retryAt = 0;
 const validators = new Map<string, { etag: string; json: string }>();
 
-export function githubRetryAt(token = process.env.GITHUB_TOKEN) {
-  return restToken === token && retryAt > Date.now() ? retryAt : 0;
+export function githubRetryAt() {
+  return restToken === process.env.GITHUB_TOKEN && retryAt > Date.now() ? retryAt : 0;
 }
 
 function observeQuota(res: Response) {
@@ -224,7 +210,7 @@ export function priorityActions(
   env: Record<string, string | undefined>,
 ) {
   if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
-  const api = repository(repo, request, true, { signal, env });
+  const api = repository(repo, request, true, signal, env);
   return {
     runs: (head: string) => {
       if (!/^[a-f0-9]{40}$/.test(head)) throw Error("Invalid head");
@@ -241,11 +227,12 @@ function repository(
   repo: Repo,
   request?: typeof fetch,
   cacheReads = false,
-  options: RepositoryOptions = {},
+  signal?: AbortSignal,
+  env: Record<string, string | undefined> = process.env,
+  timeoutMs = 30000,
 ): API {
-  const { timeoutMs = 30000, token: configuredToken, signal, env = process.env } = options;
   return async (path, method = "GET", body) => {
-    const token = configuredToken ?? env.GITHUB_TOKEN;
+    const token = env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
     if (restToken !== token) {
       restToken = token;

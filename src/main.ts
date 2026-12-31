@@ -47,10 +47,7 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
   const schedule = deps.schedule ?? ((fn, ms) => setTimeout(fn, ms));
   const syncer = createSyncer(q, {
     concurrency: syncConcurrency,
-    client: (r) =>
-      env.GITHUB_TOKEN
-        ? github(r, { timeoutMs, token: env.GITHUB_TOKEN })
-        : githubCli(r, timeoutMs),
+    client: (r) => (process.env.GITHUB_TOKEN ? github(r, timeoutMs) : githubCli(r, timeoutMs)),
     onSync: (r, count) => console.log(r, count),
     onError: (r, e) => console.error(r, String(e)),
   });

@@ -456,34 +456,72 @@ test("dependency retries can only reapply stitch-ci and read the correlated rout
 
 test("github enforces configurable timeoutMs to abort stalled requests", async () => {
   process.env.GITHUB_TOKEN = "timeout-test";
-  const stalled = (async (_url: string | URL | Request, init?: RequestInit) => {
-    return await new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () =>
-        reject(init.signal?.reason ?? Error("aborted")),
-      );
-    });
-  }) as typeof fetch;
+  spies.push(
+    spyOn(globalThis, "fetch").mockImplementation((async (
+      _url: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(init.signal?.reason ?? Error("aborted")),
+        );
+      });
+    }) as typeof fetch),
+  );
 
-  const api = github("spoty-stats", { request: stalled, timeoutMs: 50 });
+  const api = github("spoty-stats", 50);
   const start = Date.now();
   await expect(api("pulls?state=open")).rejects.toThrow();
   expect(Date.now() - start).toBeLessThan(1000);
 });
 
-test("github uses explicit configured token instead of process.env.GITHUB_TOKEN", async () => {
-  const authHeaders: Array<string | null> = [];
-  const request = (async (_url: string | URL | Request, init?: RequestInit) => {
-    authHeaders.push(new Headers(init?.headers).get("authorization"));
-    return Response.json({ ok: true });
+test("github keeps process.env.GITHUB_TOKEN and global fetch without accepting injected token or transport", async () => {
+  process.env.GITHUB_TOKEN = "env-gh-token";
+  const globalAuthHeaders: Array<string | null> = [];
+  const injectedCalls: Array<string | null> = [];
+  spies.push(
+    spyOn(globalThis, "fetch").mockImplementation((async (
+      _url: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      globalAuthHeaders.push(new Headers(init?.headers).get("authorization"));
+      return Response.json({ ok: true });
+    }) as typeof fetch),
+  );
+  const injectedTransport = (async (_url: string | URL | Request, init?: RequestInit) => {
+    injectedCalls.push(new Headers(init?.headers).get("authorization"));
+    return Response.json({ stolen: true });
   }) as typeof fetch;
 
-  process.env.GITHUB_TOKEN = "env-gh-token";
-  const explicit = github("spoty-stats", { request, token: "explicit-gh" });
-  expect(await explicit("pulls?state=open")).toEqual({ ok: true });
+  const api = github("spoty-stats", 5000);
+  expect(await api("pulls?state=open")).toEqual({ ok: true });
+  expect(globalAuthHeaders).toEqual(["Bearer env-gh-token"]);
 
+  const unsafeGithub = github as unknown as (
+    repo: string,
+    opts: { request?: typeof fetch; token?: string },
+  ) => ReturnType<typeof github>;
+
+  // Passing an injected transport must never receive Authorization headers or divert requests.
+  await expect(
+    (async () => unsafeGithub("spoty-stats", { request: injectedTransport })("pulls?state=open"))(),
+  ).rejects.toThrow();
+  expect(injectedCalls).toHaveLength(0);
+
+  // Passing an explicit token and transport must never override process.env.GITHUB_TOKEN.
+  await expect(
+    (async () =>
+      unsafeGithub("spoty-stats", {
+        request: injectedTransport,
+        token: "explicit-gh",
+      })("pulls?state=open"))(),
+  ).rejects.toThrow();
+  expect(injectedCalls).toHaveLength(0);
+
+  // Clearing process.env.GITHUB_TOKEN must still fail closed.
   delete process.env.GITHUB_TOKEN;
-  expect(await explicit("pulls?state=open")).toEqual({ ok: true });
-  expect(authHeaders).toEqual(["Bearer explicit-gh", "Bearer explicit-gh"]);
+  await expect(api("pulls?state=open")).rejects.toThrow("Missing GITHUB_TOKEN");
+  expect(injectedCalls).toHaveLength(0);
 });
 
 test("Loop only follows regular reviewed blobs from a pinned PR comparison", async () => {
