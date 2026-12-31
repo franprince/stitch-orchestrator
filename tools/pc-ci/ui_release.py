@@ -16,8 +16,8 @@ SHA = re.compile("[a-f0-9]{40}")
 DIGEST = re.compile("sha256:[a-f0-9]{64}")
 VISUAL = {"src/page.ts"} | {"src/ui/" + name for name in (
     "art.ts icons.ts panel.css batch-map.css loops.css processing.css "
-    "batch-map.js loops.js selector.js processing.js resolution.js conflicts.js "
-    "unblock.js panel.js inter.woff2 observatory.png"
+    "batch-map.js loops.js processing.js conflicts.js "
+    "panel.js inter.woff2 observatory.png"
 ).split()}
 EXTRA = {"README.md", "src/dashboard.test.ts", "src/dashboard-ui.test.ts"}
 BUILD = {"Dockerfile.ui", ".dockerignore", "deploy/dokploy-ui.yml", RELEASE,
