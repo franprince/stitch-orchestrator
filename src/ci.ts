@@ -368,19 +368,26 @@ async function retryableSourceRun(
 
 // Stitch branches normally skip CI. A real run on the pinned source can
 // predate this batch by hours, including before a change to the workflow.
-export async function sourceCI(
+export async function sourceCheck(
   api: API,
   repo: Repo,
   { pr, head_sha }: Item,
   branch: string,
   previous?: PreviousPC,
-): Promise<SourceFailure | "waiting" | undefined> {
+): Promise<{ failure: SourceFailure | "waiting" | undefined; pendingCI: boolean }> {
+  const clear = { failure: undefined, pendingCI: false };
+  const blocked = { failure: "waiting" as const, pendingCI: false };
   const run = await latestRun({ repo, pr, sha: head_sha, branch }, api);
-  if (!run) return;
-  if (run === "blocked") return "waiting";
-  if (await retryableSourceRun(api, repo, pr, run, previous)) return;
-  if (run.status !== "completed") return "waiting";
-  if (run.conclusion === "success" || run.conclusion === "skipped") return;
+  if (!run) return clear;
+  if (run === "blocked") return blocked;
+  if (await retryableSourceRun(api, repo, pr, run, previous)) return clear;
+  if (run.status !== "completed") {
+    return {
+      failure: "waiting",
+      pendingCI: ["queued", "in_progress", "pending", "waiting", "requested"].includes(run.status),
+    };
+  }
+  if (run.conclusion === "success" || run.conclusion === "skipped") return clear;
   const attempt = run.run_attempt ?? 1;
   if (
     run.conclusion !== "failure" ||
@@ -389,8 +396,12 @@ export async function sourceCI(
     !Number.isSafeInteger(attempt) ||
     attempt < 1
   )
-    return "waiting";
-  return { pr, head_sha, run_id: run.id, run_attempt: attempt };
+    return blocked;
+  return { failure: { pr, head_sha, run_id: run.id, run_attempt: attempt }, pendingCI: false };
+}
+
+export async function sourceCI(...args: Parameters<typeof sourceCheck>) {
+  return (await sourceCheck(...args)).failure;
 }
 
 // A skipped run for this same SHA is normal before the worker requests CI.

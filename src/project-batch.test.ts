@@ -6,6 +6,7 @@ import { confirmChecks, pendingChecks } from "./loop-checks";
 import { managedWorkflow } from "./managed-ci";
 import { claimGroup, declineThermal, releaseGroup, requests } from "./pc-queue";
 import { type Approved, combinedTree, compatible, ProjectBatch } from "./project-batch";
+import { recordSourceCheck } from "./project-evidence";
 import { occupiedSlots, projectUsage, reserveProject } from "./project-planner";
 import { publishSelection } from "./project-publication";
 import { removeProjects } from "./project-registry";
@@ -346,7 +347,7 @@ test("a large first candidate cannot displace two compatible smaller PRs", () =>
   expect(compatible([big, ...s.offers], 4)).toEqual(s.offers);
 });
 
-test("an individual billing wait does not block an independent group or authorize a second individual job", async () => {
+test("an individual billing wait must yield before an independent group can start", async () => {
   const s = fixture();
   s.heads.set(10, sha(10));
   const waiting = s.boot();
@@ -355,7 +356,10 @@ test("an individual billing wait does not block an independent group or authoriz
   expect(s.boot().solo(10, sha(10))).toBeTrue();
   await s.tick(1);
   expect(s.calls).toEqual([]);
-  expect(s.boot().priority(8, sha(8))).toBeTrue();
+  expect(s.boot().priority(8, sha(8))).toBeFalse();
+  await s.tick();
+  expect(s.calls).toEqual([]);
+  s.boot().releasePassive(10, sha(10));
   await s.tick();
   expect(s.calls).toEqual(["POST git/trees", "POST git/commits", "POST git/refs", "POST pulls"]);
   expect(s.boot().solo(10, sha(10))).toBeFalse();
@@ -363,7 +367,7 @@ test("an individual billing wait does not block an independent group or authoriz
   s.config.job = "success";
   await s.tick();
   expect(s.calls.at(-1)).toBe("PUT pulls/20/merge");
-  expect(s.boot().solo(10, sha(10))).toBeTrue();
+  expect(s.boot().solo(10, sha(10))).toBeFalse();
 });
 
 test("live PC queue survives restarts past one hour, without extending a running job", async () => {
@@ -848,8 +852,11 @@ test("an unrelated failed combination cannot push an existing individual PR behi
   s.config.changed = true;
   await s.tick();
   expect(s.boot().solo(10, sha(10))).toBeTrue();
+  expect(s.calls).toEqual([]);
   s.heads.delete(10);
   await s.tick(0);
+  expect(s.boot().solo(8, sha(8))).toBeFalse();
+  await s.tick();
   expect(s.boot().solo(8, sha(8))).toBeTrue();
 });
 
@@ -1086,4 +1093,130 @@ test("only a matching VM release signals the worker to refill a turn", async () 
   expect(releaseGroup(db, token)).toBeTrue();
   expect(releaseGroup(db, token)).toBeFalse();
   expect(completed()).toBe(1);
+});
+
+test("the entire selection must pass review before combined CI and a confirmed merge release the next PR", async () => {
+  const s = fixture();
+  const metadata =
+    (n: number): API =>
+    async (path) => {
+      if (path === "pulls/" + n)
+        return {
+          state: "open",
+          number: n,
+          labels: [],
+          head: { sha: sha(n), ref: "stitch/source-" + n, repo: origin },
+          base: { ref: "develop", sha: s.config.base },
+          changed_files: 1,
+          additions: 5,
+          deletions: 5,
+        };
+      if (path === "pulls/" + n + "/files?per_page=100")
+        return [
+          {
+            filename: "src/" + n + ".ts",
+            status: "modified",
+            patch: "@@ -1 +1 @@\n-x\n+y",
+            additions: 1,
+            deletions: 1,
+          },
+        ];
+      throw Error("unexpected preflight");
+    };
+  const candidates = [8, 9].map((pr) => ({ pr, sha: sha(pr) }));
+  const client = (_: string, n: number) => metadata(n);
+  const interrupted = fixture();
+  await interrupted.boot().select(candidates, client, true);
+  interrupted.boot().leaveTurn(9);
+  const remaining = interrupted.boot();
+  remaining.offer(interrupted.offers[0]);
+  const admitted: number[] = [];
+  await remaining.advance(interrupted.heads, undefined, false, (items) => {
+    admitted.push(...items.map(({ item }) => item.pr));
+  });
+  expect(admitted).toEqual([]);
+  expect(interrupted.boot().turnPRs).toEqual([]);
+
+  await s.boot().select(candidates, client, true);
+  expect(s.boot().turnPRs).toEqual([8, 9]);
+  await s.tick(1, 301000);
+  expect(s.calls).toEqual([]);
+  expect(s.boot().mustWait(10)).toBeTrue();
+  await s.tick(2, 301001);
+  expect(s.calls.at(-1)).toBe("POST pulls");
+  await s.tick(2, 301002);
+  expect(s.boot().mustWait(10)).toBeTrue();
+  expect(await s.boot().select([{ pr: 10, sha: sha(10) }], client, false)).toBe("stale");
+  s.config.job = "success";
+  await s.tick(2, 301003);
+  expect(s.calls.at(-1)).toBe("PUT pulls/20/merge");
+  expect(s.boot().turnPRs).toEqual([]);
+  s.config.base = sha(100);
+  expect(await s.boot().select([{ pr: 10, sha: sha(10) }], client, false)).toBe("selected");
+  expect(s.boot().turnPRs).toEqual([10]);
+});
+
+test("PR435 a split batch keeps the first individual while its CI is running", async () => {
+  const s = fixture();
+  await s.tick();
+  await s.tick();
+  s.config.job = "failure";
+  await s.tick();
+  const group = s.boot(2);
+  group.refreshTurn(s.heads, new Set());
+  expect(group.solo(8, sha(8))).toBeTrue();
+  expect(await group.select([{ pr: 8, sha: sha(8) }], () => s.api, false)).toBe("selected");
+  group.setPending(8, sha(8), "checking", true);
+  await group.advance(s.heads);
+  const after = s.boot(46 * 60_000);
+  after.refreshTurn(s.heads, new Set());
+  expect(after.mustWait(9)).toBeTrue();
+});
+
+test("each abandoned operation gets a reconciliation pass then stops holding the batch", () => {
+  const hour = 3600000;
+  for (const op of ["reviewing", "checking", "merging", "sourceCI"] as const) {
+    const s = fixture();
+    s.boot();
+    const turn = [8, 9].map((pr) => ({ pr, sha: sha(pr), since: 1 }));
+    s.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+      repo,
+      "w",
+      JSON.stringify({ turn }),
+    ]);
+    s.boot(2).setPending(8, sha(8), op, true);
+    const poll = (now: number) => {
+      const group = s.boot(now);
+      group.refreshTurn(s.heads, new Set());
+      return group;
+    };
+    const restart = poll(hour + 2);
+    expect(restart.mustWait(10)).toBeTrue();
+    if (op === "merging") restart.setPending(8, sha(8), op, true, 2);
+    expect(poll(hour + 3).turnPRs).toEqual([]);
+  }
+});
+
+test("reobserving source CI after a restart protects its peers without renewing a stale review", () => {
+  const s = fixture();
+  registeredProject(s.db, repo, "w", false);
+  s.boot();
+  const now = Date.now();
+  const turn = [8, 9].map((pr) => ({
+    pr,
+    sha: sha(pr),
+    since: now - 3_600_000,
+    ...(pr === 8 ? { reviewing: true, sourceCI: true } : {}),
+  }));
+  s.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ turn })]);
+  const poll = (now: number) => {
+    const group = s.boot(now);
+    group.refreshTurn(s.heads, new Set());
+    return group.turnPRs;
+  };
+  expect(poll(now + 1)).toEqual([8, 9]);
+  recordSourceCheck(s.db, repo, 8, sha(8), true);
+  expect(poll(now + 2)).toEqual([8, 9]);
+  recordSourceCheck(s.db, repo, 8, sha(8), false);
+  expect(poll(now + 3)).toEqual([]);
 });

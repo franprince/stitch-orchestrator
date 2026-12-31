@@ -33,7 +33,7 @@ Fingerprint new error-level import restrictions at the beginning of a test file.
 
 ## Keep independent reviews moving during CI
 
-Lower repeat scheduling priority for unselected review receipts checked within the previous three minutes. Continue to verify the exact session and revision on every result. Preserve a selected individual only while the task responds to a confirmed recent completion message for that head. Confirm with saturated rotation, stale input and restart tests.
+During CI, follow the [project selection](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time). Keep new reviews for other PRs queued, collect existing replies for their exact session and revision, and let other projects advance. Preserve a selected individual only while the task responds to a confirmed recent completion message for that head. Confirm with saturated rotation, stale input and restart tests.
 
 ## Per-project runner override
 
@@ -61,7 +61,7 @@ Use the registry to select CI candidates and preserve verified workflow and runn
 
 ## Group selection after an interruption
 
-Start the collection clock at the first verified compatible offer. Keep it across an interrupted pass and expire it on an available pass without a matching source. Use the same readiness predicate in the review loop and the group selector. Verify exact inputs, stale clocks, overlapping repairs, individual billing, other workspaces and preference for compatible groups.
+Start the five-minute collection window before review when a lone new candidate can have a partner. Retain elapsed time across interruptions. If the available peers are incompatible, select the first PR alone without waiting. Use the same readiness predicate in the review loop and the group selector. Verify exact inputs, stale clocks, overlapping repairs, individual billing, other workspaces and preference for compatible groups.
 
 ## Independent PR review and evidence renewal
 

@@ -30,6 +30,13 @@ import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { hasIndividualTurn } from "./project-batch";
 import {
+  liveSelection,
+  queueReason,
+  selectionAdvancing,
+  selectionAllows,
+  selectionIdle,
+} from "./project-evidence";
+import {
   clearIndependentReviews,
   dispatched,
   recordTasks,
@@ -427,7 +434,8 @@ export class Loops {
     if (!this.cycle || !this.repos.includes(repo)) return true;
     const snap = this.boards.get(repo);
     if (!snap || snap.error || !recentSync(snap.at, Date.now())) return false;
-    if (!snap.board.tasks.some((t) => linksPR(t, num))) return true;
+    if (!snap.board.tasks.some((t) => linksPR(t, num)))
+      return selectionAllows(liveSelection(this.db, repo), num, sha);
     const project = this.loopPRs(repo);
     return (
       !!project &&
@@ -447,8 +455,10 @@ export class Loops {
     this.cycle.recheck(repo, num, sha);
     return true;
   }
-  pendingReview(repo: string, num: number, sha: string) {
+  pendingReview(repo: string, num: number, sha: string, selected = liveSelection(this.db, repo)) {
     const board = this.boards.get(repo)?.board;
+    if (selected.length && !selected.some((m) => m.pr === num))
+      return { queued: true, reason: queueReason(selected) };
     if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
     if (!this.routineEnabled(repo)) return "api" as const;
     const task = board.tasks.find((t) => linksPR(t, num));
@@ -475,6 +485,14 @@ export class Loops {
         .filter((r) => this.cycle!.admitted(this.boards.get(repo)!.board, repo, r.num, r.sha))
         .map((r) => r.num),
     );
+  }
+
+  // An outdated branch can be updated before its review. This is not an
+  // admission, so it must never be used to review or merge.
+  synchronizing(repo: string, num: number, sha: string, now = Date.now()) {
+    if (!this.cycle?.synchronizing(repo, num, sha)) return false;
+    const project = this.loopPRs(repo, now);
+    return !!project && !project.wait && project.linked.has(num);
   }
 
   private modes() {
@@ -1377,6 +1395,25 @@ export class Loops {
     if (this.boards.get(repo) === snapshot) snapshot.error = "No se pudo verificar la solución.";
   }
 
+  // Other workers honor a saved selection only while Loop can still finish it.
+  // A Stitch backoff is temporary and proves nothing about the project.
+  trackSelections(now = Date.now(), repos = this.repos) {
+    if (this.retryAt(now)) return;
+    for (const repo of repos) {
+      const snapshot = this.boards.get(repo);
+      if (
+        snapshot &&
+        !snapshot.error &&
+        recentSync(snapshot.at, now) &&
+        this.canAutomate(repo) &&
+        !this.stopped(repo) &&
+        this.automation?.ready?.(repo) !== false
+      )
+        selectionAdvancing(this.db, repo);
+      else selectionIdle(this.db, repo, now);
+    }
+  }
+
   private async run() {
     if (this.retryAt()) return;
     // Isolate this poll from the worker's CI and release timers.
@@ -1386,7 +1423,10 @@ export class Loops {
       await mapWithConcurrency(
         [...this.repos],
         cap,
-        (repo) => this.sync(repo),
+        async (repo) => {
+          await this.sync(repo);
+          if (this.repos.includes(repo)) this.trackSelections(Date.now(), [repo]);
+        },
         () => Boolean(this.retryAt()),
       );
     } finally {

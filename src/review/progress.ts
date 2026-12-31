@@ -129,7 +129,9 @@ export function protectedReview(row: Pull, reviewWait?: Processing): Processing 
     };
   if (row.reviewAction?.status === "sent" || row.codexReview === "RUNNING")
     return { status: "active", reason: "Esperando la revisión de Codex para este commit." };
-  return eligible("El worker pedirá la revisión de Codex antes de integrar en develop.");
+  return eligible(
+    "El worker pedirá una revisión de Codex o verificará si sigue vigente la anterior tras actualizar la rama con develop.",
+  );
 }
 export function scopeBlock(row: Pull) {
   if (row.eligibility?.status === "excluded") {

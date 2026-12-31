@@ -3683,6 +3683,13 @@ function confirmMerge(r) {
         }
         const { result, commit, retryAt } = res.data;
         if (result !== "merged") {
+          if (result === "turn_busy") {
+            const message =
+              res.data.reason + " No se envió el merge. Actualizá el panel al terminar el turno.";
+            mutation.setStale(message);
+            notifyDetached(message);
+            return;
+          }
           if (result === "rate_limited") {
             syncGithubRetryAt(retryAt);
             const message = githubRateLimitMessage(retryAt, "No se envió el merge.");
