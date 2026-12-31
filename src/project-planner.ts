@@ -6,6 +6,7 @@ import {
   dependencyCutoff,
   runningBotReview,
   runningRoutine,
+  uncertainWriteMs,
 } from "./project-evidence";
 import { verifiedProjects } from "./project-registry";
 import { feedbackField, reviewMessages } from "./review/contract";
@@ -191,12 +192,12 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
         ? db
             .query<
               { num: number; running: number },
-              [string, number]
+              [string, number, number]
             >(`SELECT m.num,json_extract(data,'$.${feedbackField}')='RUNNING' running
         FROM metrics m LEFT JOIN orchestrator_reviews o ON o.num=m.num AND o.sha=json_extract(data,'$.sha')
         WHERE m.repo=? AND json_extract(data,'$.state')='OPEN' AND (json_extract(data,'$.${feedbackField}')='RUNNING'
-        OR (json_extract(data,'$.${feedbackField}') IS NULL AND o.requested>?)) ORDER BY running DESC LIMIT 1`)
-            .get(repo, now - 3600000)
+        OR (json_extract(data,'$.${feedbackField}') IS NULL AND o.requested>CASE WHEN o.comment_id IS NULL THEN ? ELSE ? END)) ORDER BY running DESC LIMIT 1`)
+            .get(repo, now - uncertainWriteMs, now - 3600000)
         : null;
     if (review?.running) {
       add(reviewMessages.feedbackTitle, review.num);

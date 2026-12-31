@@ -21,8 +21,9 @@ import { LoopReview } from "./loop-review";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
-import { savePRBlock } from "./pr-blocks";
+import { prBlocks, savePRBlock } from "./pr-blocks";
 import { ProjectBatch } from "./project-batch";
+import { batchState } from "./project-evidence";
 import { occupiedSlots, projectUsage, recordTasks } from "./project-planner";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
@@ -6239,7 +6240,7 @@ test("a completed task still occupies batch space while its PR is open", async (
   expect(s.events).toContain("start");
 });
 
-test("Bookmark Save rotates pending and approved visits behind selected members when the queue is saturated", async () => {
+test("Bookmark Save finishes its selected PR, then collects no more sources than fit in one batch", async () => {
   const s = parallelFixture(7);
   const project = "bookmark-save",
     effects = new LoopEffects(s.db);
@@ -6274,6 +6275,7 @@ test("Bookmark Save rotates pending and approved visits behind selected members 
   const cycle = new LoopCycle(s.db, {
     ...s.cycle,
     writer: undefined,
+    batchSize: () => 3,
     env: {
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
@@ -6292,7 +6294,7 @@ test("Bookmark Save rotates pending and approved visits behind selected members 
     return { action: "hold", note: "waiting", pending: true };
   };
   const rows = new Metrics(s.db).rowsForRepos([repo]).map((r) => ({ ...r, repo: project }));
-  const next = async () => {
+  const next = async (expected: number) => {
     seen.length = 0;
     let claims = 0;
     await cycle.advance({
@@ -6304,11 +6306,16 @@ test("Bookmark Save rotates pending and approved visits behind selected members 
       claimReview: () => ++claims <= 4,
       current: () => true,
     });
-    expect(claims).toBe(4);
+    expect(claims).toBe(expected);
     return [...seen];
   };
-  expect(await next()).toEqual([8, 9, 10, 11]);
-  expect(await next()).toEqual([8, 9, 12, 13]);
+  expect(await next(1)).toEqual([8]);
+  expect(await next(1)).toEqual([8]);
+  rows.find((r) => r.num === 8)!.state = "CLOSED";
+  s.board.tasks = s.board.tasks.filter((t) => t.pr !== 8);
+  // Identical heads cannot be batched. A pending review keeps the choice fixed.
+  expect(await next(1)).toEqual([9]);
+  expect(await next(1)).toEqual([9]);
   expect(s.fired).toEqual([]);
   expect(s.messages).toEqual([]);
 });
@@ -6474,7 +6481,11 @@ test("a selected stale Bookmark merge can only request a pinned update on verifi
   }
 });
 
-function bookmarkCodexRotation(project = "bookmark-save") {
+function bookmarkCodexRotation(
+  project = "bookmark-save",
+  batchSize = 4,
+  inventory?: (n: number) => string,
+) {
   const s = parallelFixture(10);
   registeredProject(s.db, project, s.board.workspace);
   const effects = new LoopEffects(s.db);
@@ -6504,12 +6515,25 @@ function bookmarkCodexRotation(project = "bookmark-save") {
   const cycle = new LoopCycle(s.db, {
     ...s.cycle,
     writer: undefined,
-    batchSize: () => 4,
+    batchSize: () => batchSize,
     env: {
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
       BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN: "token",
     },
-    client: () => async (path) => {
+    client: (_r, n, sha) => async (path) => {
+      if (inventory && path === "pulls/" + n)
+        return {
+          ...s.pr,
+          number: n,
+          head: {
+            ...s.pr.head,
+            sha,
+            ref: "stitch/task-" + n,
+            repo: { full_name: "franprince/" + project },
+          },
+        };
+      if (inventory && path === "pulls/" + n + "/files?per_page=100")
+        return [{ ...s.files[0], filename: inventory(n) }];
       throw Error("unexpected pending ref lookup " + path);
     },
   });
@@ -6645,7 +6669,7 @@ test("a freshly reviewed individual keeps its handoff ahead of a different repai
       return { action: "hold", note: "pending" };
     };
     const approved = mode === "ready" || mode === "billing";
-    await tick(approved ? 1 : 2);
+    await tick(approved || mode === "expired" ? 1 : 2);
     expect(s.messages, mode).toHaveLength(approved ? 0 : 1);
     expect(
       new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true).solo(8, head),
@@ -6719,7 +6743,8 @@ test("an unrelated repair cannot discard a ready single source or verified indiv
         });
       return { action: "hold", note: "pending" };
     };
-    const ready = mode === "ready" || mode === "billing";
+    // The compatible set was closed before review. No repair can join it.
+    const ready = mode !== "missing";
     await tick(ready ? 1 : 2);
     expect(s.messages, mode).toHaveLength(ready ? 0 : 1);
     const after = new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true);
@@ -6730,8 +6755,19 @@ test("an unrelated repair cannot discard a ready single source or verified indiv
 });
 
 test("a compatible group reaches selection before an unrelated repair can take the turn", async () => {
-  for (const mode of ["ready", "changed", "overlap", "missing", "reserved"]) {
-    const { s, effects, insert, tick, rows, review } = bookmarkCodexRotation();
+  const scenarios = [
+    { mode: "ready", claims: 4, expected: [8, 9, 11, 12] },
+    { mode: "changed", claims: 3, expected: [8, 9] },
+    { mode: "overlap", claims: 1, expected: [8] },
+    { mode: "missing", claims: 4, expected: [8, 11, 12] },
+    { mode: "reserved", claims: 1, expected: [9] },
+  ];
+  for (const { mode, claims, expected } of scenarios) {
+    const { s, effects, insert, tick, rows, review } = bookmarkCodexRotation(
+      "bookmark-save",
+      4,
+      (n) => "src/" + (mode === "overlap" ? 8 : n) + ".ts",
+    );
     const sha = (n: number) => n.toString(16).padStart(40, "0");
     for (const row of rows) row.sha = sha(row.num);
     insert(8, "approve", sha(8));
@@ -6774,12 +6810,15 @@ test("a compatible group reaches selection before an unrelated repair can take t
       };
       return { action: "hold", note: t.title };
     };
-    await tick(mode === "ready" ? 4 : 3);
-    expect(selected, mode).toEqual(
-      mode === "ready" ? [8, 9, 11, 12] : mode === "changed" ? [8, 9] : [],
-    );
+    await tick(claims);
+    expect(selected, mode).toEqual(expected);
     expect(s.messages, mode).toHaveLength(selected.length ? 0 : 1);
     if (mode === "ready") {
+      // The repair waits until the selected batch leaves the queue.
+      await tick(4);
+      expect(s.messages).toHaveLength(0);
+      for (const row of rows) if (selected.includes(row.num)) row.state = "CLOSED";
+      s.board.tasks = s.board.tasks.filter((t) => !selected.includes(t.pr!));
       await tick(1);
       expect(s.messages).toHaveLength(1);
     }
@@ -6835,6 +6874,7 @@ test("Bookmark Save checks only the fixed group until its combined CI releases t
   expect(await tick(2)).toEqual([16, 17]);
   expect(await tick(2)).toEqual([16, 17]);
   s.db.run("DELETE FROM project_batch_state WHERE workspace='w'");
+  s.board.readOnly = false;
   expect((await tick()).slice(0, 2)).toEqual([12, 13]);
   expect(s.fired).toEqual([]);
   expect(s.messages).toEqual([]);
@@ -7090,22 +7130,32 @@ async function importProject(db: Queue["db"], name: string, workspace: string) {
   return apps;
 }
 
-test("an approved source waits for the same batch selection window before worker admission", async () => {
+test("the batch collection window runs before review and survives restart", async () => {
   const s = reviewFixture();
   await importProject(s.db, repo, s.board.workspace);
   s.cycle.writer = (r) => r === repo;
   s.cycle.batchSize = () => 4;
   await s.loops.tick();
-  s.sign("verified");
+  expect(s.events).toEqual([]);
   const waiting = s.boot();
   await waiting.tick();
+  expect(s.events).toEqual([]);
   expect(waiting.allowsReview(repo, 8, head, base)).toBeFalse();
   expect(s.pr.merged).toBeFalse();
-  s.cycle.batchSize = () => 1;
+  s.db.run("UPDATE project_batch_state SET data=json_set(data,'$.waiting.since',?)", [
+    Date.now() - 301000,
+  ]);
+  await waiting.tick();
+  expect(s.events).toHaveLength(1);
+  s.sign("verified");
   const selected = s.boot();
   await selected.tick();
   expect(selected.allowsReview(repo, 8, head, base)).toBeTrue();
   expect(selected.allowsReview(repo, 8, head, "c".repeat(40))).toBeFalse();
+  expect(selected.allowsReview(repo, 9, head, base)).toBeFalse();
+  // Losing the selection invalidates the handoff, even with a fresh approval.
+  s.db.run("UPDATE project_batch_state SET data='{}' WHERE repo=?", [repo]);
+  expect(selected.allowsReview(repo, 8, head, base)).toBeFalse();
   expect(s.events).toHaveLength(1);
 });
 
@@ -7162,7 +7212,7 @@ test("oldest open PRs get the first pass, then untouched sources advance through
   }
 });
 
-test("a passive individual yields to the next approved PR in the same turn", async () => {
+test("a passive individual yields to the next approved PR, while a quota wait keeps its turn", async () => {
   for (const queued of [true, false]) {
     const { s, project, review, effects, tick } = bookmarkCodexRotation();
     const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
@@ -7174,11 +7224,11 @@ test("a passive individual yields to the next approved PR in the same turn", asy
       if (t.pr === 9) group!.individual(9, head);
       return { action: "hold", note: "Esperando evidencia.", queued: t.pr === 8 && queued };
     };
-    await tick(2);
-    expect(visited).toEqual([8, 9]);
+    await tick(queued ? 1 : 2);
+    expect(visited).toEqual(queued ? [8] : [8, 9]);
     const next = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
-    expect(next.solo(8, head)).toBeFalse();
-    expect(next.solo(9, head)).toBeTrue();
+    expect(next.solo(8, head)).toBe(queued);
+    expect(next.solo(9, head)).toBe(!queued);
   }
 });
 test("the open PR limit defers automatic task creation and resumes after the backlog drains", async () => {
@@ -7382,7 +7432,7 @@ test("a verified solo handoff reaches the writer before unrelated inspections", 
   expect(s.db.query("SELECT key FROM loop_approvals").values()).toEqual([[project + "/9/" + head]]);
 });
 
-test("an accepted write waits for its poll without inspecting the same revision or dropping the selection", async () => {
+test("an accepted write waits for its poll without reviewing another PR or dropping the selection", async () => {
   const { s, effects, project, rows, tick, insert } = bookmarkCodexRotation();
   for (const row of rows) row.createdAt = "2026-12-12T00:00:00Z";
   const boot = () => new ProjectBatch(s.db, effects, project, "w", 1, () => true);
@@ -7397,7 +7447,7 @@ test("an accepted write waits for its poll without inspecting the same revision 
     retainTurn: true,
   };
   savePRBlock(s.db, project, 8, head, block, Date.now());
-  expect(await tick()).toEqual([9, 10, 11, 12]);
+  expect(await tick(0)).toEqual([]);
   expect(boot().solo(8, head)).toBeTrue();
   savePRBlock(s.db, project, 8, head, { ...block, retryAt: Date.now() - 1 }, Date.now());
   expect((await tick())[0]).toBe(8);
@@ -7568,7 +7618,7 @@ test("a superseded unclaimed PC review is reconsidered immediately without repla
   expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
 });
 
-test("a new finishing review delays a repair for one pass only and leaves approved siblings eligible", async () => {
+test("a recorded PC offer holds the project until it finishes or yields", async () => {
   for (const mode of ["renew", "updated", "passive", "existing"]) {
     const { s, rows, tick, insert, effects, project, review } = bookmarkCodexRotation();
     for (const row of rows) {
@@ -7615,13 +7665,16 @@ test("a new finishing review delays a repair for one pass only and leaves approv
       }
       return { action: "hold", queued: t.pr === 8, note: "waiting" };
     };
-    const fresh = mode === "renew" || mode === "updated";
-    await tick(fresh ? 2 : 3);
-    expect(visited, mode).toEqual(fresh ? [8, 9] : [8, 9, 10]);
-    expect(s.messages, mode).toHaveLength(fresh ? 0 : 1);
+    // An individual already selected finishes before any sibling or repair.
+    const selected = mode === "updated" || mode === "existing";
+    const fresh = mode === "renew";
+    await tick(selected || fresh ? 1 : 3);
+    expect(visited, mode).toEqual(selected || fresh ? [8] : [8, 9, 10]);
+    expect(s.messages, mode).toHaveLength(mode === "passive" ? 1 : 0);
     if (fresh) {
       await tick(1);
-      expect(s.messages, mode).toHaveLength(1);
+      expect(visited).toEqual([8, 8]);
+      expect(s.messages).toHaveLength(0);
     }
   }
 });
@@ -7731,5 +7784,634 @@ test("only a completed review without a verdict yields its individual turn witho
     expect(s.pr.merged).toBeFalse();
     expect(s.events).toEqual([]);
     expect(await s.take()).toBeNull();
+  }
+});
+
+test("a finished GitHub review stops protecting an unclaimed PC offer from expiry", async () => {
+  const s = await independentFixture();
+  s.board.tasks.pop();
+  const effects = new LoopEffects(s.db);
+  const boot = (now = Date.now()) =>
+    new ProjectBatch(
+      s.db,
+      effects,
+      repo,
+      s.board.workspace,
+      1,
+      () => true,
+      undefined,
+      undefined,
+      now,
+    );
+  const client = s.cycle.client!(repo, 8, head);
+  let running = true;
+  s.cycle.client = () => async (path, method, data) => {
+    if (path !== "issues/8/comments?per_page=100") return client(path, method, data);
+    const code_review = {
+      commit_sha: head,
+      status: running ? "running" : "completed",
+      has_any_findings: false,
+      has_unresolved_findings: false,
+    };
+    return [
+      {
+        id: 1,
+        user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+        body:
+          "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+          JSON.stringify({ code_review }) +
+          " -->",
+      },
+    ];
+  };
+  const afterLimit = () => {
+    const batch = boot(Date.now() + 46 * 60000);
+    batch.refreshTurn(
+      new Map([
+        [8, head],
+        [9, head],
+      ]),
+      new Set(),
+    );
+    return batch.mustWait(9);
+  };
+  await s.boot().tick();
+  expect(afterLimit()).toBeTrue();
+  running = false;
+  await s.boot().tick();
+  expect(effects.codexState(repo, 8, head)).toBe("codex-queued");
+  expect(afterLimit()).toBeFalse();
+});
+
+test("a project finishes one PR before reviewing the next across new commits and manual holds", async () => {
+  for (const project of [ownRepo, "bookmark-save", "new-import"]) {
+    const s = bookmarkCodexRotation(project, 1);
+    for (const row of s.rows) row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+    const visited: number[] = [];
+    let state: object = { pending: true };
+    s.review.inspect = async (_repo, _board, t) => {
+      visited.push(t.pr!);
+      return { action: "hold", note: "Reviewing", ...(t.pr === 9 ? {} : state) };
+    };
+    const pass = async (expected: number[]) => {
+      visited.length = 0;
+      await s.tick(expected.length);
+      expect(visited, project).toEqual(expected);
+    };
+    await pass([8]);
+    // A sync changes the head. The PR keeps its turn.
+    s.rows.find((r) => r.num === 8)!.sha = "9".repeat(40);
+    state = { retainTurn: true };
+    await pass([8]);
+    expect(s.s.board.tasks.find((t) => t.pr === 10)?.progress).toContain("#8");
+    // Merged. The next one has nothing to do, so the one after it takes the turn.
+    s.rows.find((r) => r.num === 8)!.state = "MERGED";
+    s.s.board.tasks = s.s.board.tasks.filter((t) => t.pr !== 8);
+    await pass([9, 10]);
+    await pass([10]);
+    // A manual hold or 45 minutes without progress releases the project.
+    savePRBlock(s.s.db, project, 10, head, { reason: "Manual", manual: true }, Date.now());
+    await pass([11]);
+    s.s.db.run("UPDATE project_batch_state SET data=json_set(data,'$.turn[0].since',?)", [
+      Date.now() - 46 * 60000,
+    ]);
+    await pass([12]);
+  }
+});
+
+test("an outdated protected PR asks for a sync before spending a review", async () => {
+  for (const mode of ["stale", "current", "finding", "other project"]) {
+    const s = reviewFixture();
+    const review = new LoopReview(s.db, new LoopEffects(s.db), s.cycle);
+    const row = JSON.parse(
+      s.db.query<{ data: string }, []>("SELECT data FROM metrics WHERE num=8").get()!.data,
+    );
+    if (mode === "finding") row.codexReview = "FINDINGS";
+    const client = s.cycle.client!;
+    const old = "c".repeat(40);
+    s.cycle.client = (r, n, h) => async (path, method, data) => {
+      if (path === "compare/" + old + "..." + base + "?per_page=1")
+        return {
+          base_commit: { sha: old },
+          merge_base_commit: { sha: old },
+          status: "ahead",
+          behind_by: 0,
+          ahead_by: 1,
+          files: [],
+        };
+      const value = await client(r, n, h)(path, method, data);
+      return path === "pulls/8" && mode !== "current"
+        ? { ...value, base: { ...value.base, sha: old } }
+        : value;
+    };
+    const result = await review.inspect(
+      repo,
+      s.board,
+      s.task,
+      row,
+      false,
+      () => true,
+      async () => true,
+      {
+        claimRefresh: () => true,
+        access: {
+          protectedPR: mode !== "other project",
+          externalWriter: false,
+          handoff: true,
+          combine: false,
+          synchronize: false,
+        },
+      },
+    );
+    expect(result.synchronize, mode).toBe(mode === "stale" ? true : undefined);
+    if (mode === "stale") {
+      expect(result).toMatchObject({ action: "hold", retainTurn: true });
+      expect(s.body()).toBeUndefined();
+    } else expect(s.body(), mode).toBeDefined();
+  }
+});
+
+test("an expired individual selection gives the next PR a turn before renewing", async () => {
+  const { s, project, effects, rows, tick, review } = bookmarkCodexRotation("bookmark-save", 1);
+  for (const row of rows) row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
+  const group = new ProjectBatch(
+    s.db,
+    effects,
+    project,
+    "w",
+    1,
+    () => true,
+    undefined,
+    undefined,
+    Date.now() - 46 * 60000,
+  );
+  group.individual(8, head);
+  await group.advance(new Map([[8, head]]));
+  const seen: number[] = [];
+  review.inspect = async (_r, _b, t) => {
+    seen.push(t.pr!);
+    return { action: "hold", note: "Waiting", retainTurn: true };
+  };
+  await tick(1);
+  expect(seen).toEqual([9]);
+});
+
+test("PC pickup respects an individual selection made after a different PR was offered", async () => {
+  const s = await independentFixture(1);
+  s.board.tasks.pop();
+  await s.loops.tick();
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  // A second source wins selection before the PC comes online.
+  const group = new ProjectBatch(s.db, new LoopEffects(s.db), repo, "w", 2, () => true);
+  const otherHead = "f".repeat(40);
+  // The first offer is still visible to the PC after its project turn ends.
+  group.leaveTurn(8);
+  group.individual(9, otherHead);
+  await group.advance(
+    new Map([
+      [8, head],
+      [9, otherHead],
+    ]),
+  );
+  expect(group.mustWait(8)).toBeTrue();
+  expect((await s.take())?.change.pr).toBeUndefined();
+});
+
+test("a recheck waits for the selected PR to finish CI and merge before starting", async () => {
+  const s = parallelFixture(2);
+  registeredProject(s.db, repo);
+  const group = new ProjectBatch(s.db, new LoopEffects(s.db), repo, "w", 1, () => true);
+  group.individual(8, head);
+  await group.advance(
+    new Map([
+      [8, head],
+      [9, head],
+    ]),
+  );
+  savePRBlock(
+    s.db,
+    repo,
+    8,
+    head,
+    { reason: "Waiting", retryAt: Date.now() + 60000, manual: false, retainTurn: true },
+    Date.now(),
+  );
+  const cycle = new LoopCycle(s.db, { ...s.cycle, batchSize: () => 1 });
+  const rows = new Metrics(s.db).rowsForRepos([repo]);
+  const tick = () =>
+    cycle.advance({
+      repo,
+      rows,
+      board: s.board,
+      tasks: s.board.tasks,
+      history: [],
+      claimReview: () => true,
+      current: () => true,
+    });
+  cycle.recheck(repo, 9, head);
+  await tick();
+  expect(s.fired).toEqual([]);
+  rows.find((row) => row.num === 8)!.state = "MERGED";
+  s.board.tasks = s.board.tasks.filter((task) => task.pr !== 8);
+  await tick();
+  expect(s.fired).toEqual([9]);
+});
+
+for (const mode of ["direct", "background", "diverged"] as const) {
+  test("an outdated protected PR defers Loop review before sync in mode " + mode, async () => {
+    const s =
+      mode === "background"
+        ? await independentFixture()
+        : mode === "direct"
+          ? fixture()
+          : reviewFixture();
+    const review = new LoopReview(s.db, new LoopEffects(s.db), s.cycle);
+    const row = new Metrics(s.db).rowsForRepos([repo]).find((r) => r.num === 8)!;
+    const previous = s.cycle.client!;
+    const fork = "c".repeat(40);
+    s.cycle.client =
+      (...args) =>
+      async (path, method, data) => {
+        if (path === "compare/" + fork + "..." + base + "?per_page=1")
+          return {
+            base_commit: { sha: fork },
+            merge_base_commit: { sha: fork },
+            status: "ahead",
+            behind_by: 0,
+            ahead_by: 1,
+            files: [
+              {
+                filename: "other.ts",
+                status: "modified",
+                patch: "@@ -1 +1 @@\n-x\n+y",
+                additions: 1,
+                deletions: 1,
+              },
+            ],
+          };
+        const value = await previous(...args)(path, method, data);
+        if (path === "compare/" + base + "..." + head + "?per_page=1")
+          return {
+            ...value,
+            merge_base_commit: { sha: fork },
+            status: "diverged",
+            behind_by: 1,
+            ahead_by: 1,
+          };
+        if (path === "pulls/8" && mode !== "diverged")
+          return { ...value, base: { ...value.base, sha: fork } };
+        return value;
+      };
+    const result = await review.inspect(
+      repo,
+      s.board,
+      s.task,
+      row,
+      false,
+      () => true,
+      async () => true,
+      {
+        reviewOnly: mode === "background",
+        claimRefresh: () => true,
+        access: {
+          protectedPR: true,
+          externalWriter: false,
+          handoff: true,
+          combine: false,
+          synchronize: false,
+        },
+      },
+    );
+    expect(s.events).toEqual([]);
+    expect(result.queued).not.toBeTrue();
+    if (mode !== "background") expect(result.synchronize).toBeTrue();
+  });
+}
+
+test("the first reviewer sees a selection that survives a worker restart", async () => {
+  const s = parallelFixture(2);
+  registeredProject(s.db, repo);
+  const effects = new LoopEffects(s.db);
+  const reload = () => new ProjectBatch(s.db, effects, repo, "w", 1, () => true);
+  const dispatch = s.cycle.request!;
+  const beforeReview: number[][] = [];
+  const cycle = new LoopCycle(s.db, {
+    ...s.cycle,
+    batchSize: () => 1,
+    request: (async (...args: Parameters<typeof fetch>) => {
+      beforeReview.push(reload().turnPRs);
+      return dispatch(...args);
+    }) as typeof fetch,
+  });
+  await cycle.advance({
+    repo,
+    rows: new Metrics(s.db).rowsForRepos([repo]),
+    board: s.board,
+    tasks: s.board.tasks,
+    history: [],
+    claimReview: () => true,
+    current: () => true,
+  });
+  expect(s.fired).toEqual([8]);
+  expect(reload().turnPRs).toEqual([8]);
+  expect(beforeReview).toEqual([[8]]);
+});
+
+test("two PRs changing the same file cannot both receive a PC offer in one turn", async () => {
+  const s = parallelFixture(2);
+  registeredProject(s.db, repo);
+  const settings = new ReviewControls(s.db).read();
+  settings.projects = { [repo]: { ci: "auto", reviewer: "codex" } };
+  s.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(settings)]);
+  const otherHead = "f".repeat(40);
+  const rows = new Metrics(s.db).rowsForRepos([repo]);
+  rows.find((r) => r.num === 9)!.sha = otherHead;
+  const original = s.cycle.client!;
+  const cycle = new LoopCycle(s.db, {
+    ...s.cycle,
+    batchSize: () => 2,
+    client: (r, n, h) => async (path, method, data) => {
+      const value = await original(r, n, h)(path, method, data);
+      if (path === "pulls/9")
+        return { ...value, head: { ...value.head, sha: otherHead, ref: "stitch/second" } };
+      return value;
+    },
+  });
+  expect(s.files.map((f) => f.filename)).toEqual(["src/calc.ts"]);
+  await cycle.advance({
+    repo,
+    rows,
+    board: s.board,
+    tasks: s.board.tasks,
+    history: [],
+    claimReview: () => true,
+    current: () => true,
+  });
+  const effects = new LoopEffects(s.db);
+  expect(effects.codexState(repo, 8, head)).toBe("codex-queued");
+  expect(effects.codexState(repo, 9, otherHead)).toBeUndefined();
+});
+
+test("an unconfirmed protected merge keeps the project when a sibling check arrives", async () => {
+  const { s, project, effects, rows } = bookmarkCodexRotation(ownRepo, 1);
+  const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
+  group.individual(8, head);
+  await group.advance(
+    new Map([
+      [8, head],
+      [9, head],
+    ]),
+  );
+  expect(group.mustWait(9)).toBeTrue();
+  savePRBlock(
+    s.db,
+    project,
+    8,
+    head,
+    { reason: "Awaiting merge confirmation", manual: true, retainTurn: true },
+    Date.now(),
+  );
+  const target = { repo: project, pr: 9, head, base, branch: "stitch/test" };
+  requestChecks(s.db, target, {
+    run: 44,
+    job: 89,
+    original: { run: 43, attempt: 1, checkIds: [88] },
+  });
+  expect(confirmChecks(s.db, pendingChecks(s.db, [project])[0].id)).toBeTrue();
+  const seen: number[] = [];
+  const poll = async () => {
+    const cycle = new LoopCycle(s.db, { ...s.cycle, writer: undefined, batchSize: () => 1 });
+
+    const reviews = (cycle as unknown as { review: LoopReview }).review;
+    reviews.inspect = async (_repo, _board, task) => {
+      seen.push(task.pr!);
+      return { action: "hold", note: "Pending", retainTurn: true };
+    };
+    await cycle.advance({
+      repo: project,
+      rows,
+      board: s.board,
+      tasks: s.board.tasks,
+      history: [],
+      claimReview: () => true,
+      current: () => true,
+    });
+  };
+  await poll();
+  expect(seen).not.toContain(9);
+  const block = () => prBlocks(s.db, project).get("8:" + head);
+  const deadline = block()?.retainUntil;
+  expect(deadline).toBeGreaterThan(Date.now());
+  const realNow = Date.now;
+  try {
+    Date.now = () => deadline!;
+    seen.length = 0;
+    await poll();
+    expect(seen).toEqual([9]);
+    expect(block()?.manual).toBeTrue();
+    expect(batchState(s.db, project, "w")?.separate ?? []).toEqual([]);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("a second project merges while the first waits for CI, then its next review sees the merged base", async () => {
+  const s = fixture();
+  const events: string[] = [];
+  s.control.ci = true;
+  function project(name: string, first: number, waiting: boolean) {
+    registeredProject(s.db, name, name, false);
+    let tip = base,
+      pending = waiting;
+    const merged = new Set<number>();
+    const tasks = [first, first + 1].map((pr) => ({ ...s.task, id: name + pr, pr }));
+    const github =
+      (num: number, sha: string): API =>
+      async (path, method, data) => {
+        const branch = "stitch/pr-" + num;
+        const origin = { full_name: "franprince/" + name };
+        if (path === "pulls/" + num) {
+          return {
+            ...s.pr,
+            number: num,
+            head: { sha, ref: branch, repo: origin },
+            base: { ref: "develop", sha: tip },
+          };
+        }
+        if (path === "branches/develop") return { commit: { sha: tip } };
+        if (path.startsWith("compare/"))
+          return { base_commit: { sha: tip }, merge_base_commit: { sha: tip }, files: s.files };
+        if (path.startsWith("actions/runs?")) {
+          events.push("CI " + num + " " + (pending ? "pending" : "complete"));
+          return {
+            total_count: 1,
+            workflow_runs: [
+              {
+                id: 12,
+                path: ".github/workflows/verify.yml",
+                event: "pull_request",
+                head_sha: sha,
+                head_branch: branch,
+                head_repository: origin,
+                status: pending ? "in_progress" : "completed",
+                conclusion: pending ? null : "success",
+                pull_requests: [{ number: num, base: { ref: "develop", sha: tip }, head: { sha } }],
+              },
+            ],
+          };
+        }
+        if (path.includes("/jobs?"))
+          return {
+            total_count: 1,
+            jobs: [
+              {
+                name: "Verify",
+                head_sha: sha,
+                run_id: 12,
+                status: "completed",
+                conclusion: "success",
+              },
+            ],
+          };
+        if (method === "PUT" && path === "pulls/" + num + "/merge") {
+          events.push("merge " + num);
+          merged.add(num);
+          tip = "f".repeat(40);
+          return { merged: true, sha: tip };
+        }
+        return s.api(path.replace("pulls/" + num + "/", "pulls/8/"), method, data);
+      };
+    const tick = async () => {
+      const currentTasks = tasks.filter((t) => !merged.has(t.pr));
+      const board = { ...s.board, workspace: name, tasks: currentTasks };
+      const row = new Metrics(s.db).rowsForRepos([repo])[0];
+      const rows = currentTasks.map((t) => ({
+        ...row,
+        repo: name,
+        num: t.pr,
+        sha: t.pr.toString(16).padStart(40, "0"),
+      }));
+      const cycle = new LoopCycle(s.db, {
+        ...s.cycle,
+        batchSize: () => 1,
+        client: (_r, n, h) => github(n, h),
+        google: { ...s.google, readTask: async (_r, _b, id) => tasks.find((t) => t.id === id)! },
+        request: (async (...args: Parameters<typeof fetch>) => {
+          const choice = new ProjectBatch(s.db, new LoopEffects(s.db), name, name, 1, () => true)
+            .turnPRs;
+          events.push("review " + choice.join(",") + " " + tip[0]);
+          return s.cycle.request!(...args);
+        }) as typeof fetch,
+      });
+      await cycle.advance({
+        repo: name,
+        rows,
+        board,
+        tasks: board.tasks,
+        history: [],
+        current: () => true,
+        claimReview: () => true,
+      });
+    };
+    return {
+      tick,
+      pass: () => {
+        pending = false;
+      },
+    };
+  }
+  const a = project(repo, 8, true),
+    b = project("second-app", 3, false);
+  await a.tick();
+  await a.tick();
+  expect(events).toEqual(["review 8 b", "CI 8 pending"]);
+  // Restart with a running check older than the idle selection limit.
+  const started = Date.now() - 46 * 60000;
+  s.db.run(
+    "UPDATE project_batch_state SET data=json_set(data,'$.turn[0].since',?,'$.since',?) WHERE repo=?",
+    [started, started, repo],
+  );
+  await b.tick();
+  await b.tick();
+  expect(events.slice(2)).toEqual(["review 3 b", "CI 3 complete", "merge 3"]);
+  a.pass();
+  await a.tick();
+  await a.tick();
+  expect(events.slice(5)).toEqual(["CI 8 complete", "merge 8", "review 9 f"]);
+});
+
+test("a reply dispatched before selection can be collected without starting a review or moving the turn", async () => {
+  const s = parallelFixture(2);
+  await s.loops.tick();
+  expect(s.fired).toEqual([8]);
+  registeredProject(s.db, repo);
+  const effects = new LoopEffects(s.db);
+  const group = () => new ProjectBatch(s.db, effects, repo, "w", 1, () => true);
+  const selected = group();
+  selected.individual(9, head);
+  await selected.advance(new Map([[9, head]]));
+  s.replies.set(
+    8,
+    JSON.stringify({ verdict: "repair", path: "src/calc.ts", reason: "Corregí el cálculo." }),
+  );
+  const next = new LoopCycle(s.db, s.cycle);
+  await next.advance({
+    repo,
+    board: s.board,
+    tasks: s.board.tasks,
+    rows: new Metrics(s.db).rowsForRepos([repo]),
+    current: () => true,
+    history: [],
+    claimReview: () => true,
+  });
+  expect(next.owner(repo)).toBeUndefined();
+  expect(group().turnPRs).toEqual([9]);
+  expect(s.fired).toEqual([8]);
+  expect(s.messages).toEqual([]);
+  expect(next.admitted(s.board, repo, 8, head)).toBeFalse();
+});
+
+test("PR435 one direct review slot allows the oldest compatible PR to advance", async () => {
+  const s = parallelFixture(2);
+  registeredProject(s.db, repo, "w", false);
+  const rows = new Metrics(s.db).rowsForRepos([repo]);
+  rows.find((r) => r.num === 9)!.sha = "c".repeat(40);
+  const original = s.cycle.client!;
+  const cycle = new LoopCycle(s.db, {
+    ...s.cycle,
+    env: { OPENAI_API_KEY: "test" },
+    batchSize: () => 2,
+    request: fixture().cycle.request,
+    client: (r, n, h) => async (path, method, data) => {
+      const val = await original(r, n, h)(path, method, data);
+      if (path === "pulls/" + n)
+        return { ...val, head: { ...val.head, sha: h, ref: "stitch/" + n } };
+      if (path.includes("files?")) return [{ ...val[0], filename: "src/" + n + ".ts" }];
+      if (path.startsWith("compare/"))
+        return { ...val, files: [{ ...val.files[0], filename: "src/" + n + ".ts" }] };
+      return val;
+    },
+  });
+  expect(cycle.usesQueue(repo)).toBeFalse();
+  s.loops.budget.setLimit(40);
+  const realNow = Date.now,
+    start = realNow();
+  try {
+    for (let round = 0; round < 4; round++) {
+      Date.now = () => start + round * 2 * 60_000;
+      let approved = 0;
+      await cycle.advance({
+        repo,
+        rows,
+        board: s.board,
+        tasks: s.board.tasks,
+        history: [],
+        claimReview: () => ++approved <= 1,
+        current: () => true,
+      });
+    }
+    expect(cycle.admitted(s.board, repo, 8, head, base)).toBeTrue();
+  } finally {
+    Date.now = realNow;
   }
 });

@@ -5,7 +5,7 @@ import type { API } from "../github";
 import { routineCredentials, selectionReady } from "./claude";
 import { routineResult } from "./cloud-review";
 import { fingerprint, type LoopEffects } from "./receipts";
-import { confirmRoutine, routineVote, triggerRoutine } from "./sessions";
+import { routineVote, triggerRoutine } from "./sessions";
 
 type Context = Awaited<ReturnType<typeof diagnosis>>["context"];
 type Vote = ReturnType<typeof routineVote>;
@@ -104,23 +104,62 @@ async function secondOpinion(
     receipt = sent;
   }
   if (receipt?.state !== "sent" || !receipt.result) return "unresolved";
-  const task = JSON.parse(receipt.result);
+  const vote = await collectOpinion(
+    api,
+    effects,
+    fingerprint(repo, kind, key, digest),
+    receipt.result,
+  );
+  // A diagnosis can choose a fix, never authorize a merge.
+  if (ci && typeof vote === "object" && vote.verdict === "approve") return "unresolved";
+  return vote;
+}
+
+// A restored Loop selection permits only reading and sealing a dispatched
+// result. Normal admission must still revalidate evidence before any action.
+export async function collectDependencyOpinion(
+  db: Database,
+  effects: LoopEffects,
+  api: API,
+  repo: string,
+  id: string,
+) {
+  const sent = db
+    .query<{ result: string }, [string, string]>(
+      "SELECT result FROM loop_effects WHERE repo=? AND id=? AND kind='routine-dependency' AND state='sent' AND result IS NOT NULL",
+    )
+    .get(repo, id);
+  if (sent) await collectOpinion(api, effects, id, sent.result);
+}
+
+async function collectOpinion(
+  api: API,
+  effects: LoopEffects,
+  id: string,
+  result: string,
+): Promise<Result> {
+  const task = JSON.parse(result);
+  const seal = (update: Record<string, unknown>) =>
+    effects.confirmById(id, result, JSON.stringify({ ...task, ...update }));
   if (task.vote) return task.vote;
   if (task.empty) return "unresolved";
   if (Date.now() - task.started >= timeout) {
-    confirmRoutine(effects, receiptKey, receipt.result, { empty: true });
+    seal({ empty: true });
     return "unresolved";
   }
-  const reply = await routineResult(api, { base_sha: task.base }, { pr, head_sha: task.sha }, task);
+  const reply = await routineResult(
+    api,
+    { base_sha: task.base },
+    { pr: task.pr, head_sha: task.sha },
+    task,
+  );
   if (!reply) return "pending";
   let vote: Vote | undefined;
   try {
-    const answer = routineVote(reply.body, task.paths, task.canClose);
-    if (!ci || answer.verdict !== "approve") vote = answer;
+    vote = routineVote(reply.body, task.paths, task.canClose);
   } catch {
     // An invalid correlated answer is terminal. Do not accept a rewritten ref.
   }
-  if (!confirmRoutine(effects, receiptKey, receipt.result, vote ? { vote } : { empty: true }))
-    return "pending";
+  if (!seal(vote ? { vote } : { empty: true })) return "pending";
   return vote ?? "unresolved";
 }

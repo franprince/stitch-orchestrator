@@ -2150,20 +2150,10 @@ test("healthDetail updates open dialog when 45-minute solo fallback and 15-minut
   );
   expect(soloDialog.timers.size).toBeGreaterThan(0);
 
-  // At the exact 45-minute boundary, allocation still considers the solo turn active
-  // and the open dialog keeps a timer scheduled to observe expiration.
+  // At the 45-minute boundary (before the next worker cycle), allocation treats the turn
+  // as expired and the open dialog updates to "ventana vencida".
   soloDialog.advanceNow(30_000);
-  expect(hasIndividualTurn(soloDb, billingRepo, "ws-1", soloUntil)).toBeTrue();
-  flushTimers(soloDialog.timers);
-  expect(soloDialog.fieldValue(soloContent, "Respaldo individual")).toBe(
-    "#142 · en curso · en cola: #145",
-  );
-  expect(soloDialog.timers.size).toBeGreaterThan(0);
-
-  // Once 45 minutes are exceeded (before the next worker cycle), allocation treats the turn
-  // as expired and the open dialog updates from "en curso" to "ventana vencida".
-  soloDialog.advanceNow(1_000);
-  expect(hasIndividualTurn(soloDb, billingRepo, "ws-1", soloUntil + 1_000)).toBeFalse();
+  expect(hasIndividualTurn(soloDb, billingRepo, "ws-1", soloUntil)).toBeFalse();
   flushTimers(soloDialog.timers);
   expect(soloDialog.fieldValue(soloContent, "Respaldo individual")).toBe(
     "#142 · ventana vencida · en cola: #145",

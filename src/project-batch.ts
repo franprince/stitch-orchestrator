@@ -1,20 +1,46 @@
 import type { Database } from "bun:sqlite";
-import { type Item, reviewable, screenedBlob, writablePR } from "./candidate";
+import { type Item, inspectSource, reviewable, screenedBlob, writablePR } from "./candidate";
 import { GITHUB_OWNER } from "./config";
 import { type API, batchPublisher, loopPullAPI } from "./github";
 import { loopCI } from "./loop-ci";
 import { loopFallback, trustedCI } from "./managed-ci";
 import { oldestPullFirst } from "./metrics";
 import { createVerifiedCommit, testMerge } from "./original-pr";
-import { batchState, ensureBatchState } from "./project-evidence";
+import { batchState, ensureBatchState, queueReason, selectedMembers } from "./project-evidence";
 import { fullName } from "./queue";
 import { githubFeedback } from "./review/github-review";
 import { fingerprint, type LoopEffects } from "./review/receipts";
 import { batchExclusion, inspectionOnly, largeChange } from "./review/review-model";
 import { oid } from "./review-patch";
 
+export const reviewWindow = 4;
 export const collectMs = 5 * 60000;
-export const separateMs = 45 * 60000;
+const individualMs = 45 * 60000;
+export const separateMs = individualMs;
+const operations = ["reviewing", "checking", "merging", "sourceCI"] as const;
+type Pending = (typeof operations)[number];
+const pendingMs = 60 * 60_000;
+// Older selections stored true without an observation time.
+type Turn = { pr: number; sha: string; since: number } & Partial<
+  Record<Pending, true | { observed: number; recheck?: true }>
+>;
+const hasPending = (m: Turn) => operations.some((op) => m[op]);
+
+// A long restart is not evidence that a check finished. Keep its marker
+// visible to the writer for one pass so a live check can renew it.
+function expirePending(member: Turn, now: number) {
+  let changed = false;
+  for (const op of operations) {
+    const marker = member[op];
+    if (!marker) continue;
+    const observed = marker === true ? member.since : marker.observed;
+    if (now - observed < pendingMs) continue;
+    if (marker !== true && marker.recheck) delete member[op];
+    else member[op] = { observed, recheck: true };
+    changed = true;
+  }
+  return changed;
+}
 export type Approved = {
   createdAt?: string;
   item: Item;
@@ -38,9 +64,27 @@ export type BatchState = {
   waiting?: { member: Member; since: number; base: string };
   separate?: Individual[];
   since?: number;
+  // Membership is persisted before the first dispatch, independently of approvals.
+  turn?: Turn[];
+  // A withdrawn member must not turn a reviewed subset into a new batch.
+  selectedCount?: number;
 };
+const individualExpired = (m: Individual, since: number | undefined, now: number) =>
+  m.reviewUntil !== undefined ? now >= m.reviewUntil : now - (since ?? 0) >= individualMs;
+
 const matches = (m: Member, item: Item) => m.pr === item.pr && m.sha === item.head_sha;
 const member = ({ item }: Approved) => ({ pr: item.pr, sha: item.head_sha });
+
+function retainMembers(state: BatchState, turn: Turn[]) {
+  if (turn.length) {
+    // Older snapshots stored just the member list.
+    state.selectedCount ??= state.turn?.length ?? turn.length;
+    state.turn = turn;
+  } else {
+    delete state.turn;
+    delete state.selectedCount;
+  }
+}
 
 // Only drop the scheduling preference. The PR reservation, review history
 // and in-flight integrations are independent of this selection.
@@ -54,7 +98,13 @@ export function releaseSelection(state: BatchState, pr: number, sha: string, now
     state.separate!.shift();
     state.since = now;
   }
-  return waiting || individual;
+  const held = state.turn?.some(same);
+  if (held && state.turn)
+    retainMembers(
+      state,
+      state.turn.filter((m) => !same(m)),
+    );
+  return !!(waiting || individual || held);
 }
 
 // A new Stitch task would occupy the project before the selected PR's
@@ -69,15 +119,15 @@ export function hasIndividualTurn(
   const state = batchState(db, repo, workspace);
   if (!state) return false;
   const selected = state.separate?.[0];
-  if (!selected) return false;
-  return selected.reviewUntil ? now < selected.reviewUntil : now - (state.since ?? 0) <= separateMs;
+  return !!selected && !individualExpired(selected, state.since, now);
 }
 
-// Check up to four already reviewed sources independently of session capacity. Try each
+type Candidate = Pick<Approved, "item" | "base">;
+// Run the same compatibility check on inventory and on approved inputs. Try each
 // subset so one large or overlapping change cannot strand a compatible set.
-export function compatible(offers: Approved[], size: number, anchorFirst = false) {
-  const candidates = offers.slice(0, 4);
-  let best: Approved[] = [];
+export function compatible<T extends Candidate>(offers: T[], size: number, anchorFirst = false) {
+  const candidates = offers.slice(0, reviewWindow);
+  let best: T[] = [];
   for (let mask = 1; mask < 1 << candidates.length; mask++) {
     if (anchorFirst && !(mask & 1)) continue;
     const subset = candidates.filter((_, i) => mask & (1 << i));
@@ -85,8 +135,8 @@ export function compatible(offers: Approved[], size: number, anchorFirst = false
   }
   return best;
 }
-function fits(offers: Approved[]) {
-  const group: Approved[] = [];
+function fits(offers: Candidate[]) {
+  const group: Candidate[] = [];
   for (const candidate of offers) {
     const { item, base } = candidate;
     if (
@@ -190,6 +240,8 @@ export class ProjectBatch {
   private state: BatchState;
   private offers: Approved[] = [];
   private individualChecks: Member[] = [];
+  private expired = new Set<number>();
+  private retained = new Set<number>();
   private now: number;
   constructor(
     private db: Database,
@@ -244,6 +296,165 @@ export class ProjectBatch {
       !this.state.separate[0].reviewUntil
     );
   }
+  get turnPRs() {
+    return selectedMembers(this.state).map((m) => m.pr);
+  }
+  inTurn(pr: number) {
+    return this.turnPRs.includes(pr);
+  }
+  mustWait(pr: number) {
+    const members = selectedMembers(this.state);
+    return members.length > 0 && !members.some((m) => m.pr === pr);
+  }
+  waitingReason() {
+    return queueReason(selectedMembers(this.state));
+  }
+  yielded(pr: number) {
+    return this.expired.has(pr);
+  }
+  // Reconcile each operation independently. Completing a review releases
+  // its protection without clearing a pending check or an uncertain merge.
+  setPending(pr: number, sha: string, operation: Pending, active: boolean, observed = this.now) {
+    const selected = this.state.turn?.find((m) => m.pr === pr && m.sha === sha);
+    if (!selected || !this.current()) return;
+    // Re-reading an old merge receipt is not a fresh observation.
+    if (active ? this.now - observed >= pendingMs : !selected[operation]) return;
+    if (active) selected[operation] = { observed };
+    else delete selected[operation];
+    this.save();
+  }
+  // Expire both the priority and the persisted selection before ranking.
+  // Never release a live check or uncertain write just because time passed.
+  refreshTurn(heads: Map<number, string>, retained: Set<number>) {
+    this.retained = retained;
+    if (this.integrating || !this.current()) return;
+    const state = this.state;
+    const solo = state.separate?.[0];
+    const turn = state.turn ?? [];
+    let changed = false;
+    for (const m of turn) if (expirePending(m, this.now)) changed = true;
+    // The writer needs every selected source even if only one is running CI.
+    if (turn.some((m) => heads.get(m.pr) === m.sha && hasPending(m)))
+      for (const m of turn) retained.add(m.pr);
+    const canExpire = (m: Member) => !retained.has(m.pr) && heads.get(m.pr) === m.sha;
+    if (solo && canExpire(solo) && individualExpired(solo, state.since, this.now))
+      this.expired.add(solo.pr);
+    for (const m of turn)
+      if (canExpire(m) && this.now - m.since >= individualMs) this.expired.add(m.pr);
+    const dropSolo = solo && (this.expired.has(solo.pr) || !heads.has(solo.pr));
+    if (dropSolo) {
+      state.separate!.shift();
+      state.since = this.now;
+    }
+    const dropWait =
+      state.waiting &&
+      (this.expired.has(state.waiting.member.pr) ||
+        heads.get(state.waiting.member.pr) !== state.waiting.member.sha);
+    if (dropWait) delete state.waiting;
+    const next = turn.flatMap((m) => {
+      const sha = heads.get(m.pr);
+      if (!sha || this.expired.has(m.pr)) return [];
+      return [sha === m.sha ? m : { pr: m.pr, sha, since: this.now }];
+    });
+    if (
+      changed ||
+      dropSolo ||
+      dropWait ||
+      turn.length !== next.length ||
+      next.some((m, i) => m !== turn[i])
+    )
+      this.setTurn(next);
+  }
+
+  // Read at most four sources. Only metadata is used to choose the group.
+  // Review and publication independently verify the live inputs.
+  async select(
+    candidates: Member[],
+    client: (repo: string, pr: number, sha: string) => API,
+    collect: boolean,
+    signal?: AbortSignal,
+    reservePeer: (pr: number) => boolean = () => true,
+  ): Promise<"selected" | "collecting" | "stale"> {
+    const first = candidates[0];
+    if (this.turnPRs.length) {
+      if (!this.inTurn(first.pr)) return "stale";
+      // Split batches and old snapshots can carry a solo without a turn.
+      const solo = this.state.separate?.[0];
+      if (
+        solo &&
+        solo.sha === first.sha &&
+        !this.state.turn?.length &&
+        this.current() &&
+        !signal?.aborted
+      ) {
+        this.lockTurn([first], this.state.since);
+        this.save();
+      }
+      return "selected";
+    }
+    if (!this.current() || signal?.aborted) return "stale";
+    const selection = [first];
+    if (this.multiple && (candidates.length > 1 || collect)) {
+      const inputs = await Promise.all(
+        candidates.slice(0, reviewWindow).map(async ({ pr, sha }) => {
+          try {
+            const source = await inspectSource(client(this.repo, pr, sha), this.repo, pr, sha, {
+              signal,
+            });
+            const base = source.pull?.base?.sha;
+            if (source.item && oid.test(base)) return { item: source.item, base: String(base) };
+          } catch {
+            // A failed speculative read cannot admit a peer or start its review.
+          }
+        }),
+      );
+      if (!this.current() || signal?.aborted) return "stale";
+      if (inputs[0]) {
+        const group = compatible(
+          inputs.filter((v) => v !== undefined),
+          this.size,
+          true,
+        );
+        if (group.length > 1) {
+          for (const { item } of group.slice(1)) {
+            if (!reservePeer(item.pr)) break;
+            selection.push({ pr: item.pr, sha: item.head_sha });
+          }
+        } else if (
+          collect &&
+          candidates.length === 1 &&
+          group.length === 1 &&
+          !this.collected(inputs[0])
+        ) {
+          if (!this.sameWait(inputs[0])) {
+            this.state.waiting = { member: first, base: inputs[0].base, since: this.now };
+            this.save();
+          }
+          return "collecting";
+        }
+      }
+    }
+    delete this.state.waiting;
+    this.lockTurn(selection);
+    this.save();
+    return "selected";
+  }
+  leaveTurn(pr: number) {
+    if (this.current() && this.state.turn?.some((m) => m.pr === pr))
+      this.setTurn(this.state.turn.filter((m) => m.pr !== pr));
+  }
+  private setTurn(turn: Turn[]) {
+    retainMembers(this.state, turn);
+    this.save();
+  }
+  // Keep the time already spent by each selected source.
+  private lockTurn(selected: Member[], since = this.now) {
+    this.state.turn = selected.map(
+      ({ pr, sha }) =>
+        this.state.turn?.find((m) => m.pr === pr && m.sha === sha) ?? { pr, sha, since },
+    );
+    this.state.selectedCount = selected.length;
+  }
   individual(pr: number, sha: string) {
     this.individualChecks.push({ pr, sha });
   }
@@ -276,7 +487,7 @@ export class ProjectBatch {
             "Revisión pendiente tras actualizar · quedan " + remaining + " min de turno individual."
           );
         }
-        if (this.now - (this.state.since ?? 0) > separateMs) {
+        if (individualExpired(entry, this.state.since, this.now)) {
           return "Respaldo individual · ventana vencida.";
         }
         const remaining =
@@ -306,14 +517,15 @@ export class ProjectBatch {
       this.save();
     }
   }
-  private sameWait(value: Approved) {
+  private sameWait(value: Candidate) {
     const { waiting } = this.state;
     return !!waiting && matches(waiting.member, value.item) && waiting.base === value.base;
   }
-  private collected(value: Approved) {
+  private collected(value: Candidate) {
     const { waiting } = this.state;
     return (
       this.size === 1 ||
+      (this.state.selectedCount === 1 && this.inTurn(value.item.pr)) ||
       largeChange(value.item) ||
       (!!waiting && this.sameWait(value) && this.now - waiting.since >= collectMs)
     );
@@ -337,15 +549,18 @@ export class ProjectBatch {
   }
   // Only offers verified in this cycle can reserve the selection step.
   // advance still validates the live heads and the combined tree.
+  private get missingReviews() {
+    return this.state.turn?.some((m) => !this.reviewed(m));
+  }
   get readyToSelect() {
-    if (this.integrating) return false;
+    if (this.integrating || this.missingReviews) return false;
     const chosen = this.candidates(() => true);
     if (chosen.length > 1) return true;
     if (this.state.separate?.length) return false;
     if (chosen.length) return this.collected(chosen[0]);
     return !this.state.waiting && this.individualChecks.length > 0;
   }
-  private reviewed(selected: Individual) {
+  reviewed(selected: Member) {
     return (
       this.offers.some((o) => matches(selected, o.item)) ||
       this.individualChecks.some((m) => m.pr === selected.pr && m.sha === selected.sha)
@@ -380,7 +595,7 @@ export class ProjectBatch {
       ).save();
     if (this.state.separate?.length && (group.pr || !hadTurn)) this.state.since = this.now;
     delete this.state.active;
-    this.save();
+    this.setTurn([]);
   }
   // An update receipt identifies the previous head. It only reserves a
   // review turn. The new revision must pass LoopReview before solo CI.
@@ -416,11 +631,10 @@ export class ProjectBatch {
         if (next) state.separate[0] = next;
       }
       const selected = state.separate[0];
-      if (selected.reviewUntil) {
-        if (this.now >= selected.reviewUntil) state.separate.shift();
-        else if (this.reviewed(selected))
-          state.separate[0] = { pr: selected.pr, sha: selected.sha };
-      } else if (this.now - (state.since ?? 0) > separateMs) state.separate.shift();
+      if (!this.retained.has(selected.pr) && individualExpired(selected, state.since, this.now))
+        state.separate.shift();
+      else if (selected.reviewUntil && this.reviewed(selected))
+        state.separate[0] = { pr: selected.pr, sha: selected.sha };
       // A reply to a completion request can temporarily put the selected
       // task back in ACTIVE. Keep its place only, never add it to heads.
       state.separate = state.separate.filter(
@@ -433,12 +647,26 @@ export class ProjectBatch {
             completing.sha === m.sha),
       );
       if (first !== state.separate[0]) state.since = this.now;
-      this.save();
+      if (
+        first.pr !== state.separate[0]?.pr &&
+        !valid(first) &&
+        state.turn?.some((m) => m.pr === first.pr && m.sha === first.sha)
+      )
+        this.setTurn([]);
+      else this.save();
     }
     if (!state.active) {
-      // A billing-only task is waiting on its own proof. It cannot join
-      // a batch or reserve the entire project while the PC is unavailable.
+      if (this.missingReviews) return;
+      // Only the current selection may progress to CI.
+      if (state.separate?.length) return;
       const chosen = this.candidates(valid);
+      const expected = state.selectedCount ?? state.turn?.length ?? 0;
+      if (expected > 1 && chosen.length !== expected) {
+        // Never publish a subset. Keep the original count and the surviving
+        // heads until the writer reconciles any outstanding checks.
+        if (this.current() && !state.turn?.some(hasPending)) this.setTurn([]);
+        return;
+      }
       // A running Stitch task excluded the other sources from inspection.
       // An available pass still expires an unmatched wait after 15 minutes.
       if (
@@ -449,17 +677,12 @@ export class ProjectBatch {
             !chosen.some((o) => this.sameWait(o))))
       )
         delete state.waiting;
-      if (state.separate?.length && chosen.length < 2) {
-        if (chosen.length && !state.waiting)
-          state.waiting = { member: member(chosen[0]), since: this.now, base: chosen[0].base };
-        this.save();
-        return;
-      }
       if (!chosen.length) {
         const individual = this.individualChecks.find(valid);
         if (!state.waiting && individual) {
           state.separate = [individual];
           state.since = this.now;
+          this.lockTurn([individual]);
         }
         this.save();
         return;
@@ -478,6 +701,7 @@ export class ProjectBatch {
           state.separate = [member(first)];
           state.since = this.now;
         }
+        this.lockTurn(chosen.map(member));
         delete state.waiting;
         this.db
           .transaction(() => {
@@ -493,6 +717,7 @@ export class ProjectBatch {
         if (this.collected(first)) {
           state.separate = [member(first)];
           state.since = this.now;
+          this.lockTurn([member(first)]);
           delete state.waiting;
         }
         this.save();
@@ -503,6 +728,7 @@ export class ProjectBatch {
       if (
         !this.effects.commit(this.repo, () => {
           state.active = { members, id, base: first.base, created: this.now };
+          this.lockTurn(members);
           delete state.waiting;
           this.save();
           return true;

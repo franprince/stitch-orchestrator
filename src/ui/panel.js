@@ -3685,6 +3685,13 @@ function confirmMerge(r) {
         }
         const { result, commit, retryAt } = res.data;
         if (result !== "merged") {
+          if (result === "turn_busy") {
+            const message =
+              res.data.reason + " No se envió el merge. Actualizá el panel al terminar el turno.";
+            mutation.setStale(message);
+            notifyDetached(message);
+            return;
+          }
           if (result === "rate_limited") {
             syncGithubRetryAt(retryAt);
             const message = githubRateLimitMessage(retryAt, "No se envió el merge.");
@@ -5880,14 +5887,10 @@ function nextPcStatusTickMs(now = Date.now()) {
         const remainingMin = Math.ceil(remainingMs / 60000);
         consider(remainingMs - (remainingMin - 1) * 60000);
       }
-    } else if (typeof group.separate.until === "number") {
-      if (group.separate.until > now) {
-        const remainingMs = group.separate.until - now;
-        const remainingMin = Math.ceil(remainingMs / 60000);
-        consider(remainingMs - (remainingMin - 1) * 60000);
-      } else if (group.separate.until === now) {
-        consider(1);
-      }
+    } else if (typeof group.separate.until === "number" && group.separate.until > now) {
+      const remainingMs = group.separate.until - now;
+      const remainingMin = Math.ceil(remainingMs / 60000);
+      consider(remainingMs - (remainingMin - 1) * 60000);
     }
   }
   return Number.isFinite(next) ? next : 0;
@@ -5979,11 +5982,9 @@ function pcStatusSection(now = Date.now()) {
       } else {
         const until = group.separate.until;
         const activeText =
-          typeof until !== "number" || now > until
+          typeof until !== "number" || now >= until
             ? "#" + first + " · ventana vencida"
-            : now < until
-              ? "#" + first + " · quedan " + Math.ceil((until - now) / 60000) + " min de ventana"
-              : "#" + first + " · en curso";
+            : "#" + first + " · quedan " + Math.ceil((until - now) / 60000) + " min de ventana";
         separateValue = queuedList ? activeText + " · en cola: " + queuedList : activeText;
       }
     } else {

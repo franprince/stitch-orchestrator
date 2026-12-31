@@ -54,7 +54,7 @@ export type ProcessingPull = Row & {
     | "routine"
     | "running"
     | "stitch"
-    | { reason: string; progress?: boolean };
+    | { reason: string; progress?: boolean; queued?: boolean };
   loopPR?: boolean;
   loopBlock?: string;
   loopRetryAt?: number;
@@ -196,6 +196,7 @@ export function processingFor({
         }
       : undefined;
   function reviewProgress(pending: Pull["pendingReview"], repo: string): Processing | undefined {
+    if (typeof pending === "object" && pending.queued) return waitingForLoop(pending.reason);
     if (typeof pending === "object")
       return pending.progress
         ? { status: "active", reason: pending.reason }
@@ -252,6 +253,13 @@ export function processingFor({
     }
     const reviewWait = reviewProgress(row.pendingReview, row.repo);
     if (repo === ownRepo && row.loopPR) return protectedReview(row, reviewWait);
+    if (
+      repo === ownRepo &&
+      typeof row.pendingReview === "object" &&
+      row.pendingReview.queued &&
+      reviewWait
+    )
+      return reviewWait;
     if (repo === ownRepo)
       return manualReview(row, quota.paused || stopped.includes("*") || stopped.includes(repo));
     const project = projects.get(repo);
