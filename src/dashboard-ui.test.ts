@@ -481,7 +481,7 @@ test("Tareas reads every page and stops polling when it closes", async () => {
 
 test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and deduplicates turnBatches across projectMap and batchResults", async () => {
   const worker = new Worker(new Queue());
-  const repos = ["alpha", "beta", "gamma"];
+  const repos = ["alpha", "beta", "gamma", "delta"];
   const panel = new Dashboard(
     worker,
     new Releases(worker.q.db),
@@ -528,6 +528,19 @@ test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and dedu
       items: [{ pr: 13, head_sha: "d".repeat(40), paths: ["src/c.ts"] }],
     },
     "done",
+  );
+  worker.save(
+    {
+      repo: "delta",
+      id: "queued-retry",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 40_000,
+      state: "retryQueued",
+      pr: 204,
+      items: [{ pr: 14, head_sha: "e".repeat(40), paths: ["src/d.ts"] }],
+    },
+    "retryQueued",
   );
   worker.q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
     "alpha",
@@ -577,7 +590,19 @@ test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and dedu
     expect(batchResults.items.map((b) => b.id)).toEqual(["completed-done"]);
     expect(batchResults.total).toBe(1);
 
-    const turnBatches = snap.turnBatches as Record<string, unknown>;
+    const turns = snap.turns as Array<{ repo: string; status: string; batchId?: string }>;
+    expect(turns.filter((t) => t.batchId).map((t) => [t.repo, t.batchId])).toEqual([
+      ["alpha", "active-merging"],
+      ["beta", "active-closing"],
+      ["delta", "queued-retry"],
+    ]);
+
+    const turnBatches = snap.turnBatches as Record<string, { id: string; state: string }>;
+    expect(Object.keys(turnBatches)).toEqual(["queued-retry"]);
+    expect(turnBatches["queued-retry"]).toMatchObject({
+      id: "queued-retry",
+      state: "retryQueued",
+    });
     expect(turnBatches["active-merging"]).toBeUndefined();
     expect(turnBatches["active-closing"]).toBeUndefined();
     expect(turnBatches["completed-done"]).toBeUndefined();
