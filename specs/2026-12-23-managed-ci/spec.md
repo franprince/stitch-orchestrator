@@ -10,7 +10,7 @@ Bookmark Save is a regression case for the shared grouping and CI policies below
 
 A completed task can return to review after a confirmed same-head request if the routine approved the change and no defect was recorded for that commit. Preserve all review, regression and freshness checks. A stale refusal in the rollup must not mask a verified replacement. Require the PC to identify the exact rejected check and prove billing, successful replacement and complete independent checks. Never accept another failure, a missing job, a stale approval or an ambiguous write. When develop moves, obtain fresh CI before integrating.
 
-Under load a read-only verification request must survive a busy runner. Consume fresh confirmations before ordinary review rotation, without extending their validity or the lifetime of any dispatch request.
+Under load a read-only verification request must survive a busy runner. Collect fresh confirmations promptly. A confirmation for a different PR can affect the next selection only after the [current PR or batch](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time) finishes or safely yields. Keep the original expiry of confirmations and dispatch requests.
 
 When GitHub retains an old PR base and a managed fallback on that exact pair, a current approval and verified ancestry can request GitHub's non-forced branch update. Pin the head. Require a new review and CI on the resulting commit. Conflicts, changed workflows, missing approval and ambiguous results cannot trigger another write.
 
@@ -28,9 +28,9 @@ Fran requested implementation, merge, deployment and automatic verification. For
 
 Submit individual and grouped work through the [global batch planner](../2026-12-25-batch-planner/spec.md#one-planner-for-all-projects). A compatible group, its member PRs and its running CI share one project turn. A queued PC job retains its safety checks and becomes active only on confirmed execution. Verify that an unrelated project can use free capacity during a passive wait. Reconcile existing groups before issuing new work after restart.
 
-Select compatible, approved and completed Loop changes from the same repository before updating branches. Combine only distinct reviewed paths from GitHub merge trees with verified parents on the same develop. Keep original heads intact. Limit each group to the configured size and current review capacity. Require a successful combined check, current approvals and unchanged inputs before a merge preserving ancestry. Keep billing recovery for individual tasks. Reconcile the selected group after restart and separate failures.
+Select compatible completed Loop changes from the same repository [before review](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time). Require approval for each selected member before starting combined CI. Combine only distinct reviewed paths from GitHub merge trees with verified parents on the same develop. Keep original heads intact. Limit each group to the configured size and current review capacity. Require a successful combined check, current approvals and unchanged inputs before a merge preserving ancestry. Keep billing recovery for individual tasks. Reconcile the selected group after restart and separate failures.
 
-An individual billing confirmation may stay pending while two or more independent completed changes form a group. Keep the waiting PR out of the group and revalidate it when the group finishes.
+An individual billing confirmation can remain pending while another group proceeds only after the individual selection has safely yielded. Revalidate the waiting PR when it is selected again.
 
 An integration with a live PC request may wait for capacity for up to 24 hours from creation. Give it one hour from the last observed queue or unstarted request to finish. A running check, stale database row or unrelated run cannot refresh the clock. Withdraw invalidated inputs immediately. Keep the GitHub job timeout and require fresh positive evidence before merging.
 
@@ -44,7 +44,7 @@ A confirmed worker update of the first individual PR keeps its place for up to 1
 
 ## Recover stalled tasks
 
-A verified open, private PR may require new evidence before it can be reviewed. Detect a confirmed excess over the line limit, an unaddressed request for regression coverage and a confirmed wait on a failed task. Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
+A verified open, private PR may require new evidence before it can be reviewed. Detect an unaddressed request for regression coverage or a confirmed wait on a failed task. Never request a reduction to fit the [multi-PR budget](../2026-12-25-batch-planner/spec.md#individual-review-and-grouped-line-limits). Verify the exact branch, task, scope and feedback again before contacting the original Stitch task. Allow one diagnostic request per revision after the publication grace period. Keep ambiguous deliveries reserved. Never infer a repair from task prose or relax the integration, review or CI criteria. Distinguish the managed runner's dependency installation failures from failed project assertions.
 
 ## Inline lint evidence after a reminder
 
@@ -52,7 +52,7 @@ A previously unrecognized file-level ESLint import restriction in a test may pro
 
 ## Keep independent reviews moving during CI
 
-Allow ordinary work to rotate when repeat visits to unselected approvals and incomplete reviews fill the four source checks within one project. Preserve requested reviews, current PC confirmations, selected members and branch reservations. Empty commits without an authenticated message supply no verdict and cannot trigger a duplicate session or a provider transfer. A confirmed request for task completion may retain its individual turn for 15 minutes during the active response. It cannot authorize CI, batching or a merge.
+While CI runs, only the selected members may advance in that project. Continue reviews in other projects within the global limit. Preserve requested reviews, current PC confirmations, selected members and branch reservations. Empty commits without an authenticated message supply no verdict and cannot trigger a duplicate session or a provider transfer. A confirmed request for task completion may retain its individual turn for 15 minutes during the active response. It cannot authorize CI, batching or a merge.
 
 ## Per-project runner override
 
@@ -64,24 +64,30 @@ A potential merge from a previous develop cannot be used for a combined check. F
 
 ## Completed PC review results
 
-For every import using grouped integration, the shared planner must consider completed Codex approvals on the current PR head for group selection. Give a returned repair or failed task a bounded opportunity while the backlog rotates. Do not treat partial, failed, superseded or waiting Codex claims as pending Claude refs. Preserve selected members, live confirmations and all revalidation before effects.
+For every import using grouped integration, the shared planner must consider completed Codex approvals for the current heads of selected members. Give a returned repair or failed task a bounded opportunity while the backlog rotates. Do not treat partial, failed, superseded or waiting Codex claims as pending Claude refs. Preserve selected members, live confirmations and all revalidation before effects.
 
 An active group owns the repository until its CI and integration finish. Only its members may advance. Other repositories remain independent.
 
 A queued PC review must wait while its own task is active, or while ownership cannot be verified, including after restart. Independent read-only reviews share the global capacity limit.
 
-A set of compatible PRs revalidated together in this cycle must reach batch selection before a different task can take the project for a repair. Keep the one-project turn, all current-source checks and the limit of four reviewed sources. An old approval or an overlapping pair cannot defer a repair on its own.
+Revalidate the members selected for review before handing the batch to CI. Keep the one-project turn, all current-source checks and the limit of four reviewed sources. An old approval or an overlapping pair cannot defer a repair on its own.
 
 An individual CI reservation with fresh approval after a worker sync must reach selection before any other task can take the turn. Do not start another task on the same repository while an individual reservation is live or after dispatching feedback until a successful board read. Other repositories remain eligible. A reservation alone never authorizes CI or a merge.
 
-A current approval for the same PR, head and base may use the five minutes already spent collecting a group across a restart, a long active task or an unrelated repair. The clock alone cannot reserve a project or authorize a check. Expire an old unmatched wait after an available pass. A fresh compatible set still has priority. Select a ready individual before handing the project to another repair, including a verified individual billing request.
+Use the existing five-minute collection window before reviewing a group. Preserve elapsed collection time across restarts. The clock alone cannot authorize CI. Once the project selects a PR or batch, defer unrelated PRs until this selection finishes or safely yields.
 
 ## Independent PR review and evidence renewal
 
-A confirmed Stitch task may yield spare capacity for read-only review of a different, independently verified Loop PR. Exclude shared work, expired observations, unconfirmed sends and competing writes. Preserve every CI gate and the project writer.
+A confirmed Stitch task may yield spare capacity for read-only review of an independently verified Loop PR in the current selection. Exclude shared work, expired observations, unconfirmed sends and competing writes. Preserve every CI gate and the project writer.
 
 ## Integration gate
 
 Use the same [IntegrationGate](../../src/integration-ci.ts) for equivalent integrations. Accept the batch, pull request, scoped API, repair state, owner and checkpoint. Return a pause, a PC request, a block with a reason, or the CI result. Only fresh successful required jobs qualify. Recheck inputs, branch protections and authorizations before merging.
 
-An unknown repository uses the default Actions gate, `ci.yml` and `Verify` unless configured otherwise. The reviewed workflow determines managed PC eligibility. A pinned fallback, direct execution, release verification or preparation privilege requires its own authorization. A missing required job or a skipped job cannot establish success.
+Resolve the authorized integration path and required checks before interpreting GitHub results. Apply the same rules to a new import and an existing project.
+
+1. Enforce branch protection and every configured workflow and job on every path. A missing run or a missing, skipped, failing or unverifiable required job blocks the merge. An empty Actions catalog cannot override a requirement.
+2. For a project using worker batch integration, apply the configured gate to individual sources and combined candidates alike. For a repository without a profile or override, require `ci.yml` and its `Verify` job. Never switch to a direct Loop merge because the gate could not pass.
+3. Only an independently authorized direct Loop merge outside batch integration can use [verified absence of CI](../2026-12-22-loops-to-great/spec.md#acceptance) under criteria 4 and 15. The worker default does not apply to this path. If the path, requirements or evidence are unknown, wait.
+
+The reviewed workflow determines managed PC eligibility. A pinned fallback, direct execution, release verification or preparation privilege requires its own authorization.

@@ -63,9 +63,14 @@
     const projects = new Map(repos.map((repo) => [repo, []]));
     const operations = [];
     const reserved = new Set(usage?.reserved);
-    const used =
-      usage?.active.reduce((n, p) => n + (p.reviewPR ? 2 : 1), 0) ??
-      new Set(batches.filter((b) => !b.paused).map((b) => b.repo)).size;
+    const workItems = [...(usage?.active ?? []), ...(usage?.background ?? [])];
+    // Older planners combined tasks and a possible PR review in one row.
+    const used = usage
+      ? usage.background
+        ? usage.active.length
+        : usage.active.filter((w) => w.reviewPR || (!w.tasks && w.stage !== "Selección de tarea"))
+            .length
+      : new Set(batches.filter((b) => !b.paused).map((b) => b.repo)).size;
     const numbers = (b) =>
       b.prs.map((n) => "#" + n).join(", ") + (b.pr && !b.prs.includes(b.pr) ? " → #" + b.pr : "");
     const status = (t) => activityStages[t.state] || stages[t.state]?.[0] || t.state;
@@ -114,17 +119,19 @@
       const detail =
         b.prs.length === 1
           ? ["PR " + numbers(b), batch?.items[0]?.title].filter(Boolean).join(" · ")
-          : "Lote · " + numbers(b);
+          : "PRs " + numbers(b);
       add(b, title, detail, "Hace " + age(b.started));
     }
     for (const t of loops) {
       const waiting = t.state !== "ACTIVE" && !reviewInProgress(t.state);
-      const stale = t.stale || usage?.active.some((w) => w.repo === t.repo && w.tasks && w.stale);
+      const stale =
+        t.stale ||
+        (t.state === "ACTIVE" && workItems.some((w) => w.repo === t.repo && w.tasks && w.stale));
       add(
         { ...t, stale },
         status(t),
         t.title,
-        t.updated ? "Actualizado hace " + age(t.updated) : "",
+        t.updated ? "Hace " + age(t.updated) : "",
         waiting,
         "loops",
       );
@@ -148,15 +155,14 @@
         d,
         "Dependabot · " + (dependabotStates[d.status]?.[0] ?? d.status),
         "PR #" + d.pr,
-        "Actualizado hace " + age(d.updated),
+        "Hace " + age(d.updated),
         ["waiting", "blocked", "unresolved"].includes(d.status),
       );
-    for (const work of usage?.active ?? []) {
-      // A reviewer can review a separate PR while a Stitch task owns the first turn.
+    for (const work of workItems) {
       if (work.reviewPR) add({ repo: work.repo }, reviewActivityTitle, "PR #" + work.reviewPR);
-      // A task or batch already reported above is the same turn, not extra work.
+      // Avoid repeating activity already reported by the individual workflow.
       if (
-        batches.some((b) => b.repo === work.repo) ||
+        (!work.tasks && batches.some((b) => b.repo === work.repo)) ||
         (work.tasks && loops.some((t) => t.repo === work.repo && t.state === "ACTIVE")) ||
         (work.stage === "Publicación" && releases.some((r) => r.repo === work.repo)) ||
         (work.stage === "Dependabot" && dependencies.some((d) => d.repo === work.repo)) ||
@@ -164,7 +170,7 @@
           inventory.loopIntegrations?.some((b) => b.repo === work.repo && b.pr === work.pr))
       )
         continue;
-      add(work, work.stage, work.pr ? "PR #" + work.pr : "Turno de proyecto en uso");
+      add(work, work.stage, work.pr ? "PR #" + work.pr : "Actividad del proyecto");
     }
     for (const c of checks)
       for (const job of c.jobs.length ? c.jobs : [c])
@@ -257,28 +263,178 @@
   }
 
   function activityLine(item) {
-    return span(
+    const title = el("strong", "flex", icon(item.symbol), item.title);
+    const desc = span("live-description", item.detail);
+    const node = span(
       "live-line " + item.kind,
-      el("strong", "flex", icon(item.symbol), item.title),
-      span("live-description", item.detail),
+      title,
+      desc,
       ...(item.timing ? [span("live-time", item.timing)] : []),
+    );
+    if (node.dataset) {
+      node.dataset.symbol = item.symbol;
+      node.dataset.title = item.title;
+    }
+    return node;
+  }
+
+  function updateActivityLine(node, item) {
+    const nextClass = "live-line " + item.kind;
+    if (node.className !== nextClass) node.className = nextClass;
+    const title = node.querySelector?.("strong");
+    if (title && (node.dataset?.symbol !== item.symbol || node.dataset?.title !== item.title)) {
+      title.replaceChildren(icon(item.symbol), item.title);
+      if (node.dataset) {
+        node.dataset.symbol = item.symbol;
+        node.dataset.title = item.title;
+      }
+    }
+    const desc = node.querySelector?.(".live-description");
+    if (desc && desc.textContent !== item.detail) desc.textContent = item.detail;
+    const timeEl = node.querySelector?.(".live-time");
+    if (item.timing) {
+      if (timeEl) {
+        if (timeEl.textContent !== item.timing) timeEl.textContent = item.timing;
+      } else {
+        node.append?.(span("live-time", item.timing));
+      }
+    } else if (timeEl) {
+      timeEl.remove?.();
+    }
+  }
+
+  function activityEntries(items) {
+    const seen = new Map();
+    return items.map((item) => {
+      const base = [item.repo, item.title, item.detail].join("|");
+      const count = seen.get(base) ?? 0;
+      seen.set(base, count + 1);
+      const key = count ? base + "#" + count : base;
+      return {
+        key,
+        create: () => activityLine(item),
+        update: (node) => updateActivityLine(node, item),
+      };
+    });
+  }
+
+  function reconcileKeyed(container, entries) {
+    if (typeof container.insertBefore !== "function") {
+      container.replaceChildren(...entries.map((entry) => entry.create()));
+      return;
+    }
+    for (const child of Array.from(container.childNodes ?? [])) {
+      if (child.nodeType !== 1) child.remove?.();
+    }
+    const nextKeys = new Set(entries.map((entry) => entry.key));
+    const existing = new Map();
+    for (const child of Array.from(container.children ?? [])) {
+      const key = child.dataset?.liveKey;
+      if (key && nextKeys.has(key) && !existing.has(key)) existing.set(key, child);
+      else child.remove?.();
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      let node = existing.get(entry.key);
+      if (node) {
+        existing.delete(entry.key);
+        entry.update(node);
+      } else {
+        node = entry.create();
+        if (node.dataset) node.dataset.liveKey = entry.key;
+      }
+      const current = container.children[i] ?? null;
+      if (current !== node) container.insertBefore(node, current);
+    }
+  }
+
+  const workerStateMessages = {
+    active: "Actividad en vivo: worker activo.",
+    stale: "Actividad en vivo: sin ciclo reciente.",
+    paused: "Actividad en vivo: pausa global.",
+    offline: "Actividad en vivo: sin conexión con el worker.",
+    unconfigured: "Actividad en vivo: sin configurar.",
+  };
+
+  const liveCollapseKey = "stitch-live-collapsed";
+  let last;
+  let activityEtag = null;
+  let offline = false;
+  let pending = false;
+  let lastWorkerState = null;
+  let renderedEventKeys = new Set();
+
+  function readCollapsedPreference() {
+    try {
+      const stored =
+        typeof localStorage !== "undefined" ? localStorage.getItem(liveCollapseKey) : null;
+      if (stored === "1") return true;
+      if (stored === "0") return false;
+    } catch {}
+    return (
+      typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 690px)")?.matches)
     );
   }
 
-  let last;
-  let offline = false;
-  let pending = false;
+  let collapsed = readCollapsedPreference();
+
+  function applyCollapsedState() {
+    const card = $("live-work");
+    const body = $("live-body");
+    const summary = $("live-summary");
+    const toggle = $("live-toggle");
+    const label = $("live-toggle-label");
+    card?.setAttribute?.("data-collapsed", String(collapsed));
+    if (body) body.hidden = collapsed;
+    if (summary) summary.hidden = !collapsed;
+    if (toggle) {
+      toggle.setAttribute?.("aria-expanded", String(!collapsed));
+      const text = collapsed ? "Mostrar detalle" : "Ocultar detalle";
+      if (label) label.textContent = text;
+      else toggle.textContent = text;
+    }
+  }
+
+  const liveToggle = $("live-toggle");
+  if (liveToggle) {
+    liveToggle.onclick = () => {
+      collapsed = !collapsed;
+      try {
+        if (typeof localStorage !== "undefined")
+          localStorage.setItem(liveCollapseKey, collapsed ? "1" : "0");
+      } catch {}
+      applyCollapsedState();
+    };
+  }
+  applyCollapsedState();
+
+  function eventKey(e) {
+    return String(e.at) + "|" + e.description;
+  }
+
+  function announceWorkerState(state) {
+    const previous = lastWorkerState;
+    lastWorkerState = state;
+    if (previous === null && state === "active") return;
+    if (previous === state) return;
+    const region = $("notice-status");
+    const message = workerStateMessages[state];
+    if (region && message) region.textContent = message;
+  }
+
   const render = (activity) => {
     const reading = last ? clock.format(last.now) + " ART" : "";
     const status = $("live-status");
     const brief = $("live-brief");
+    const summary = $("live-summary");
     const state = offline ? "offline" : last.worker.state;
     for (const id of ["live-work", "live-compact"]) $(id).setAttribute("data-state", state);
+    applyCollapsedState();
+    announceWorkerState(state);
     if (offline) {
-      status.title =
-        status.textContent =
-        brief.textContent =
-          "Sin conexión" + (reading ? " · Última lectura " + reading : "");
+      const offlineText = "Sin conexión" + (reading ? " · Última lectura " + reading : "");
+      status.title = status.textContent = brief.textContent = offlineText;
+      if (summary) summary.textContent = offlineText;
       if (!last) {
         for (const { primary, more } of activityBoard.rows.values())
           primary.textContent = more.textContent = "Actividad no disponible";
@@ -287,15 +443,26 @@
     }
     const { projects, operations, capacity, state: label } = activity ?? groupActivity(last, data);
     const running = operations.filter((item) => item.kind === "running").length;
+    const waiting = operations.filter((item) => item.kind === "wait").length;
     if (!offline) {
       status.textContent = label;
       status.title = "Lectura de las " + reading + " · Se consulta cada 5 segundos";
-      brief.textContent =
-        "Global · " +
-        running +
-        (running === 1 ? " operación" : " operaciones") +
-        " en curso · " +
-        label;
+      const briefParts = [
+        "Global",
+        running + (running === 1 ? " operación" : " operaciones") + " en curso",
+      ];
+      if (waiting) briefParts.push(waiting + " en espera");
+      if (capacity.limit != null) briefParts.push(capacity.used + "/" + capacity.limit + " turnos");
+      briefParts.push(label);
+      brief.textContent = briefParts.join(" · ");
+      if (summary) {
+        const summaryParts = [running + " en curso"];
+        if (waiting) summaryParts.push(waiting + " en espera");
+        if (capacity.limit != null)
+          summaryParts.push(capacity.used + "/" + capacity.limit + " turnos");
+        summaryParts.push(label);
+        summary.textContent = summaryParts.join(" · ");
+      }
     }
     updateLog(operations);
     if (overview()) {
@@ -303,12 +470,20 @@
       for (const [repo, { primary, more }] of activityBoard.rows) {
         const [first, ...others] = projects.get(repo) ?? [];
         if (!first) continue;
-        primary.replaceChildren(
-          activityLine(first),
-          ...(others.length ? [span("live-extra", others.length + " más")] : []),
-        );
+        const primaryEntries = activityEntries([first]);
+        if (others.length) {
+          const extraText = others.length + " más";
+          primaryEntries.push({
+            key: "__extra__",
+            create: () => span("live-extra", extraText),
+            update: (node) => {
+              if (node.textContent !== extraText) node.textContent = extraText;
+            },
+          });
+        }
+        reconcileKeyed(primary, primaryEntries);
         // Expanded rows show the full reading in their own scroll area.
-        more.replaceChildren(activityLine(first), ...others.map(activityLine));
+        reconcileKeyed(more, activityEntries([first, ...others]));
       }
       const general = operations.filter((op) => !projects.has(op.repo));
       // Global operations already appear in Registro. An inline count keeps
@@ -327,17 +502,33 @@
     if (last || offline) render();
   };
 
+  function syncLogPausedBanner(scrolled) {
+    const banner = $("live-log-paused");
+    if (!banner) return;
+    banner.hidden = !scrolled;
+    if (!scrolled) return;
+    const buffered = (last?.events ?? []).filter((e) => !renderedEventKeys.has(eventKey(e))).length;
+    const label = $("live-log-paused-text");
+    const text = buffered
+      ? "Pausado · " + buffered + (buffered === 1 ? " evento nuevo" : " eventos nuevos")
+      : "Pausado";
+    if (label && label.textContent !== text) label.textContent = text;
+  }
+
   // Keep the log live at the top, but leave the reader's position intact
   // while they inspect older events.
   function updateLog(operations) {
     const log = $("live-log");
     if (!log?.isConnected || !$("detail").open) return;
     const stamp = clock.format(last.now) + " ART";
-    const scrolled = log.closest(".dialog-body").scrollTop > 0;
+    const body = log.closest(".dialog-body");
+    const scrolled = (body?.scrollTop ?? 0) > 0;
     if (!scrolled) log.dataset.stamp = stamp;
     $("log-summary").textContent =
       (offline ? "Sin conexión · " : "") + "Todos los proyectos · " + log.dataset.stamp;
+    syncLogPausedBanner(scrolled);
     if (scrolled) return;
+    renderedEventKeys = new Set((last.events ?? []).map(eventKey));
     const events = last.events.map((e) => {
       const parts = e.description.split(" · ");
       const tag = parts.length > 1 ? parts.shift() : "Evento";
@@ -365,34 +556,96 @@
       ),
     );
   }
+  let logScrollBody = null;
+  function detachLogScroll() {
+    logScrollBody?.removeEventListener?.("scroll", handleLogScroll);
+    logScrollBody = null;
+  }
+  function handleLogScroll() {
+    const log = $("live-log");
+    const body = logScrollBody;
+    if (!log?.isConnected || !body || !$("detail")?.open) {
+      detachLogScroll();
+      return;
+    }
+    const scrolled = body.scrollTop > 0;
+    syncLogPausedBanner(scrolled);
+    if (!scrolled && last) updateLog(groupActivity(last, data).operations);
+  }
+  $("detail")?.addEventListener?.("close", detachLogScroll);
+
   for (const trigger of document.querySelectorAll("[data-log]"))
     trigger.onclick = () => {
       const summary = div("log-summary", offline ? "Sin conexión al worker." : "Conectando…");
       summary.id = "log-summary";
+      const pausedText = span("live-log-paused-text", "Pausado");
+      pausedText.id = "live-log-paused-text";
+      const resume = el("button", "text-link", "Ir al inicio");
+      resume.id = "live-log-resume";
+      resume.type = "button";
+      const pausedBanner = div("live-log-paused flex", pausedText, resume);
+      pausedBanner.id = "live-log-paused";
+      pausedBanner.hidden = true;
       const log = div("");
       log.id = "live-log";
-      showDetail("Registro del worker", summary, log);
+      showDetail("Registro del worker", summary, pausedBanner, log);
+      const body = log.closest?.(".dialog-body");
+      resume.onclick = () => {
+        if (body) body.scrollTop = 0;
+        pausedBanner.hidden = true;
+        if (last) updateLog(groupActivity(last, data).operations);
+      };
+      if (logScrollBody !== body) {
+        detachLogScroll();
+        if (body) {
+          logScrollBody = body;
+          body.addEventListener?.("scroll", handleLogScroll);
+        }
+      }
       if (last) updateLog(groupActivity(last, data).operations);
     };
+
+  function publishActivity() {
+    activityBoard.last = last ?? null;
+    activityBoard.offline = offline;
+    if (!offline && last) activityBoard.at = last.now || Date.now();
+    if (activityBoard.listeners) {
+      for (const listener of activityBoard.listeners) listener(activityBoard);
+    }
+  }
 
   async function pollActivity() {
     if (pending || document.hidden) return;
     pending = true;
     let activity;
     try {
-      const response = await fetchDashboard("/dashboard/activity", {
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!response?.ok) throw Error();
-      const snapshot = await response.json();
-      activity = groupActivity(snapshot, data);
-      last = snapshot;
-      offline = false;
+      const init =
+        activityEtag && last
+          ? { signal: AbortSignal.timeout(10000), headers: { "If-None-Match": activityEtag } }
+          : { signal: AbortSignal.timeout(10000) };
+      const response = await fetchDashboard("/dashboard/activity", init);
+      if (!response) return;
+      if (response.status === 304 && last) {
+        const nextEtag = response.headers?.get?.("etag");
+        if (nextEtag) activityEtag = nextEtag;
+        last = { ...last, now: Date.now() };
+        activity = groupActivity(last, data);
+        offline = false;
+      } else {
+        if (!response.ok) throw Error();
+        const nextEtag = response.headers?.get?.("etag");
+        const snapshot = await response.json();
+        activityEtag = nextEtag || null;
+        activity = groupActivity(snapshot, data);
+        last = snapshot;
+        offline = false;
+      }
     } catch {
       offline = true;
     } finally {
       pending = false;
     }
+    publishActivity();
     render(activity);
   }
   void pollActivity();

@@ -25,7 +25,7 @@ Use the exact previous head and the workspace's sent update receipt to bind a sh
 
 ## Recover stalled Bookmark Save tasks
 
-Select at most one stalled task per cycle alongside ordinary reviews. Recheck the current private PR and its complete file metadata, active insights, branch ownership, task, feedback and live base. Ask only the original task for a narrower patch or missing evidence using a durable receipt. Cover stale heads, shared tasks, paused controls, incomplete evidence and restarts. Observe subsequent fresh review and real CI against develop after the worker rollout.
+Select at most one stalled task per cycle alongside ordinary reviews. Recheck the current private PR and its complete file metadata, active insights, branch ownership, task, feedback and live base. Ask only the original task for missing evidence using a durable receipt. Ignore old size exclusions. Recheck evidence requests independently of line count. Cover stale heads, shared tasks, paused controls, incomplete evidence and restarts. Observe subsequent fresh review and real CI against develop after the worker rollout.
 
 ## Inline lint evidence after a reminder
 
@@ -33,7 +33,7 @@ Fingerprint new error-level import restrictions at the beginning of a test file.
 
 ## Keep independent reviews moving during CI
 
-Lower repeat scheduling priority for unselected review receipts checked within the previous three minutes. Continue to verify the exact session and revision on every result. Preserve a selected individual only while the task responds to a confirmed recent completion message for that head. Confirm with saturated rotation, stale input and restart tests.
+During CI, follow the [project selection](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time). Keep new reviews for other PRs queued, collect existing replies for their exact session and revision, and let other projects advance. Preserve a selected individual only while the task responds to a confirmed recent completion message for that head. Confirm with saturated rotation, stale input and restart tests.
 
 ## Per-project runner override
 
@@ -61,7 +61,7 @@ Use the registry to select CI candidates and preserve verified workflow and runn
 
 ## Group selection after an interruption
 
-Start the collection clock at the first verified compatible offer. Keep it across an interrupted pass and expire it on an available pass without a matching source. Use the same readiness predicate in the review loop and the group selector. Verify exact inputs, stale clocks, overlapping repairs, individual billing, other workspaces and preference for compatible groups.
+Start the five-minute collection window before review when a lone new candidate can have a partner. Retain elapsed time across interruptions. If the available peers are incompatible, select the first PR alone without waiting. Use the same readiness predicate in the review loop and the group selector. Verify exact inputs, stale clocks, overlapping repairs, individual billing, other workspaces and preference for compatible groups.
 
 ## Independent PR review and evidence renewal
 
@@ -70,3 +70,5 @@ Apply the shared planner rules for independent reads and keep existing CI and pu
 ## Integration gate
 
 Resolve workflow, gate and required jobs through [project profiles](../../src/project-profiles.ts). Use the trusted installation catalog for the PC agent and keep branch compatibility policy in the review adapter. Never load execution policy from the PR. Inject the gate into the worker so it can change independently of turn allocation, retries and merges. Verify original PRs, combined candidates and PC requests on their actual head and base.
+
+Compare two new imports with empty inventories. A batch candidate without a configured profile or override waits for `ci.yml` and `Verify`. An authorized direct Loop PR can satisfy Loop criterion 15 only with complete proof of absence. Repeat with a configured job or required branch check and verify that both wait for success.

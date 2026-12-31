@@ -174,3 +174,40 @@ Verified with Bun 1.4.5, frozen install, Biome check, lint, formatting, typechec
 - [x] Update the operator guide and help and run local checks (35–36).
 
 Verified the frozen install, Biome, TypeScript, 1,500 Bun tests and 110 offline PC tests on Bun 1.4.5. The query tests cover 200 days of history, Buenos Aires midnight, undated PRs and project scope. In the local Chromium preview, checked 15 widths from 320 to 1440 px, five-digit totals, keyboard filtering, both lists and project selection after reload. The updated worker supplies the full curves. The new UI labels an older worker's 14-day curves separately. No production rollout.
+
+## Project cards and integrated PRs
+
+- [x] Make project activity compact and retain scoped actions and stable refresh (37).
+- [x] Import all GitHub merges into one paginated, read-only PR list (38).
+- [x] Separate technical details, test navigation and sync operator guidance (39).
+- [x] Check layouts in Chromium and run repository gates.
+
+Local verification used Bun 1.4.5, the frozen install, Biome, TypeScript, 1,527 Bun tests and 110 offline PC tests. GitHub fixtures covered new and existing repositories, managed PRs, independent branches, forks, bots, pauses, malformed pages, retries and private pagination. In Chromium, checked 19 widths from 320 to 1440 px and exercised project selection, offline activity, keyboard search and detail focus, filters, order, reload, pagination and the separate diagnostic route. The six example cards took 242 px at 1440 px wide. Verification used simulated data. No live repository import or production rollout.
+
+## Project detail placement
+
+- [x] Keep the cards in place and show one full-width detail below them (40).
+- [x] Verify switching, closing, refresh and responsive layout, update help and run the local checks (40).
+
+Verified locally with the frozen install, Biome, TypeScript, 1,533 Bun tests and 110 offline PC tests. In Chromium, checked the first, middle and last cards at seven widths from 320 to 1440 px. The detail stayed below the full card area with one visible project, including after switching projects in the horizontal strip. Confirmed keyboard and pointer closing, focus return, filtering and navigation with simulated data.
+
+## PR turns and Loop tasks
+
+- [x] Check the initial quota and live refresh with tasks alone and alongside confirmed PR work (41).
+- [x] Keep task visibility, update help and verify the local dashboard tests (41).
+
+Local dashboard fixtures reproduced 2/4 with tasks alone. Verified 0/4 for three tasks across two projects, 1/4 during PR checks and one turn for a review alongside a task. Covered the previous worker's activity format and disconnected polling. Production was unchanged.
+
+## Collapsible live activity and stable polling
+
+- [x] Add `#live-toggle` (`Ocultar detalle` / `Mostrar detalle`), `#live-summary`, and `#live-body` with `<= 690px` default collapsed state and `localStorage` (`stitch-live-collapsed`) persistence across visits and 5-second polls (42).
+- [x] Reconcile live activity nodes in place by key (`reconcileKeyed` / `updateActivityLine`), route worker state transitions through `#notice-status` without `role="status"` on `#live-status`, enrich `#live-brief`, add the sticky `#live-log-paused` banner with **Ir al inicio**, and enforce mobile `>= 44px` touch targets (42).
+- [x] Update `README.md`, dashboard help in `src/page.ts`, `specs/2026-12-24-dashboard-overview/`, and automated tests in `src/dashboard-assets.test.ts`, then run local checks (42).
+
+Verified locally with strict Biome checks (`bun run check`), TypeScript (`bun run typecheck`), dashboard test suites (`bun test src/dashboard.test.ts src/dashboard-assets.test.ts`), and headless Chromium checks at mobile (`390x844`) and desktop (`1440x900`) widths confirming collapsed mobile default, `Mostrar detalle` / `Ocultar detalle` persistence across 5-second polls, 44px touch targets, text selection survival, and scrolled **Registro del worker** pause/resume flow. Production rollout remains separate.
+
+## Task view for side-by-side evaluation
+
+- [x] Add `#tareas` with the PR path, blocker, resolution and next attempt, leaving existing views unchanged (43).
+- [x] Cover classification, a closed queue, pagination and polling, update the operator guide and run local checks (43).
+- [ ] Fran compares it with Resumen and decides whether it replaces it (43).

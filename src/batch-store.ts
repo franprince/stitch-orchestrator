@@ -308,7 +308,13 @@ export class BatchStore {
       .all(Date.now() - 5 * 60_000);
     for (const row of rows) {
       if (enabled && !enabled.has(row.repo)) continue;
-      map.set(row.repo + ":" + row.num + ":" + row.sha, JSON.parse(row.data) as EligibilityStatus);
+      const status = JSON.parse(row.data) as EligibilityStatus;
+      // An older worker stopped before reading any paths. Let fresh GitHub
+      // metadata or the next inspection decide, never infer approval here.
+      const reasons: string[] | undefined =
+        status.status === "excluded" ? status.reasons : undefined;
+      if (reasons?.length === 1 && reasons[0] === "too-many-lines") continue;
+      map.set(row.repo + ":" + row.num + ":" + row.sha, status);
     }
     return map;
   }
@@ -414,23 +420,42 @@ export class BatchStore {
     );
   }
 
-  findPending(repo: Repo) {
-    return parseBatch(
-      this.db
-        .query<BatchRow, [string]>(
-          `SELECT data FROM batches INDEXED BY idx_batches_active_pending
-           WHERE json_extract(data, '$.state') IN (${activePendingSql})
-             AND json_extract(data, '$.state') IN (${pendingSql})
-             AND json_extract(data, '$.repo') = ?
-           ORDER BY rowid DESC
-           LIMIT 1`,
-        )
-        .get(repo),
+  private pendingBatches() {
+    return this.db.query<BatchRow, [string]>(
+      `SELECT data FROM batches INDEXED BY idx_batches_active_pending
+       WHERE json_extract(data, '$.state') IN (${activePendingSql})
+         AND json_extract(data, '$.state') IN (${pendingSql})
+         AND json_extract(data, '$.repo') = ?
+       ORDER BY rowid DESC`,
     );
   }
 
+  findPending(repo: Repo) {
+    return parseBatch(this.pendingBatches().get(repo));
+  }
+
+  findPendingForRepos(repos: Repo[]): Map<Repo, Batch> {
+    const filter = repoFilter(repos);
+    const byRepo = new Map<Repo, Batch>();
+    if (!filter) return byRepo;
+    const rows = this.db
+      .query<BatchRow, string[]>(
+        `SELECT data FROM batches INDEXED BY idx_batches_active_pending
+         WHERE json_extract(data, '$.state') IN (${activePendingSql})
+           AND json_extract(data, '$.state') IN (${pendingSql})
+           AND ${filter.clause}
+         ORDER BY rowid DESC`,
+      )
+      .all(...filter.repos);
+    for (const row of rows) {
+      const batch = parseBatch(row);
+      if (!byRepo.has(batch.repo)) byRepo.set(batch.repo, batch);
+    }
+    return byRepo;
+  }
+
   listPending(repo: Repo) {
-    return this.queryByRepos([repo], `json_extract(data, '$.state') IN (${pendingSql})`);
+    return parseBatches(this.pendingBatches().all(repo));
   }
 
   supersededPRs(repo: Repo) {
@@ -498,6 +523,17 @@ export class BatchStore {
 
   findHeld(repos: Repo[]) {
     return this.queryByRepos(repos, `json_extract(data, '$.state') IN (${heldSql})`);
+  }
+
+  heldWithPC() {
+    return parseBatches(
+      this.db
+        .query<BatchRow, []>(
+          `SELECT data FROM batches WHERE json_extract(data, '$.state') IN (${heldSql})
+          AND json_extract(data, '$.pc') IS NOT NULL ORDER BY rowid DESC`,
+        )
+        .all(),
+    );
   }
 
   findRecovering(repo: Repo) {

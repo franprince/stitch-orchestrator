@@ -87,7 +87,7 @@ async function runUnblock(tasks, current, report, options = {}) {
   while (current() && (queue.length || pending.length)) {
     if (shouldStop()) {
       stopped = true;
-      for (const other of queue) report(other, { result: "stopped" });
+      for (const other of queue) report(other, { result: "stopped", unsent: true });
       for (const other of pending)
         report(other.task, {
           result: "stopped",
@@ -149,13 +149,15 @@ async function runUnblock(tasks, current, report, options = {}) {
       report(task, {
         result: "error",
         aborted: true,
-        error: "Sin confirmación. Revisá el panel y GitHub antes de repetir.",
+        error:
+          "Sin confirmación. Revisá el panel y GitHub antes de repetir. (Excluido del reintento automático)",
       });
       for (const other of queue)
         report(other, {
           result: "error",
           aborted: true,
-          error: "Sin enviar. Actualizá el panel.",
+          unsent: true,
+          error: "Sin enviar · listo para reintentar",
         });
       for (const other of pending)
         report(other.task, {
@@ -350,7 +352,7 @@ function unblockDialog(rows) {
       pickerCooldown.replaceChildren();
     }
     panel.replaceChildren(picker);
-    showDetail("Desbloquear en lote", panel);
+    showDetail("Desbloquear PRs", panel);
   }
 
   next.onclick = () => {
@@ -444,10 +446,22 @@ function unblockDialog(rows) {
     const done = new Set();
     const failed = new Set();
     const deferred = new Set();
+    const retryable = new Map();
+    const unsent = new Set();
+    const unconfirmed = new Set();
     let stopRequested = false;
     let running = false;
+    let retryTimer = 0;
+    const clearRetryTimer = () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = 0;
+      }
+    };
+    const retryTasks = () => tasks.map((t) => retryable.get(prKey(t.r))).filter(Boolean);
     const progress = el("p", "");
     progress.setAttribute("role", "status");
+    const resultsCooldown = div("");
     const formatCounts = () => {
       const parts = [done.size + " de " + total];
       if (failed.size) parts.push(failed.size + " con error");
@@ -495,7 +509,15 @@ function unblockDialog(rows) {
       "Detener",
     );
     const footer = actions(stop);
-    panel.replaceChildren(progress, closeConfirm.node, list, proposalsSection, footer);
+    panel.replaceChildren(
+      progress,
+      closeConfirm.node,
+      resultsCooldown,
+      list,
+      proposalsSection,
+      footer,
+    );
+    $("detail").addEventListener("close", clearRetryTimer, { once: true });
     showDetail("Resultado por PR", panel);
     const activeLabel = (task, poll) => {
       if (poll) return "Consultando estado…";
@@ -518,16 +540,224 @@ function unblockDialog(rows) {
       stopped: "Detenido antes de enviar",
     };
     let remainingProposals = [];
+    let lastOutcome = null;
+    let offeredRetry = [];
+
+    function retryState() {
+      const allRetry = retryTasks();
+      const retryAt = activeGithubRetryAt();
+      const discardRetry = allRetry.filter((t) => t.action === "discard");
+      const immediateRetry = allRetry.filter((t) => t.action !== "discard");
+      const cooldownBlocksDiscard = retryAt > 0 && discardRetry.length > 0;
+      const cooldownBlocksAll = cooldownBlocksDiscard && immediateRetry.length === 0;
+      const runnableRetry = cooldownBlocksDiscard ? immediateRetry : allRetry;
+      const blockedCount = cooldownBlocksDiscard ? discardRetry.length : 0;
+      return {
+        allRetry,
+        retryAt,
+        cooldownBlocksDiscard,
+        cooldownBlocksAll,
+        runnableRetry,
+        blockedCount,
+      };
+    }
+
+    function renderSummary(outcome) {
+      const counts = formatCounts();
+      const { runnableRetry, blockedCount } = retryState();
+      const runnableCount = runnableRetry.length;
+      const unsentCount = unsent.size;
+      const unconfirmedCount = unconfirmed.size;
+      const unconfirmedNote =
+        unconfirmedCount === 1
+          ? "Revisá el PR sin confirmación en GitHub"
+          : unconfirmedCount > 1
+            ? "Revisá los " + unconfirmedCount + " PRs sin confirmación en GitHub"
+            : "";
+      const retryGeneralNote =
+        runnableCount > 0 && blockedCount > 0
+          ? "Podés reintentar " +
+            (runnableCount === 1 ? "1 PR pendiente" : runnableCount + " PRs pendientes") +
+            " ahora; " +
+            (blockedCount === 1 ? "1 cierre queda" : blockedCount + " cierres quedan") +
+            " en pausa por la cuota de GitHub."
+          : runnableCount > 0
+            ? runnableCount === 1
+              ? "Podés reintentar 1 PR pendiente desde acá."
+              : "Podés reintentar " + runnableCount + " PRs pendientes desde acá."
+            : blockedCount > 0
+              ? blockedCount === 1
+                ? "Podrás reintentar 1 cierre pendiente cuando finalice el límite de GitHub."
+                : "Podrás reintentar " +
+                  blockedCount +
+                  " cierres pendientes cuando finalice el límite de GitHub."
+              : "";
+      const retryAbortedNote =
+        unsentCount > 0
+          ? blockedCount > 0
+            ? (unsentCount === 1
+                ? "1 PR quedó sin enviar"
+                : unsentCount + " PRs quedaron sin enviar") +
+              "; " +
+              retryGeneralNote.charAt(0).toLowerCase() +
+              retryGeneralNote.slice(1)
+            : unsentCount === runnableCount
+              ? unsentCount === 1
+                ? "1 PR quedó sin enviar y podés reintentarlo ahora."
+                : unsentCount + " PRs quedaron sin enviar y podés reintentarlos ahora."
+              : (unsentCount === 1
+                  ? "1 PR quedó sin enviar"
+                  : unsentCount + " PRs quedaron sin enviar") +
+                " y podés reintentar " +
+                runnableCount +
+                " PRs pendientes desde acá."
+          : retryGeneralNote;
+      if (outcome?.aborted) {
+        progress.className = "orange";
+        progress.setAttribute("role", "alert");
+        if (unconfirmedNote && retryAbortedNote) {
+          progress.textContent =
+            "Envío interrumpido por un error de red (" +
+            counts +
+            "). " +
+            unconfirmedNote +
+            "; " +
+            (unsentCount > 0
+              ? retryAbortedNote
+              : retryAbortedNote.charAt(0).toLowerCase() + retryAbortedNote.slice(1));
+        } else if (unconfirmedNote) {
+          progress.textContent =
+            "Envío interrumpido por un error de red (" +
+            counts +
+            "). " +
+            unconfirmedNote +
+            " antes de repetir.";
+        } else if (retryAbortedNote) {
+          progress.textContent =
+            "Envío interrumpido por un error de red (" + counts + "). " + retryAbortedNote;
+        } else {
+          progress.textContent =
+            "Envío interrumpido por un error de red (" +
+            counts +
+            "). Revisá el panel y GitHub antes de repetir los pendientes.";
+        }
+      } else if (outcome?.stopped) {
+        if (unconfirmedNote && retryGeneralNote) {
+          progress.textContent =
+            "Envío detenido (" + counts + "). " + unconfirmedNote + "; " + retryGeneralNote;
+        } else if (retryGeneralNote) {
+          progress.textContent =
+            "Envío detenido (" +
+            counts +
+            "). Los PRs ya procesados conservaron su resultado. " +
+            retryGeneralNote;
+        } else if (unconfirmedNote) {
+          progress.textContent = "Envío detenido (" + counts + "). " + unconfirmedNote + ".";
+        } else {
+          progress.textContent =
+            "Envío detenido (" + counts + "). Los PRs ya procesados conservaron su resultado.";
+        }
+      } else if (unconfirmedNote && retryGeneralNote) {
+        progress.textContent = counts + " · " + unconfirmedNote + "; " + retryGeneralNote;
+      } else if (retryGeneralNote) {
+        progress.textContent = counts + " · " + retryGeneralNote;
+      } else if (unconfirmedNote) {
+        progress.textContent = counts + " · " + unconfirmedNote + ".";
+      } else {
+        progress.textContent =
+          counts + " · Consultá el resultado de cada PR antes de repetir una acción.";
+      }
+    }
+
+    function renderCooldownCallout(retryAt, blocksAll) {
+      resultsCooldown.replaceChildren();
+      if (retryAt > 0 && typeof githubRestCallout === "function") {
+        resultsCooldown.append(
+          githubRestCallout(
+            retryAt,
+            blocksAll
+              ? "Los cierres de PR en GitHub están en pausa hasta el reinicio de la cuota. Podrás reintentar los pendientes cuando finalice el límite."
+              : "Los cierres de PR en GitHub están en pausa hasta el reinicio de la cuota. Podés reintentar ahora los demás PRs pendientes.",
+          ),
+        );
+      }
+    }
+
+    function scheduleRetryRefresh(retryAt, blocksAll, retryBtn) {
+      clearRetryTimer();
+      const timeoutMs = Math.max(0, retryAt - Date.now()) + 50;
+      if (timeoutMs > 2147483647) return;
+      retryTimer = setTimeout(() => {
+        retryTimer = 0;
+        if (!current() || running) return;
+        const nextRetryAt = activeGithubRetryAt();
+        if (nextRetryAt > 0) {
+          if (nextRetryAt !== retryAt) renderCooldownCallout(nextRetryAt, blocksAll);
+          scheduleRetryRefresh(nextRetryAt, blocksAll, retryBtn);
+          return;
+        }
+        syncRetryControls(retryBtn);
+      }, timeoutMs);
+    }
+
+    function syncRetryControls(retryBtn) {
+      clearRetryTimer();
+      resultsCooldown.replaceChildren();
+      if (!retryBtn) {
+        offeredRetry = [];
+        return;
+      }
+      const { allRetry, retryAt, cooldownBlocksDiscard, cooldownBlocksAll, runnableRetry } =
+        retryState();
+      offeredRetry = runnableRetry;
+      const retryCount = cooldownBlocksAll ? allRetry.length : runnableRetry.length;
+      retryBtn.textContent = "Reintentar pendientes (" + retryCount + ")";
+      retryBtn.disabled = cooldownBlocksAll;
+      if (cooldownBlocksDiscard) {
+        renderCooldownCallout(retryAt, cooldownBlocksAll);
+        scheduleRetryRefresh(retryAt, cooldownBlocksAll, retryBtn);
+      }
+      if (lastOutcome && !lastOutcome.sessionExpired) renderSummary(lastOutcome);
+    }
 
     function renderProposals() {
+      clearRetryTimer();
+      resultsCooldown.replaceChildren();
       proposalsSection.replaceChildren();
+      offeredRetry = [];
+      const allRetry = retryTasks();
+      const controls = [close];
+      let disableProposals = null;
+      if (allRetry.length) {
+        const retryBtn = el("button", remainingProposals.length ? "btn" : "btn primary");
+        retryBtn.onclick = () => {
+          if (running || retryBtn.disabled) return;
+          const activeCooldown = activeGithubRetryAt() > 0;
+          const offeredKeys = new Set(offeredRetry.map((t) => prKey(t.r)));
+          const target = retryTasks().filter(
+            (t) => offeredKeys.has(prKey(t.r)) && (!activeCooldown || t.action !== "discard"),
+          );
+          if (!target.length) {
+            syncRetryControls(retryBtn);
+            return;
+          }
+          disableProposals?.();
+          return runPass(target, { retryPass: true });
+        };
+        syncRetryControls(retryBtn);
+        controls.push(retryBtn);
+      }
       if (!remainingProposals.length) {
-        footer.replaceChildren(close);
+        footer.replaceChildren(...controls);
         return;
       }
       const apply = el("button", "btn primary");
       const all = check();
       const picks = [];
+      disableProposals = () => {
+        all.disabled = true;
+        for (const { input } of picks) input.disabled = true;
+      };
       function update() {
         const n = picks.filter(({ input }) => input.checked).length;
         all.checked = n === picks.length;
@@ -554,26 +784,32 @@ function unblockDialog(rows) {
       apply.onclick = () => {
         const chosen = picks.filter(({ input }) => input.checked);
         if (!chosen.length) return;
-        all.disabled = true;
-        for (const { input } of picks) input.disabled = true;
+        disableProposals();
         return runPass(chosen, { secondPass: true });
       };
       update();
-      footer.replaceChildren(close, apply);
+      controls.push(apply);
+      footer.replaceChildren(...controls);
     }
 
-    async function runPass(passTasks, { secondPass = false } = {}) {
+    async function runPass(passTasks, { secondPass = false, retryPass = false } = {}) {
+      clearRetryTimer();
+      resultsCooldown.replaceChildren();
+      offeredRetry = [];
       stopRequested = false;
       stop.disabled = false;
       stop.textContent = "Detener";
       progress.className = "";
       progress.setAttribute("role", "status");
-      if (secondPass) {
+      if (secondPass || retryPass) {
         for (const task of passTasks) {
           const key = prKey(task.r);
           done.delete(key);
           failed.delete(key);
           deferred.delete(key);
+          retryable.delete(key);
+          unsent.delete(key);
+          unconfirmed.delete(key);
           const status = states.get(key);
           if (status) {
             status.className = "muted";
@@ -600,8 +836,10 @@ function unblockDialog(rows) {
             const rateLimitDetail = state.deferred
               ? "Cierre postergado sin enviar."
               : "No se cerró el PR.";
+            const isTerminalStatusError =
+              task.action === "status" && state.result === "error" && !state.aborted;
             if (status) {
-              status.textContent =
+              const baseText =
                 state.error ||
                 (state.result === "rate_limited"
                   ? typeof githubRateLimitMessage === "function"
@@ -609,6 +847,10 @@ function unblockDialog(rows) {
                     : "GitHub limitó las consultas REST. " + rateLimitDetail
                   : messages[state.result]) ||
                 "Revisá el estado del PR.";
+              status.textContent = isTerminalStatusError
+                ? baseText +
+                  " Pedí una nueva propuesta eligiendo modelo y autorizando la facturación por API."
+                : baseText;
               status.className = ["proposed", "applied", "queued", "discarded"].includes(
                 state.result,
               )
@@ -620,12 +862,36 @@ function unblockDialog(rows) {
             }
             if (state.result === "proposed") nextProposals.push({ r: task.r, state });
             if (
-              secondPass &&
+              (secondPass || task.action === "apply") &&
               !state.aborted &&
               !["preparing", "applying", "session_expired"].includes(state.result) &&
               !(state.result === "stopped" && !state.error)
             ) {
               settledApplyKeys.add(key);
+            }
+            const isQueuedStopped = state.result === "stopped" && !state.error;
+            const isQueuedAborted = state.result === "error" && state.aborted && state.unsent;
+            const isRetryableOutcome =
+              task.action !== "apply" &&
+              (isQueuedStopped ||
+                isQueuedAborted ||
+                state.result === "rate_limited" ||
+                (state.result === "error" && !state.aborted && !isTerminalStatusError));
+            const isUnconfirmedOutcome =
+              (state.result === "error" && state.aborted && !state.unsent) ||
+              (state.result === "stopped" && Boolean(state.error)) ||
+              state.result === "unknown" ||
+              state.result === "unconfirmed";
+            if (isRetryableOutcome) {
+              retryable.set(key, task);
+              unconfirmed.delete(key);
+              if (isQueuedStopped || isQueuedAborted) unsent.add(key);
+              else unsent.delete(key);
+            } else {
+              retryable.delete(key);
+              unsent.delete(key);
+              if (isUnconfirmedOutcome) unconfirmed.add(key);
+              else unconfirmed.delete(key);
             }
             if (state.result === "rate_limited") {
               deferred.add(key);
@@ -664,12 +930,19 @@ function unblockDialog(rows) {
         closeConfirm.clear();
         if (current() && typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
       }
-      if (!current()) return refresh();
-      if (secondPass) {
-        remainingProposals = remainingProposals.filter(({ r }) => !settledApplyKeys.has(prKey(r)));
+      if (!current()) {
+        clearRetryTimer();
+        return refresh();
+      }
+      if (secondPass || retryPass) {
+        const nextByKey = new Map(nextProposals.map((item) => [prKey(item.r), item]));
+        remainingProposals = remainingProposals
+          .filter(({ r }) => !settledApplyKeys.has(prKey(r)) && !nextByKey.has(prKey(r)))
+          .concat(nextProposals);
       } else {
         remainingProposals = nextProposals;
       }
+      lastOutcome = outcome;
       const counts = formatCounts();
       if (outcome?.sessionExpired) {
         progress.className = "orange";
@@ -684,18 +957,7 @@ function unblockDialog(rows) {
         footer.replaceChildren(close, signIn);
         return;
       }
-      if (outcome?.aborted) {
-        progress.className = "orange";
-        progress.setAttribute("role", "alert");
-        progress.textContent =
-          "Envío interrumpido por un error de red (" +
-          counts +
-          "). Revisá el panel y GitHub antes de repetir los pendientes.";
-      } else {
-        progress.textContent = outcome?.stopped
-          ? "Envío detenido (" + counts + "). Los PRs ya procesados conservaron su resultado."
-          : counts + " · Consultá el resultado de cada PR antes de repetir una acción.";
-      }
+      renderSummary(outcome);
       renderProposals();
     }
 

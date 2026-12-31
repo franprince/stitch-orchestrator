@@ -30,70 +30,56 @@ function confirmReview(r) {
     "btn primary",
     submit,
     async () => {
-      send.disabled = cancel.disabled = true;
-      mutation.setSubmitting(codex ? "Enviando solicitud a Codex…" : "Encolando revisión…");
-      const notifyDetached = createDetachedNotifier(send, pr);
-      try {
-        const res = await postForm(
-          codex ? "/dashboard/codex-review" : "/dashboard/review",
-          { repo: r.repo, pr: r.num, sha: r.sha, batch: r.batchId || "" },
-          { timeoutMs: codex ? 45000 : 15000, staleStatuses: [400, 409], autoRotateCsrf: false },
-        );
-        if (res.reloaded) return;
-        if (res.stale) {
-          const message =
-            "Cambió el PR, la cola o la configuración. Actualizá el panel para ver el estado actual.";
-          mutation.setStale(message);
-          notifyDetached(message);
-          return;
-        }
-        const { csrf, result, commentId, retryAt } = res.data;
-        if (result === "rate_limited") {
-          syncGithubRetryAt(retryAt);
-          const message = githubRateLimitMessage(retryAt, "No se publicó ningún comentario.");
-          mutation.setError(message, { recoverable: true });
-          notifyDetached(message);
-          return;
-        }
-        if (result === "refused" || result === "unavailable") {
-          const message =
-            result === "refused"
-              ? "GitHub rechazó el comentario. Revisá los permisos y el cupo antes de reintentar."
-              : "No se pudo verificar el PR en GitHub. No se publicó ningún comentario.";
-          mutation.setError(message, { recoverable: true });
-          notifyDetached(message);
-          return;
-        }
-        updateCsrf(csrf);
-        const nextAction = codex
-          ? { kind: "codex", status: result, commentId, requested: Date.now() }
-          : { status: "queued" };
-        r.reviewAction = nextAction;
-        const cached = data.rows?.find(
-          (x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha,
-        );
-        if (cached) cached.reviewAction = nextAction;
-        if (send.isConnected) $("detail").close();
-        display();
-        void refresh();
-        if (result === "unknown")
-          notice(
-            "Envío sin confirmar para " +
-              pr +
-              ". Revisá el PR en GitHub. Stitch no repetirá el pedido.",
-            true,
-          );
-        else if (codex)
-          notice("Revisión solicitada a Codex para " + pr + ". El merge queda en tus manos.");
-        else
-          notice(
-            "Revisión en cola para " + pr + ". El worker verificará el commit antes de enviarlo.",
-          );
-      } catch {
-        const message = "Sin confirmación. Actualizá el panel antes de volver a pedir la revisión.";
-        mutation.setError(message, { recoverable: false, showRefresh: true });
-        notifyDetached(message);
-      }
+      await submitPrModalAction({
+        pr,
+        submitButton: send,
+        cancelButton: cancel,
+        mutation,
+        submittingMessage: codex ? "Enviando solicitud a Codex…" : "Encolando revisión…",
+        path: codex ? "/dashboard/codex-review" : "/dashboard/review",
+        params: { repo: r.repo, pr: r.num, sha: r.sha, batch: r.batchId || "" },
+        requestOptions: { timeoutMs: codex ? 45000 : 15000, autoRotateCsrf: false },
+        staleMessage:
+          "Cambió el PR, la cola o la configuración. Actualizá el panel para ver el estado actual.",
+        rateLimitDetail: "No se publicó ningún comentario.",
+        unknownErrorMessage:
+          "Sin confirmación. Actualizá el panel antes de volver a pedir la revisión.",
+        onResponse: (responseData, notifyDetached) => {
+          const { csrf, result, commentId } = responseData;
+          if (result === "refused" || result === "unavailable") {
+            const message =
+              result === "refused"
+                ? "GitHub rechazó el comentario. Revisá los permisos y el cupo antes de reintentar."
+                : "No se pudo verificar el PR en GitHub. No se publicó ningún comentario.";
+            mutation.setError(message, { recoverable: true });
+            notifyDetached(message);
+            return;
+          }
+          updateCsrf(csrf);
+          const nextAction = codex
+            ? { kind: "codex", status: result, commentId, requested: Date.now() }
+            : { status: "queued" };
+          r.reviewAction = nextAction;
+          const idx = findCachedRowIndex(r);
+          if (idx >= 0) data.rows[idx].reviewAction = nextAction;
+          if (send.isConnected) $("detail").close();
+          display();
+          void refresh();
+          if (result === "unknown")
+            notice(
+              "Envío sin confirmar para " +
+                pr +
+                ". Revisá el PR en GitHub. Stitch no repetirá el pedido.",
+              true,
+            );
+          else if (codex)
+            notice("Revisión solicitada a Codex para " + pr + ". El merge queda en tus manos.");
+          else
+            notice(
+              "Revisión en cola para " + pr + ". El worker verificará el commit antes de enviarlo.",
+            );
+        },
+      });
     },
     icon("play"),
     submit,
@@ -126,7 +112,7 @@ function confirmReview(r) {
       "",
       codex
         ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
-        : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada lote consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop.",
+        : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada intento de integración consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop.",
     ),
     ...(retryAt > 0 && !codex ? [githubRestQueuedNote(retryAt)] : []),
     ...(!codex && data.quota?.order && !data.quota.order.includes(r.repo)
@@ -178,9 +164,8 @@ function retryScopeAction(r, loop = false) {
         const nextEligibility = { status: "waiting", source: "worker", reason: "astra-pending" };
         if (r.eligibility?.status === "excluded" && r.eligibility.reasons?.includes("astra-error"))
           r.eligibility = nextEligibility;
-        const cached = data.rows?.find(
-          (x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha,
-        );
+        const idx = findCachedRowIndex(r);
+        const cached = idx >= 0 ? data.rows[idx] : null;
         if (
           cached?.eligibility?.status === "excluded" &&
           cached.eligibility.reasons?.includes("astra-error")

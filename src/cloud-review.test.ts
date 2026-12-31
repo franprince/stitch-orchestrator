@@ -3,7 +3,7 @@ import { previewCloud } from "../tools/review-cloud";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { type API, GitHubError } from "./github";
-import { batchSummaries, classify, summarize } from "./metrics";
+import { batchSummaries, classify, Metrics, summarize } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
@@ -2085,4 +2085,87 @@ test("a confirmed timeout after GitHub reviews rechecks original feedback before
       clock.mockRestore();
     }
   }
+});
+
+test("an edited summary near the beginning of a long discussion resumes review for its exact head", async () => {
+  const sha = code.head_sha;
+  const comments = Array.from({ length: 58 }, (_, i) => ({
+    id: 200 + i,
+    user: { login: "reader", type: "User" },
+    body: "note",
+  }));
+  const nodes = [summary(), ...comments].map((c) => ({
+    author: { login: c.user.login, __typename: c.user.type },
+    body: c.body,
+  }));
+  const db = new Queue().db;
+  const metrics = new Metrics(db);
+  let mode = "short";
+  const request = (async (_url: unknown, init: RequestInit) => {
+    const { query, variables } = JSON.parse(String(init.body));
+    if (query.includes("query Discussion")) {
+      expect(variables).toMatchObject({ num: 156, cursor: "next" });
+      const pullRequest = {
+        headRefOid: mode === "changed" ? css.head_sha : sha,
+        comments: { nodes: [nodes[0]], pageInfo: { hasNextPage: false } },
+      };
+      return Response.json({ data: { repository: { pullRequest } } });
+    }
+    const pr = {
+      number: 156,
+      state: "OPEN",
+      title: "Old PR",
+      updatedAt: new Date().toISOString(),
+      headRefOid: sha,
+      headRefName: "stitch/old",
+      baseRefName: "develop",
+      isDraft: false,
+      files: { totalCount: 1, nodes: [{ path: "src/test.ts", changeType: "MODIFIED" }] },
+      commits: { totalCount: 1 },
+      additions: 3,
+      deletions: 1,
+      labels: { nodes: [] },
+      reviews: { totalCount: 0, nodes: [] },
+      comments: {
+        nodes:
+          mode === "short"
+            ? query.includes("comments(first:100)")
+              ? nodes
+              : nodes.slice(-10)
+            : Array(100).fill(nodes[1]),
+        pageInfo: { hasNextPage: mode !== "short", endCursor: "next" },
+      },
+    };
+    return Response.json({
+      data: { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [pr] } } },
+    });
+  }) as typeof fetch;
+  await metrics.sync(repo, request);
+  expect(metrics.rows()[0]?.codexReview).toBe("CLEAN");
+  mode = "paged";
+  await metrics.sync(repo, request);
+  expect(metrics.rows()[0]?.codexReview).toBe("CLEAN");
+  mode = "changed";
+  await metrics.sync(repo, request);
+  expect(metrics.rows()[0]?.codexReview).toBeUndefined();
+});
+
+test("long discussions require complete, distinct issue comment pages before approval", async () => {
+  const first = Array.from({ length: 100 }, (_, i) => ({ id: i + 200, user: bot, body: "note" }));
+  const feedback = (tail: unknown[], last?: unknown[]) =>
+    githubFeedback(async (path) => {
+      if (path === "issues/" + code.pr + "/comments?per_page=100") return first;
+      if (path === "issues/" + code.pr + "/comments?per_page=100&page=2") return tail;
+      if (last && path === "issues/" + code.pr + "/comments?per_page=100&page=3") return last;
+      if (path === "pulls/" + code.pr + "/reviews?per_page=100") return [];
+      throw Error("unexpected page");
+    }, code);
+  expect((await feedback([summary()])).verdict).toBe("ok");
+  expect((await feedback([summary(css)])).verdict).toBeUndefined();
+  await expect(feedback([first[0], summary()])).rejects.toThrow();
+  await expect(feedback([summary(), { ...summary(), id: 101 }])).rejects.toThrow();
+  const second = first.map((c) => ({ ...c, id: c.id + 100 }));
+  expect((await feedback(second, [summary()])).verdict).toBe("ok");
+  const third = first.map((c) => ({ ...c, id: c.id + 200 }));
+  await expect(feedback(second, third)).rejects.toThrow("Listado de reviews incompleto");
 });

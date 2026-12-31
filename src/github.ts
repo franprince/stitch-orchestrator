@@ -1,4 +1,4 @@
-import { prRunsPath } from "./ci-config";
+import { prRunsPath, runJobsPath } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import { jobLog } from "./dependency-log";
 import { reviewable } from "./eligibility";
@@ -15,6 +15,13 @@ type GitHubOptions = {
   timeoutMs?: number;
   request?: typeof fetch;
   token?: string;
+};
+
+type RepositoryOptions = {
+  timeoutMs?: number;
+  token?: string;
+  signal?: AbortSignal;
+  env?: Record<string, string | undefined>;
 };
 
 // Keep write authority at the GitHub boundary. The planner never selects
@@ -37,7 +44,10 @@ export function publicationAccess(
 
 export function github(repo: Repo, options?: GitHubOptions): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
-  return repository(repo, options?.request, false, options?.timeoutMs, options?.token);
+  return repository(repo, options?.request, false, {
+    timeoutMs: options?.timeoutMs,
+    token: options?.token,
+  });
 }
 
 // Manual conflict resolution never registers the orchestrator as a batch
@@ -95,6 +105,8 @@ function pullRead(pr: number): (path: string) => boolean {
     pull,
     "branches/develop",
     "issues/" + pr + "/comments?per_page=100",
+    "issues/" + pr + "/comments?per_page=100&page=2",
+    "issues/" + pr + "/comments?per_page=100&page=3",
     pull + "/reviews?per_page=100",
     pull + "/comments?per_page=100",
   ]);
@@ -119,6 +131,7 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
       method === "GET" &&
       (sharedRead(path) ||
         /^contents\/biome\.json\?ref=[a-f0-9]{40}$/.test(path) ||
+        /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path) ||
         /^contents\/\.github\/workflows\/(?:ci|container-release)\.yml\?ref=[a-f0-9]{40}$/.test(
           path,
         ) ||
@@ -202,22 +215,44 @@ function observeQuota(res: Response) {
   }
 }
 
+// The optional inventory fallback only needs conditional GETs, even for
+// imports that have no branch writer. Share the normal REST quota guard.
+export function priorityActions(
+  repo: string,
+  request: typeof fetch,
+  signal: AbortSignal,
+  env: Record<string, string | undefined>,
+) {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, request, true, { signal, env });
+  return {
+    runs: (head: string) => {
+      if (!/^[a-f0-9]{40}$/.test(head)) throw Error("Invalid head");
+      return api(prRunsPath(head));
+    },
+    jobs: (id: number) => {
+      if (!Number.isSafeInteger(id) || id < 1) throw Error("Invalid run");
+      return api(runJobsPath(id));
+    },
+  };
+}
+
 function repository(
   repo: Repo,
   request?: typeof fetch,
   cacheReads = false,
-  timeoutMs = 30000,
-  configuredToken?: string,
+  options: RepositoryOptions = {},
 ): API {
+  const { timeoutMs = 30000, token: configuredToken, signal, env = process.env } = options;
   return async (path, method = "GET", body) => {
-    const token = configuredToken ?? process.env.GITHUB_TOKEN;
+    const token = configuredToken ?? env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
     if (restToken !== token) {
       restToken = token;
       retryAt = 0;
       validators.clear();
     }
-    if (githubRetryAt(token)) throw new GitHubError(429, method, path);
+    if (retryAt > Date.now()) throw new GitHubError(429, method, path);
     const log = method === "GET" && /^actions\/jobs\/[1-9]\d*\/logs$/.test(path);
     const key = repoPath(repo, path);
     const revalidate =
@@ -233,7 +268,7 @@ function repository(
       },
       redirect: log ? "manual" : "error",
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal ?? AbortSignal.timeout(timeoutMs),
     });
     apiQuotas.observe("GitHub REST", res);
     if (restToken === token) observeQuota(res);

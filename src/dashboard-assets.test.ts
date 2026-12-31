@@ -20,13 +20,13 @@ import {
 } from "./ui/frame";
 import { Worker } from "./worker";
 
-function createTestPanel() {
+function createTestPanel(repos = ["nihongo-renshuu"]) {
   const queue = new Queue();
   const panel = new Dashboard(
     new Worker(queue),
     new Releases(queue.db),
-    ["nihongo-renshuu"],
-    ["nihongo-renshuu"],
+    repos,
+    repos,
     new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
   );
   const sid = "a".repeat(64);
@@ -990,6 +990,33 @@ test("one live row per project retains concurrent work, scoped waits and events 
   expect(row("two")).not.toContain("task 5");
   expect(row("bookmark-save")).not.toContain("#178");
   expect(get("live-status").textContent).not.toContain("Sin conexión");
+  const tasks = [
+    { repo: "two", stage: "2 tareas de Stitch", tasks: 2, pr: 42 },
+    { repo: "new-import", stage: "Tarea de Stitch", tasks: 1 },
+  ];
+  const loops = [
+    snapshot.loops[0],
+    snapshot.loops[1],
+    { ...snapshot.loops[2], repo: "new-import" },
+  ];
+  for (const usage of [
+    { active: [], background: tasks, reserved: [] },
+    { active: tasks, reserved: [] },
+  ]) {
+    response = Response.json({ ...snapshot, usage, loops });
+    await poll();
+    expect(capacity).toEqual({ used: 0, limit: 4, reserved: 0 });
+    expect(row("two")).toContain("task 1");
+    expect(row("new-import")).toContain("task 2");
+  }
+  response = Response.json({
+    ...snapshot,
+    usage: { active: [{ repo: "one", stage: "CI", pr: 463 }], background: tasks, reserved: [] },
+    loops,
+  });
+  await poll();
+  expect(capacity).toEqual({ used: 1, limit: 4, reserved: 0 });
+  expect(row("one")).toContain("PR #463");
   response = Response.json({
     ...snapshot,
     usage: {
@@ -1002,9 +1029,898 @@ test("one live row per project retains concurrent work, scoped waits and events 
     held: [],
   });
   await poll();
-  expect(capacity).toEqual({ used: 2, limit: 4, reserved: 0 });
+  expect(capacity).toEqual({ used: 1, limit: 4, reserved: 0 });
   expect(row("two")).toContain("task 0");
   expect(row("two")).toContain("Revisión de Codex");
   expect(row("two")).toContain("PR #88");
   expect(get("live-brief").textContent).toContain("2 operaciones en curso");
+  expect(get("live-brief").textContent).toContain("1/4 turnos");
+  expect(get("live-summary").textContent).toContain("2 en curso");
+  expect(get("live-summary").textContent).toContain("1/4 turnos");
+});
+
+test("live activity uses keyed in-place updates, announces only state transitions, and shows a paused banner in scrolled logs", async () => {
+  const { panel, cookie } = createTestPanel();
+  const pageRes = await panel.handle(
+    new Request("http://127.0.0.1/dashboard", { headers: { cookie } }),
+  );
+  const html = await pageRes.text();
+  expect(html).toContain('<span id="live-status">Conectando…</span>');
+  expect(html).not.toContain('id="live-status" role="status"');
+  expect(html).toContain('id="live-toggle"');
+  expect(html).toContain('aria-controls="live-body"');
+  expect(html).toContain('id="live-summary"');
+  expect(html).toContain('id="live-body"');
+  expect(html.indexOf('<h1 id="title">')).toBeGreaterThan(-1);
+  expect(html.indexOf('<h2 id="overview-title"')).toBeGreaterThan(html.indexOf('<h1 id="title">'));
+  expect(Buffer.byteLength(html, "utf8")).toBeLessThan(60 * 1024);
+  const helpDialog = html.match(/<dialog id="help"[\s\S]*?<\/dialog>/)?.[0];
+  expect(helpDialog).toBeDefined();
+  expect(helpDialog).toContain("PRs compatibles en la misma etapa");
+  expect(helpDialog).not.toMatch(/\n[ \t]+/);
+
+  const pageSource = readFileSync(join(import.meta.dir, "page.ts"), "utf8");
+  expect(pageSource).not.toContain("compactHtml");
+  expect(pageSource).toMatch(/<\/main>\n\$\{help\}\n<dialog id="detail"/);
+
+  const panelCss = readFileSync(join(import.meta.dir, "ui", "panel.css"), "utf8");
+  const processingCss = readFileSync(join(import.meta.dir, "ui", "processing.css"), "utf8");
+  expect(panelCss).toContain(
+    ".board-head .text-link,\n  .board-head [data-log] {\n    min-height: 44px;",
+  );
+  expect(processingCss).toContain(
+    "#live-compact a,\n  #live-compact button,\n  #live-log-resume {\n    min-height: 44px;",
+  );
+
+  const script = uiText("activity.js");
+  const now = Date.UTC(2026, 3, 18, 12, 0, 0);
+
+  let selectedNode: FakeNode | null = null;
+  const containsNode = (root: FakeNode, target: FakeNode | null): boolean => {
+    if (!target) return false;
+    if (root === target) return true;
+    return root.children.some((child) => containsNode(child, target));
+  };
+
+  class FakeNode {
+    nodeType = 1;
+    tagName: string;
+    className: string;
+    id = "";
+    type = "";
+    hidden = false;
+    open = false;
+    isConnected = true;
+    dataset: Record<string, string> = {};
+    children: FakeNode[] = [];
+    childNodes: (FakeNode | { nodeType: number; text: string; remove: () => void })[] = [];
+    parentNode: FakeNode | null = null;
+    onclick: (() => void) | null = null;
+    private _text = "";
+    private listeners = new Map<string, (() => void)[]>();
+    scrollTop = 0;
+
+    constructor(tag: string, className = "", ...content: unknown[]) {
+      this.tagName = tag;
+      this.className = className;
+      this.append(...content);
+    }
+
+    get textContent(): string {
+      if (this.children.length === 0) return this._text;
+      return this.childNodes.map((c) => (c instanceof FakeNode ? c.textContent : c.text)).join("");
+    }
+    set textContent(v: string) {
+      this._text = String(v);
+      this.children = [];
+      this.childNodes = [];
+    }
+
+    setAttribute() {}
+
+    append(...items: unknown[]) {
+      for (const item of items) {
+        if (item instanceof FakeNode) {
+          item.remove();
+          item.parentNode = this;
+          item.isConnected = true;
+          this.children.push(item);
+          this.childNodes.push(item);
+        } else if (item != null) {
+          const textNode = {
+            nodeType: 3,
+            text: String(item),
+            remove: () => {
+              this.childNodes = this.childNodes.filter((n) => n !== textNode);
+            },
+          };
+          this.childNodes.push(textNode);
+          if (this.children.length === 0) this._text += String(item);
+        }
+      }
+    }
+
+    insertBefore(node: FakeNode, ref: FakeNode | null) {
+      node.remove();
+      node.parentNode = this;
+      if (!ref) {
+        this.children.push(node);
+        this.childNodes.push(node);
+      } else {
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        const nIdx = this.childNodes.indexOf(ref);
+        if (nIdx >= 0) this.childNodes.splice(nIdx, 0, node);
+        else this.childNodes.push(node);
+      }
+      return node;
+    }
+
+    remove() {
+      if (!this.parentNode) return;
+      if (containsNode(this, selectedNode)) selectedNode = null;
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
+      this.parentNode = null;
+    }
+
+    replaceChildren(...items: unknown[]) {
+      for (const c of [...this.children]) {
+        c.parentNode = null;
+        c.isConnected = false;
+      }
+      this.children = [];
+      this.childNodes = [];
+      this._text = "";
+      this.append(...items);
+    }
+
+    querySelector(selector: string): FakeNode | null {
+      for (const c of this.children) {
+        if (selector === "strong" && c.tagName === "strong") return c;
+        if (selector.startsWith(".") && c.className.split(" ").includes(selector.slice(1)))
+          return c;
+        const nested = c.querySelector(selector);
+        if (nested) return nested;
+      }
+      return null;
+    }
+
+    addEventListener(event: string, fn: () => void) {
+      const list = this.listeners.get(event) ?? [];
+      list.push(fn);
+      this.listeners.set(event, list);
+    }
+
+    removeEventListener(event: string, fn: () => void) {
+      const list = this.listeners.get(event);
+      if (!list) return;
+      this.listeners.set(
+        event,
+        list.filter((item) => item !== fn),
+      );
+    }
+
+    listenerCount(event: string) {
+      return (this.listeners.get(event) ?? []).length;
+    }
+
+    dispatch(event: string) {
+      for (const fn of [...(this.listeners.get(event) ?? [])]) fn();
+    }
+
+    closest(selector: string): FakeNode | null {
+      if (selector === ".dialog-body") return dialogBody;
+      return null;
+    }
+  }
+
+  const dialogBody = new FakeNode("div", "dialog-body");
+  const nodes = new Map<string, FakeNode>();
+  const get = (id: string) => {
+    if (!nodes.has(id)) {
+      const n = new FakeNode("div");
+      n.id = id;
+      nodes.set(id, n);
+    }
+    return nodes.get(id)!;
+  };
+  const registerTree = (node: FakeNode) => {
+    if (node.id) nodes.set(node.id, node);
+    for (const c of node.children) registerTree(c);
+  };
+
+  const primary = new FakeNode("span", "live-primary", "Consultando actividad…");
+  const more = new FakeNode("div", "live-more");
+  const rows = new Map([["alpha", { primary, more }]]);
+  const logTrigger = new FakeNode("button", "text-link");
+
+  let snapshot = {
+    now,
+    worker: { state: "active", updated: new Date(now - 5_000).toISOString() },
+    limit: 4,
+    usage: { active: [{ repo: "alpha", stage: "Verificando CI", pr: 12 }], reserved: [] },
+    running: [],
+    batches: [
+      {
+        repo: "alpha",
+        prs: [12],
+        state: "checking",
+        started: new Date(now - 60_000).toISOString(),
+      },
+    ],
+    loops: [] as { repo: string; state: string; title: string; updated: string }[],
+    pc: [],
+    releases: [],
+    reservations: [],
+    held: [],
+    checks: [],
+    dependencies: [],
+    events: [{ at: now - 10_000, description: "Sync · Primer evento" }],
+  };
+  let response = Response.json(snapshot);
+
+  const poll = new Function(
+    "$",
+    "document",
+    "data",
+    "activityBoard",
+    "el",
+    "div",
+    "span",
+    "icon",
+    "stages",
+    "overview",
+    "renderCapacity",
+    "fetchDashboard",
+    "modelName",
+    "showDetail",
+    script.slice(0, script.indexOf("  void pollActivity();")) + "\nreturn pollActivity; }",
+  )(
+    get,
+    { querySelectorAll: (sel: string) => (sel === "[data-log]" ? [logTrigger] : []) },
+    { prRepos: ["alpha"], turns: [], currentBatches: [], batchProgress: [], stopped: [] },
+    { rows },
+    (tag: string, cls = "", ...c: unknown[]) => new FakeNode(tag, cls, ...c),
+    (cls = "", ...c: unknown[]) => new FakeNode("div", cls, ...c),
+    (cls = "", ...c: unknown[]) => new FakeNode("span", cls, ...c),
+    (name: string) => new FakeNode("svg", "icon", name),
+    {},
+    () => true,
+    () => {},
+    async () => response,
+    () => "Sonnet",
+    (_title: string, ...items: FakeNode[]) => {
+      get("detail").open = true;
+      dialogBody.replaceChildren(...items);
+      for (const item of items) registerTree(item);
+    },
+  );
+
+  // 1. Initial active poll stays silent on #notice-status and creates keyed node
+  await poll();
+  expect(get("notice-status").textContent).toBe("");
+  const firstLineNode = primary.children[0];
+  expect(firstLineNode).toBeDefined();
+  expect(firstLineNode.querySelector(".live-time")?.textContent).toBe("Hace 1 min");
+
+  // 2. Subsequent 5-second active polls reuse the exact same DOM node and keep #notice-status silent
+  snapshot = {
+    ...snapshot,
+    now: now + 65_000,
+    worker: { state: "active", updated: new Date(now + 60_000).toISOString() },
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(primary.children[0]).toBe(firstLineNode);
+  expect(firstLineNode.querySelector(".live-time")?.textContent).toBe("Hace 2 min");
+  expect(get("notice-status").textContent).toBe("");
+
+  // 2b. When an earlier activity disappears, stale nodes are removed before reconciling so
+  // the retained row is not moved and its active text selection survives intact
+  snapshot = {
+    ...snapshot,
+    now: now + 70_000,
+    loops: [
+      {
+        repo: "alpha",
+        state: "ACTIVE",
+        title: "Revisar selección activa",
+        updated: new Date(now + 40_000).toISOString(),
+      },
+    ],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(more.children.length).toBe(2);
+  const retainedRow = more.children[1];
+  const selectedDescription = retainedRow.querySelector(".live-description");
+  expect(selectedDescription?.textContent).toBe("Revisar selección activa");
+  selectedNode = selectedDescription;
+
+  snapshot = {
+    ...snapshot,
+    now: now + 105_000,
+    worker: { state: "active", updated: new Date(now + 100_000).toISOString() },
+    usage: { active: [], reserved: [] },
+    batches: [],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(more.children.length).toBe(1);
+  expect(more.children[0]).toBe(retainedRow);
+  expect(selectedNode).toBe(selectedDescription);
+  expect(retainedRow.querySelector(".live-time")?.textContent).toBe("Hace 1 min");
+  selectedNode = null;
+
+  // 3. Worker state transitions announce politely once via #notice-status
+  response = new Response("", { status: 503 });
+  await poll();
+  expect(get("notice-status").textContent).toBe("Actividad en vivo: sin conexión con el worker.");
+
+  get("notice-status").textContent = "";
+  response = new Response("", { status: 503 });
+  await poll();
+  expect(get("notice-status").textContent).toBe("");
+
+  response = Response.json({
+    ...snapshot,
+    worker: { state: "paused", updated: snapshot.worker.updated },
+  });
+  await poll();
+  expect(get("notice-status").textContent).toBe("Actividad en vivo: pausa global.");
+
+  response = Response.json(snapshot);
+  await poll();
+  expect(get("notice-status").textContent).toBe("Actividad en vivo: worker activo.");
+
+  // 4. Scrolled #live-log displays Pausado banner with buffered event count and resumes via Ir al inicio
+  logTrigger.onclick?.();
+  expect(get("live-log-paused").hidden).toBeTrue();
+  expect(get("live-log").textContent).toContain("Primer evento");
+
+  dialogBody.scrollTop = 120;
+  dialogBody.dispatch("scroll");
+  expect(get("live-log-paused").hidden).toBeFalse();
+  expect(get("live-log-paused-text").textContent).toBe("Pausado");
+
+  snapshot = {
+    ...snapshot,
+    now: now + 70_000,
+    events: [
+      { at: now + 69_000, description: "Fin · Segundo evento" },
+      { at: now + 68_000, description: "Error · Tercer evento" },
+      ...snapshot.events,
+    ],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(get("live-log-paused").hidden).toBeFalse();
+  expect(get("live-log-paused-text").textContent).toBe("Pausado · 2 eventos nuevos");
+  expect(get("live-log").textContent).not.toContain("Segundo evento");
+
+  get("live-log-resume").onclick?.();
+  expect(dialogBody.scrollTop).toBe(0);
+  expect(get("live-log-paused").hidden).toBeTrue();
+  expect(get("live-log").textContent).toContain("Segundo evento");
+  expect(get("live-log").textContent).toContain("Tercer evento");
+
+  // 5. Reopening the log multiple times keeps only a single scroll listener and cleans up on close
+  const firstLog = get("live-log");
+  logTrigger.onclick?.();
+  const secondLog = get("live-log");
+  logTrigger.onclick?.();
+  const thirdLog = get("live-log");
+  expect(firstLog.isConnected).toBeFalse();
+  expect(secondLog.isConnected).toBeFalse();
+  expect(thirdLog.isConnected).toBeTrue();
+  expect(dialogBody.listenerCount("scroll")).toBe(1);
+
+  dialogBody.scrollTop = 80;
+  dialogBody.dispatch("scroll");
+  expect(get("live-log-paused").hidden).toBeFalse();
+
+  get("detail").open = false;
+  get("detail").dispatch("close");
+  expect(dialogBody.listenerCount("scroll")).toBe(0);
+
+  logTrigger.onclick?.();
+  expect(dialogBody.listenerCount("scroll")).toBe(1);
+});
+
+test("live activity bar collapses and expands while preserving the chosen state across periodic polls", async () => {
+  const script = uiText("activity.js");
+  const now = Date.UTC(2026, 3, 18, 12, 0, 0);
+
+  class ToggleNode {
+    nodeType = 1;
+    tagName: string;
+    className: string;
+    id = "";
+    hidden = false;
+    open = false;
+    isConnected = true;
+    dataset: Record<string, string> = {};
+    attributes = new Map<string, string>();
+    children: ToggleNode[] = [];
+    childNodes: (ToggleNode | { nodeType: number; text: string; remove: () => void })[] = [];
+    parentNode: ToggleNode | null = null;
+    onclick: (() => void) | null = null;
+    private _text = "";
+
+    constructor(tag: string, className = "", ...content: unknown[]) {
+      this.tagName = tag;
+      this.className = className;
+      this.append(...content);
+    }
+
+    get textContent(): string {
+      if (this.children.length === 0) return this._text;
+      return this.childNodes
+        .map((c) => (c instanceof ToggleNode ? c.textContent : c.text))
+        .join("");
+    }
+    set textContent(v: string) {
+      this._text = String(v);
+      this.children = [];
+      this.childNodes = [];
+    }
+
+    setAttribute(name: string, value: string) {
+      this.attributes.set(name, value);
+    }
+
+    getAttribute(name: string) {
+      return this.attributes.get(name) ?? null;
+    }
+
+    append(...items: unknown[]) {
+      for (const item of items) {
+        if (item instanceof ToggleNode) {
+          item.remove();
+          item.parentNode = this;
+          this.children.push(item);
+          this.childNodes.push(item);
+        } else if (item != null) {
+          const textNode = {
+            nodeType: 3,
+            text: String(item),
+            remove: () => {
+              this.childNodes = this.childNodes.filter((n) => n !== textNode);
+            },
+          };
+          this.childNodes.push(textNode);
+          if (this.children.length === 0) this._text += String(item);
+        }
+      }
+    }
+
+    insertBefore(node: ToggleNode, ref: ToggleNode | null) {
+      node.remove();
+      node.parentNode = this;
+      if (!ref) {
+        this.children.push(node);
+        this.childNodes.push(node);
+      } else {
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        const nIdx = this.childNodes.indexOf(ref);
+        if (nIdx >= 0) this.childNodes.splice(nIdx, 0, node);
+        else this.childNodes.push(node);
+      }
+      return node;
+    }
+
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
+      this.parentNode = null;
+    }
+
+    replaceChildren(...items: unknown[]) {
+      for (const c of [...this.children]) c.parentNode = null;
+      this.children = [];
+      this.childNodes = [];
+      this._text = "";
+      this.append(...items);
+    }
+
+    querySelector(selector: string): ToggleNode | null {
+      for (const c of this.children) {
+        if (selector === "strong" && c.tagName === "strong") return c;
+        if (selector.startsWith(".") && c.className.split(" ").includes(selector.slice(1)))
+          return c;
+        const nested = c.querySelector(selector);
+        if (nested) return nested;
+      }
+      return null;
+    }
+
+    closest() {
+      return null;
+    }
+  }
+
+  const nodes = new Map<string, ToggleNode>();
+  const get = (id: string) => {
+    if (!nodes.has(id)) {
+      const n = new ToggleNode("div");
+      n.id = id;
+      nodes.set(id, n);
+    }
+    return nodes.get(id)!;
+  };
+  const primary = new ToggleNode("span", "live-primary", "Consultando actividad…");
+  const more = new ToggleNode("div", "live-more");
+  const board: {
+    rows: Map<string, { primary: ToggleNode; more: ToggleNode }>;
+    refresh?: () => void;
+  } = {
+    rows: new Map([["alpha", { primary, more }]]),
+  };
+
+  let snapshot = {
+    now,
+    worker: { state: "active", updated: new Date(now - 10_000).toISOString() },
+    limit: 4,
+    usage: { active: [{ repo: "alpha", stage: "Verificando CI", pr: 12 }], reserved: [] },
+    running: [],
+    batches: [
+      {
+        repo: "alpha",
+        prs: [12],
+        state: "checking",
+        started: new Date(now - 60_000).toISOString(),
+      },
+    ],
+    loops: [],
+    pc: [],
+    releases: [],
+    reservations: [],
+    held: [] as { repo: string; pr: number; reason: string }[],
+    checks: [],
+    dependencies: [],
+    events: [],
+  };
+  let response = Response.json(snapshot);
+
+  const poll = new Function(
+    "$",
+    "document",
+    "data",
+    "activityBoard",
+    "el",
+    "div",
+    "span",
+    "icon",
+    "stages",
+    "overview",
+    "renderCapacity",
+    "fetchDashboard",
+    "modelName",
+    "showDetail",
+    script.slice(0, script.indexOf("  void pollActivity();")) + "\nreturn pollActivity; }",
+  )(
+    get,
+    { querySelectorAll: () => [] },
+    { prRepos: ["alpha"], turns: [], currentBatches: [], batchProgress: [], stopped: [] },
+    board,
+    (tag: string, cls = "", ...c: unknown[]) => new ToggleNode(tag, cls, ...c),
+    (cls = "", ...c: unknown[]) => new ToggleNode("div", cls, ...c),
+    (cls = "", ...c: unknown[]) => new ToggleNode("span", cls, ...c),
+    (name: string) => new ToggleNode("svg", "icon", name),
+    {},
+    () => true,
+    () => {},
+    async () => response,
+    () => "Sonnet",
+    () => {},
+  );
+
+  // Initial state: expanded
+  await poll();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("false");
+  expect(get("live-body").hidden).toBeFalse();
+  expect(get("live-summary").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
+  expect(get("live-toggle-label").textContent).toBe("Ocultar detalle");
+  const initialLineNode = primary.children[0];
+  expect(initialLineNode).toBeDefined();
+
+  // Transition 1: collapse via #live-toggle
+  expect(typeof get("live-toggle").onclick).toBe("function");
+  get("live-toggle").onclick?.();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("true");
+  expect(get("live-body").hidden).toBeTrue();
+  expect(get("live-summary").hidden).toBeFalse();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("false");
+  expect(get("live-toggle-label").textContent).toBe("Mostrar detalle");
+  expect(get("live-summary").textContent).toContain("1 en curso");
+  expect(get("live-summary").textContent).toContain("1/4 turnos");
+
+  // Periodic poll while collapsed must preserve collapsed state and refresh summary + keyed rows
+  snapshot = {
+    ...snapshot,
+    now: now + 65_000,
+    worker: { state: "active", updated: new Date(now + 5_000).toISOString() },
+    held: [{ repo: "alpha", pr: 19, reason: "Espera Loop" }],
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("true");
+  expect(get("live-body").hidden).toBeTrue();
+  expect(get("live-summary").hidden).toBeFalse();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("false");
+  expect(get("live-summary").textContent).toContain("1 en curso");
+  expect(get("live-summary").textContent).toContain("1 en espera");
+  expect(get("live-summary").textContent).toContain("1/4 turnos");
+  expect(get("live-summary").textContent).toContain("Último ciclo hace 1 min");
+  expect(primary.children[0]).toBe(initialLineNode);
+
+  // Board refresh while collapsed must also preserve collapsed state
+  board.refresh?.();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("true");
+  expect(get("live-body").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("false");
+
+  // Transition 2: expand via #live-toggle
+  get("live-toggle").onclick?.();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("false");
+  expect(get("live-body").hidden).toBeFalse();
+  expect(get("live-summary").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
+  expect(get("live-toggle-label").textContent).toBe("Ocultar detalle");
+
+  // Periodic poll while expanded must preserve expanded state and DOM node identity
+  snapshot = {
+    ...snapshot,
+    now: now + 125_000,
+    worker: { state: "active", updated: new Date(now + 120_000).toISOString() },
+  };
+  response = Response.json(snapshot);
+  await poll();
+  expect(get("live-work").getAttribute("data-collapsed")).toBe("false");
+  expect(get("live-body").hidden).toBeFalse();
+  expect(get("live-summary").hidden).toBeTrue();
+  expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
+  expect(primary.children[0]).toBe(initialLineNode);
+  expect(initialLineNode.querySelector(".live-time")?.textContent).toBe("Hace 3 min");
+});
+
+test("activity.js caches ETags, sends If-None-Match, retains snapshot on 304, and notifies activityBoard listeners", async () => {
+  const script = uiText("activity.js");
+  function element(_tag = "", className = "", ...children: unknown[]) {
+    const attrs = new Map<string, string>();
+    const node: any = {
+      className,
+      children: [...children],
+      dataset: {} as Record<string, string>,
+      textContent: "",
+      title: "",
+      hidden: false,
+      isConnected: true,
+      open: false,
+      setAttribute(name: string, value: string) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name: string) {
+        return attrs.get(name) ?? null;
+      },
+      replaceChildren(...next: unknown[]) {
+        node.children = [...next];
+      },
+      insertBefore(child: unknown, ref: unknown) {
+        const idx = node.children.indexOf(ref);
+        if (idx === -1) node.children.push(child);
+        else node.children.splice(idx, 0, child);
+      },
+      remove() {},
+      closest() {
+        return null;
+      },
+    };
+    return node;
+  }
+  const nodes = new Map<string, ReturnType<typeof element>>();
+  const get = (id: string) => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id)!;
+  };
+  const now = Date.now();
+  const snapshot = {
+    now,
+    worker: { state: "active", updated: new Date(now - 5_000).toISOString() },
+    limit: 4,
+    running: [],
+    batches: [],
+    loops: [],
+    pc: [],
+    releases: [],
+    reservations: [],
+    held: [],
+    checks: [],
+    dependencies: [],
+    events: [],
+  };
+  const seenIfNoneMatch: Array<string | null> = [];
+  let jsonReads = 0;
+  let mode: "200" | "304" | "error" = "200";
+  const etag = 'W/"activity-v1"';
+  const notifications: Array<{ offline: boolean; hasLast: boolean }> = [];
+  const board: any = {
+    rows: new Map(),
+    last: null,
+    offline: false,
+    at: 0,
+    listeners: new Set([
+      (b: any) => notifications.push({ offline: b.offline, hasLast: Boolean(b.last) }),
+    ]),
+  };
+  const poll = new Function(
+    "$",
+    "document",
+    "data",
+    "activityBoard",
+    "el",
+    "div",
+    "span",
+    "icon",
+    "stages",
+    "overview",
+    "renderCapacity",
+    "fetchDashboard",
+    "modelName",
+    script.slice(0, script.indexOf("  void pollActivity();")) + "\nreturn pollActivity; }",
+  )(
+    get,
+    { hidden: false, querySelectorAll: () => [] },
+    { prRepos: ["app"], turns: [] },
+    board,
+    element,
+    element,
+    element,
+    String,
+    {},
+    () => false,
+    () => {},
+    async (_url: string, init?: RequestInit) => {
+      seenIfNoneMatch.push(new Headers(init?.headers).get("if-none-match"));
+      if (mode === "error") throw Error("network");
+      if (mode === "304") return new Response(null, { status: 304, headers: { etag } });
+      const res = Response.json(snapshot, { headers: { etag } });
+      const origJson = res.json.bind(res);
+      res.json = async () => {
+        jsonReads++;
+        return origJson();
+      };
+      return res;
+    },
+    () => "Sonnet",
+  );
+
+  await poll();
+  expect(seenIfNoneMatch).toEqual([null]);
+  expect(jsonReads).toBe(1);
+  expect(board.last).toEqual(snapshot);
+  expect(board.offline).toBe(false);
+  expect(notifications).toEqual([{ offline: false, hasLast: true }]);
+
+  mode = "304";
+  await poll();
+  expect(seenIfNoneMatch).toEqual([null, etag]);
+  expect(jsonReads).toBe(1);
+  expect(board.offline).toBe(false);
+  expect(board.last.worker).toEqual(snapshot.worker);
+  expect(notifications).toEqual([
+    { offline: false, hasLast: true },
+    { offline: false, hasLast: true },
+  ]);
+
+  mode = "error";
+  await poll();
+  expect(board.offline).toBe(true);
+  expect(board.last.worker).toEqual(snapshot.worker);
+  expect(notifications).toEqual([
+    { offline: false, hasLast: true },
+    { offline: false, hasLast: true },
+    { offline: true, hasLast: true },
+  ]);
+});
+
+test("GET /dashboard/activity returns weak ETag, 304 on unchanged state, and batches pending queries across 20 repos", async () => {
+  const manyRepos = Array.from({ length: 20 }, (_, i) => `repo-${String(i + 1).padStart(2, "0")}`);
+  const { panel, cookie } = createTestPanel(manyRepos);
+
+  // Seed 1 active batch and 2 pending batches on inactive repos.
+  panel.worker.save(
+    {
+      repo: manyRepos[0],
+      id: "act-active-1",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "checking",
+      items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["src/a.ts"] }],
+    },
+    "checking",
+  );
+  panel.worker.save(
+    {
+      repo: manyRepos[1],
+      id: "act-pending-1",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "retryQueued",
+      items: [{ pr: 2, head_sha: "b".repeat(40), paths: ["src/b.ts"] }],
+    },
+    "retryQueued",
+  );
+  panel.worker.save(
+    {
+      repo: manyRepos[2],
+      id: "act-pending-2",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "requeued",
+      items: [{ pr: 3, head_sha: "c".repeat(40), paths: ["src/c.ts"] }],
+    },
+    "requeued",
+  );
+
+  let perRepoPendingCalls = 0;
+  let batchedPendingCalls = 0;
+  const origFindPending = panel.worker.findPending.bind(panel.worker);
+  const origFindPendingForRepos = panel.worker.findPendingForRepos.bind(panel.worker);
+  panel.worker.findPending = (r) => {
+    perRepoPendingCalls++;
+    return origFindPending(r);
+  };
+  panel.worker.findPendingForRepos = (rs) => {
+    batchedPendingCalls++;
+    return origFindPendingForRepos(rs);
+  };
+
+  const getActivity = (ifNoneMatch?: string) =>
+    panel.handle(
+      new Request("https://stitch.example/dashboard/activity", {
+        headers: {
+          cookie,
+          ...(ifNoneMatch ? { "if-none-match": ifNoneMatch } : {}),
+        },
+      }),
+    );
+
+  const first = await getActivity();
+  expect(first.status).toBe(200);
+  expect(first.headers.get("cache-control")).toBe("private, no-cache");
+  const etag = first.headers.get("etag");
+  expect(etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/);
+  expect(perRepoPendingCalls).toBe(0);
+  expect(batchedPendingCalls).toBe(1);
+  const body = await first.json();
+  expect(body.reservations.map((r: { repo: string }) => r.repo).sort()).toEqual([
+    manyRepos[1],
+    manyRepos[2],
+  ]);
+
+  // Wait > 2ms so Date.now() advances; matching If-None-Match must still return 304 with 0 B body.
+  await Bun.sleep(5);
+  const second = await getActivity(etag!);
+  expect(second.status).toBe(304);
+  expect(second.headers.get("cache-control")).toBe("private, no-cache");
+  expect(second.headers.get("etag")).toBe(etag);
+  expect(await second.text()).toBe("");
+  expect(perRepoPendingCalls).toBe(0);
+
+  // Recording a new worker event changes the ETag and returns 200.
+  panel.worker.activity.record("Inicio · prueba");
+  const third = await getActivity(etag!);
+  expect(third.status).toBe(200);
+  expect(third.headers.get("etag")).not.toBe(etag);
+  expect(perRepoPendingCalls).toBe(0);
 });

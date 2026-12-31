@@ -1,11 +1,21 @@
 import { expect, test } from "bun:test";
 import { reviewable } from "./candidate";
+import { workflows } from "./ci-config";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { registeredProject } from "./fixtures/project";
+import { ProjectBatch } from "./project-batch";
+import {
+  ensureBatchState,
+  liveSelection,
+  selectionAdvancing,
+  selectionIdle,
+  selectionStaleMs,
+} from "./project-evidence";
 import { projectUsage } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
 import { loopBudget } from "./review/loop-budget";
+import { LoopEffects } from "./review/receipts";
 import { classifyReview, inspectionOnly } from "./review/review-model";
 import type { Batch } from "./worker";
 
@@ -149,7 +159,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
     draft: false,
     title: "Archive",
     changed_files: 3,
-    additions: 1300,
+    additions: 2274,
     deletions: 260,
     base: { ref: "develop" },
     head: { ref: "stitch/change", sha, repo: { full_name: fullName(repo) } },
@@ -171,7 +181,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
           message: "Stitch-Result: id ok\nClaude-Session: https://claude.ai/code/session_123",
         },
         parents: [{ sha: "base" }],
-        stats: { total: 1560 },
+        stats: { total: 2534 },
         files,
       };
     throw Error(path);
@@ -273,6 +283,103 @@ function batchQueue(count: number, repo = repos[0]) {
   }
   return { worker, repo, pulls, calls, configure };
 }
+test("a saved Loop selection blocks unrelated manual and automatic reviews until release", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(6);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  ensureBatchState(db);
+  const turn = [{ pr: 1, sha: pulls[0].head.sha, since: now }];
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ turn })]);
+  worker.loopAdmission = (_r, num) => num !== 1;
+  worker.requests.enqueue({ repo, num: 2, sha: pulls[1].head.sha });
+  await worker.tick([repo]);
+  expect(calls).toEqual([]);
+  expect(worker.requests.pending(repo).map((r) => r.num)).toEqual([2]);
+  expect(await worker.plan(repo)).toBeUndefined();
+  db.run("DELETE FROM project_batch_state WHERE repo=?", [repo]);
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].items[0].pr).toBe(2);
+});
+
+test("a selection that Loop stopped reconciling releases the project to other work", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(6);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  ensureBatchState(db);
+  const turn = [{ pr: 1, sha: pulls[0].head.sha, since: now }];
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ turn })]);
+  worker.loopAdmission = (_r, num) => num !== 1;
+  worker.requests.enqueue({ repo, num: 2, sha: pulls[1].head.sha });
+  // A restart or a slow poll leaves no record and releases nothing.
+  expect(liveSelection(db, repo, Date.now() + selectionStaleMs).map((m) => m.pr)).toEqual([1]);
+  selectionIdle(db, repo, Date.now());
+  await worker.tick([repo]);
+  expect(calls).toEqual([]);
+  expect(liveSelection(db, repo).map((m) => m.pr)).toEqual([1]);
+  selectionAdvancing(db, repo);
+  selectionIdle(db, repo, Date.now() - selectionStaleMs);
+  expect(liveSelection(db, repo)).toEqual([]);
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].items[0].pr).toBe(2);
+  // Loop honors its saved selection again as soon as it can advance.
+  selectionAdvancing(db, repo);
+  expect(liveSelection(db, repo).map((m) => m.pr)).toEqual([1]);
+});
+
+test("an integrating batch stays selected even without a recent Loop pass", () => {
+  const { worker, repo, pulls } = batchQueue(2);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  ensureBatchState(db);
+  const members = pulls.map((p) => ({ pr: p.number, sha: p.head.sha }));
+  const active = { members, id: "g", base: "b".repeat(40), created: now };
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ active })]);
+  selectionIdle(db, repo, Date.now() - selectionStaleMs);
+  expect(liveSelection(db, repo)).toEqual(members);
+});
+
+test("the external writer rechecks all selected members and heads before launching", async () => {
+  const { worker, repo, pulls } = batchQueue(2);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  ensureBatchState(db);
+  const turn = pulls.map((p) => ({ pr: p.number, sha: p.head.sha, since: now }));
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ turn })]);
+  worker.loopSelected = () => true;
+  const client = worker.client;
+  worker.client = (r) => async (path, method, data) => {
+    const second = pulls[1].head;
+    if (path.startsWith("actions/runs?") && path.includes(second.sha))
+      return {
+        workflow_runs: [
+          {
+            id: 17,
+            status: "in_progress",
+            event: "pull_request",
+            head_sha: second.sha,
+            head_branch: second.ref,
+            path: ".github/workflows/" + workflows[r],
+          },
+        ],
+      };
+    return client(r)(path, method, data);
+  };
+  expect(await worker.plan(repo)).toBeUndefined();
+  worker.client = client;
+  const plan = await worker.plan(repo);
+  expect(plan?.items.map((i) => i.pr)).toEqual([1, 2]);
+  if (!plan) throw Error("Missing selected pair");
+  await worker.launch({ ...plan, items: plan.items.slice(0, 1) });
+  expect(worker.all()).toHaveLength(0);
+  await worker.launch({
+    ...plan,
+    items: plan.items.map((i) => ({ ...i, head_sha: "a".repeat(40) })),
+  });
+  expect(worker.all()).toHaveLength(0);
+});
+
 test("a single session covers five compatible PRs and leaves the rest queued", async () => {
   const { worker, repo, pulls, calls } = batchQueue(8);
   pulls[2].paths = pulls[1].paths;
@@ -791,7 +898,7 @@ test("large UI and test changes get their own review without swallowing another 
     if (change === "files") {
       pulls[0].paths = Array.from({ length: 46 }, (_, i) => "tests/server/suite" + i + ".test.ts");
       pulls[0].changed_files = 46;
-    } else pulls[0].additions = 1350;
+    } else pulls[0].additions = 2534;
     const plan = await worker.plan(repo);
     expect(plan?.items.map((i) => i.pr)).toEqual([1]);
     await worker.launch(plan!);
@@ -916,6 +1023,8 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
     "revision",
     "split",
     "operator",
+    "unknown-close",
+    "inspection",
     "integration",
     "unsplit",
     "admission",
@@ -926,7 +1035,13 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
     const sha = pulls[0].head.sha;
     const interrupted = "No se pudo confirmar la resolución de Astra. Revisar manualmente.";
     const state =
-      mode === "admission" ? "recovering" : mode === "revision" || split ? "waiting" : "observing";
+      mode === "inspection"
+        ? "hold"
+        : mode === "admission"
+          ? "recovering"
+          : mode === "revision" || split
+            ? "waiting"
+            : "observing";
     const b: Batch = {
       repo,
       id: "held",
@@ -950,13 +1065,22 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
         {
           pr: 1,
           sha,
-          status: mode === "admission" ? "queued" : state === "observing" ? "observing" : "waiting",
+          status:
+            mode === "inspection"
+              ? "sensitive"
+              : mode === "admission"
+                ? "queued"
+                : state === "observing"
+                  ? "observing"
+                  : "waiting",
           reason:
-            mode === "operator"
-              ? "En observación hasta que lo retomes desde el panel."
-              : mode === "revision"
-                ? "Se espera una nueva revisión del PR para evitar repetir una sesión."
-                : interrupted,
+            mode === "unknown-close"
+              ? "Cierre sin confirmar. Revisá el PR en GitHub antes de retomarlo."
+              : mode === "operator"
+                ? "En observación hasta que lo retomes desde el panel."
+                : mode === "revision"
+                  ? "Se espera una nueva revisión del PR para evitar repetir una sesión."
+                  : interrupted,
           timeoutRepair: split ? true : undefined,
         },
       ],
@@ -974,9 +1098,10 @@ test("terminal PR waits stay isolated while unrelated work starts in the same pr
         });
       worker.save(b, state, "No result after 1h", { code: "result_timeout" });
     } else worker.save(b, state, interrupted);
-    worker.loopAdmission = (_, pr) => pr !== 1;
+    if (mode === "operator") pulls[0].head.sha = "f".repeat(40);
+    worker.loopAdmission = (_, pr) => pr !== 1 || mode === "operator";
     await worker.tick([repo]);
-    if (["operator", "integration", "unsplit"].includes(mode)) {
+    if (["unknown-close", "integration", "unsplit"].includes(mode)) {
       expect(calls).toHaveLength(0);
     } else {
       expect(calls.map((call) => call.items.map((i) => i.pr))).toEqual([[2, 3]]);
@@ -1064,13 +1189,31 @@ test("a deferred Astra head does not strand an older admitted direct recovery", 
   }
 });
 
+test("four PR projects start while Loop tasks own two other projects", async () => {
+  const { worker, configure, dispatched } = projects();
+  const { db } = worker.q;
+  configure("limit=0&parallelBatches=4");
+  for (const repo of [...repos, "first", "second"])
+    registeredProject(db, repo, "ws-" + repo, false);
+  db.run("UPDATE project_registry SET tasks=1 WHERE repo='first'");
+  db.run("UPDATE project_registry SET tasks=2,task_pr=4 WHERE repo='second'");
+  worker.turns.planner = { db, limit: () => 4 };
+  await worker.tick(repos);
+  expect(dispatched).toHaveLength(4);
+  expect(
+    projectUsage(db)
+      .active.map((p) => p.repo)
+      .sort(),
+  ).toEqual([...repos].sort());
+});
+
 test("a temporary planner claim cannot hide the fourth runnable project", async () => {
   const { worker, configure, dispatched } = projects();
   const { db } = worker.q;
   configure("limit=0&parallelBatches=4");
   const peer = "bookmark-save";
   for (const repo of [...repos, peer]) registeredProject(db, repo, "ws-" + repo, false);
-  db.run("UPDATE project_registry SET tasks=1 WHERE repo=?", [peer]);
+  db.run("UPDATE project_registry SET ci_pr=1,ci_at=? WHERE repo=?", [Date.now(), peer]);
   worker.turns.planner = { db, limit: () => 4 };
   const plan = worker.plan.bind(worker);
   const slow = Promise.withResolvers<void>();
@@ -1092,4 +1235,120 @@ test("a temporary planner claim cannot hide the fourth runnable project", async 
       .sort(),
   ).toEqual([...repos.slice(1), peer].sort());
   expect(projectUsage(db).reserved).toEqual([]);
+});
+
+test("frontend API clients do not turn an approved batch into a backend inspection", () => {
+  for (const file of ["apiClient.ts", "apiClient.test.ts", "ApiClient.tsx"]) {
+    const item = { paths: ["apps/frontend/src/lib/" + file], lines: 1251 };
+    expect(classifyReview([item], 1).reasons).not.toContain("backend");
+    expect(inspectionOnly(item)).toBeFalse();
+  }
+  for (const path of [
+    "apps/backend/src/apiClient.ts",
+    "src/api/index.ts",
+    "src/routes.server.ts",
+    "src/server.ts",
+  ]) {
+    expect(inspectionOnly({ paths: [path], lines: 1251 })).toBeTrue();
+    expect(inspectionOnly({ paths: [path], lines: 1250 })).toBeFalse();
+  }
+});
+
+test("PR435 live source CI keeps turn at expiry", async () => {
+  const { worker, repo, pulls } = batchQueue(3);
+  const db = worker.q.db;
+  registeredProject(db, repo, "w", false);
+  ensureBatchState(db);
+  const chosen = pulls.slice(0, 2);
+  const turn = chosen.map((p) => ({
+    pr: p.number,
+    sha: p.head.sha,
+    since: Date.now() - 46 * 60000,
+  }));
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    repo,
+    "w",
+    JSON.stringify({ turn, selectedCount: 2 }),
+  ]);
+  worker.loopSelected = (_r, num) => num <= 2;
+  const client = worker.client;
+  let readCI = false;
+  worker.client = (r) => async (path, method, data) => {
+    const second = pulls[1].head;
+    if (path.startsWith("actions/runs?") && path.includes(second.sha)) {
+      readCI = true;
+      return {
+        workflow_runs: [
+          {
+            id: 17,
+            status: "in_progress",
+            event: "pull_request",
+            head_sha: second.sha,
+            head_branch: second.ref,
+            path: ".github/workflows/" + workflows[r],
+          },
+        ],
+      };
+    }
+    return client(r)(path, method, data);
+  };
+  expect(await worker.plan(repo)).toBeUndefined();
+  expect(readCI).toBeTrue();
+  const group = new ProjectBatch(db, new LoopEffects(db), repo, "w", 2, () => true);
+  group.refreshTurn(new Map(pulls.map((p) => [p.number, p.head.sha])), new Set());
+  expect(group.mustWait(3)).toBeTrue();
+  expect(group.turnPRs).toEqual([1, 2]);
+  worker.client = client;
+  expect((await worker.plan(repo))?.items.map((i) => i.pr)).toEqual([1, 2]);
+  const settled = new ProjectBatch(db, new LoopEffects(db), repo, "w", 2, () => true);
+  settled.refreshTurn(new Map(pulls.map((p) => [p.number, p.head.sha])), new Set());
+  expect(settled.mustWait(3)).toBeFalse();
+});
+
+test("a withdrawn sibling cannot release or publish a source with live CI after admission expires", async () => {
+  const { worker, repo, pulls } = batchQueue(3);
+  const db = worker.q.db;
+  registeredProject(db, repo, "w", false);
+  ensureBatchState(db);
+  const turn = pulls.slice(0, 2).map((p) => ({
+    pr: p.number,
+    sha: p.head.sha,
+    since: Date.now(),
+    ...(p.number === 1 && { sourceCI: true }),
+  }));
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    repo,
+    "w",
+    JSON.stringify({ turn, selectedCount: 2 }),
+  ]);
+  const heads = new Map([
+    [1, turn[0].sha],
+    [3, pulls[2].head.sha],
+  ]);
+  const admitted: number[] = [];
+  const poll = async () => {
+    const group = new ProjectBatch(db, new LoopEffects(db), repo, "w", 2, () => true);
+    group.refreshTurn(heads, new Set());
+    group.offer({
+      item: {
+        pr: 1,
+        head_sha: turn[0].sha,
+        paths: ["src/1.ts"],
+        lines: 5,
+        branch: pulls[0].head.ref,
+      },
+      base: "b".repeat(40),
+      check: async () => true,
+    });
+    await group.advance(heads, undefined, false, (items) =>
+      admitted.push(...items.map((x) => x.item.pr)),
+    );
+  };
+  await poll();
+  expect(liveSelection(db, repo).map((m) => m.pr)).toEqual([1]);
+  worker.loopAdmission = () => false;
+  expect(await worker.plan(repo)).toBeUndefined();
+  await poll();
+  expect(liveSelection(db, repo)).toBeEmpty();
+  expect(admitted).toEqual([]);
 });

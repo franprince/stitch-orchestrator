@@ -48,7 +48,8 @@ export type ReviewInput = {
   conflict?: boolean;
   incomplete?: boolean;
 };
-export const backendPath = (p: string) => /(^|\/)(server|backend|api)|\.server\.[jt]sx?$/i.test(p);
+export const backendPath = (p: string) =>
+  /(^|\/)(server|backend|api(?!Client\b))|\.server\.[jt]sx?$/i.test(p);
 export const exceedsGroupSize = (files: number, lines: number) =>
   files > groupedSourceFiles || lines > maxAutoMergeLines;
 export const largeChange = (i: ReviewInput) => exceedsGroupSize(i.paths.length, i.lines ?? 0);
@@ -61,6 +62,11 @@ export function batchExclusion(
   item: ReviewInput,
 ): { reason: string; waitReason: "file-overlap" | "batch-capacity" } | undefined {
   if (!items.length) return;
+  if (largeChange(item) || inspectionOnly(item) || items.some(largeChange))
+    return {
+      reason: "Por su tamaño, uno de los PRs necesita una revisión individual.",
+      waitReason: "batch-capacity",
+    };
   const paths = new Set(items.flatMap((i) => i.paths));
   if (items.reduce((n, i) => n + i.lines!, item.lines!) > maxBatchLines)
     return {
@@ -76,11 +82,6 @@ export function batchExclusion(
     return {
       reason: "Comparte archivos con otro PR del lote. Espera un lote separado.",
       waitReason: "file-overlap",
-    };
-  if (inspectionOnly(item) || largeChange(item))
-    return {
-      reason: "Este cambio necesita una revisión individual.",
-      waitReason: "batch-capacity",
     };
 }
 

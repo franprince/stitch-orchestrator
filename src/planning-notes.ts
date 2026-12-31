@@ -6,6 +6,7 @@ export interface PlanNote {
   reason: string;
   until?: number;
   waitingForLoop?: true;
+  yieldedRetry?: string;
 }
 
 type StoredPlanNote = PlanNote & { at: number };
@@ -70,6 +71,7 @@ export class PlanningNotes {
       reason: note.reason,
       until: note.until,
       ...(note.waitingForLoop && { waitingForLoop: true }),
+      ...(note.yieldedRetry && { yieldedRetry: note.yieldedRetry }),
     };
   }
 

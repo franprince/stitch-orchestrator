@@ -23,6 +23,20 @@ bun --version
 
 > Older Bun releases (for example `1.2.x`) do not include `Bun.YAML.parse`, which is required by `src/onboard.test.ts`.
 
+## Scratch space and memory on the development PC
+
+`/tmp` is RAM-backed (`tmpfs`) on the development PC, so every clone, worktree and `node_modules` placed there uses memory until it is deleted or the PC reboots.
+
+- Put scratch clones, worktrees and dependency installs on disk, for example under `/var/tmp` or `${XDG_CACHE_HOME:-$HOME/.cache}`. Keep `/tmp` for small logs and screenshots.
+- Remove scratch directories when the task ends. Use `git worktree remove <path>` for worktrees, then `git worktree prune`.
+- Cap the memory of builds and test suites from managed projects (for example `next build`, Playwright or a full unit suite). A runaway process then fails on its own instead of exhausting the PC:
+
+```sh
+systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 -- bun run test:unit
+```
+
+This repository's own checks need no cap. The full suite runs in about ten seconds.
+
 ## Local Checks (CI Parity)
 
 Run the exact commands executed by the `Verify` job in `.github/workflows/ci.yml`:
@@ -36,17 +50,21 @@ bun run --parallel --no-exit-on-error typecheck test test:pc-ci
 - `bun install --frozen-lockfile --ignore-scripts` verifies that `bun.lock` is in sync with `package.json` and installs locked dependencies (including `typescript` required by `src/equivalence.ts`) without executing lifecycle scripts.
 - `bun run check` runs strict Biome linting, formatting, and assist checks (`biome check --error-on-warnings .`) and exits non-zero on any error or warning.
 - The parallel step waits for all three scripts and fails if any script fails. TypeScript uses `noEmit`, so tests can read the same checkout.
-- `bun test` runs the full test suite (`package.json` `"test"` script) and must exit with status `0`.
+- `bun run test` runs the full test suite (`bun --no-env-file test`) and must exit with status `0`. It does not load `.env`.
+- `tools/test-guard.ts` is preloaded in every run started from the repository root or a directory that holds tests, including plain `bun test <file>`. It removes credentials from the environment and fails any test that calls `fetch` for a host other than the local machine, even if the code under test catches the error. Inject a fake `request` and an explicit `env` instead.
+  - Bun reads only the `bunfig.toml` of the current directory. A new directory with tests needs its own copy, and `tools/test-guard.test.ts` fails without it. Do not start tests from any other directory, because the guard does not load there.
+  - Use the global `fetch`. The guard cannot wrap `Bun.fetch` or `fetch` imported from `bun`, so every run first checks the repository's JavaScript and TypeScript files and refuses to start if any uses either. Commands a test spawns inherit the environment without those credentials unless the call passes its own `env`, but the guard does not cover the requests they make.
 - `bun run test:pc-ci` runs `python3 -B -m unittest discover -s tools/pc-ci -v` offline to verify the `tools/pc-ci` fallback dispatcher unit tests. If `PyYAML` is not already available in `python3` (or on PEP 668 systems), provision `tools/pc-ci/requirements.txt` in a temporary virtual environment without modifying the repository tree: `PC_CI_VENV="$(mktemp -d)" && python3 -m venv "$PC_CI_VENV" && "$PC_CI_VENV/bin/python" -m pip install -r tools/pc-ci/requirements.txt && PATH="$PC_CI_VENV/bin:$PATH" bun run test:pc-ci && rm -rf "$PC_CI_VENV"`.
 
 ## CI & Deployment Boundaries
 
 - `.github/workflows/ci.yml` runs the `Verify` job on every `pull_request` targeting `develop` and every `push` to `develop`.
-- Keep CI free of auto-merge and deployment credentials. Only the separately installed dashboard timer may automatically deploy verified UI-only merges from `develop`. Worker and mixed deployments remain manual.
+- Keep CI free of auto-merge and deployment credentials. The separately installed dashboard timer handles verified UI-only merges from `develop`. With [split workers and deferred updates](docs/deferred-worker.md), the optional PC controller may deploy verified backend-only changes to the idle projects worker. Mixed releases and the maintainer require manual deployment.
 
 ## TypeScript and Packaging Constraints
 
 - Keep `strict: true` and `noEmit: true` in `tsconfig.json`. Do not silence compiler errors with `@ts-ignore`, `@ts-nocheck`, or loose `any` casts.
+- `tsconfig.json` enables `incremental` and stores its build info in `node_modules/.cache/tsc/tsconfig.tsbuildinfo`, which Git ignores along with the rest of `node_modules`. A repeated `bun run typecheck` reuses it and rechecks only the files affected by your edits. A fresh install or a CI runner has no cache and runs the full check. Delete that file if you ever suspect a stale result.
 - Keep `typescript` in `dependencies` (not `devDependencies`). `Dockerfile` installs production dependencies with `bun install --frozen-lockfile --production --ignore-scripts`, and `src/equivalence.ts` imports `typescript` at runtime.
 - Keep `@types/bun` in `devDependencies` so production Docker images remain minimal.
 - `tsconfig.json` is scoped to `src/**/*.ts`, `preview.ts`, and `tools/**/*.ts`; browser JavaScript files (`src/ui/batch-map.js` and `src/ui/panel.js`) are intentionally excluded.
@@ -76,7 +94,7 @@ bun run check        # Unified strict lint, format, and assist check (exits non-
 bun run lint         # Strict lint check across TypeScript, JavaScript, and CSS files
 bun run format:check # Strict formatting check without modifying files
 bun run format       # Apply Biome formatting in place
-bun test             # Run the full Bun test suite
+bun run test         # Run the full Bun test suite without loading .env
 bun run test:pc-ci   # Run the offline tools/pc-ci Python unittest suite
 ```
 
@@ -132,18 +150,27 @@ Follow [the two-service Dokploy guide](docs/dokploy-dashboard.md). For UI-only c
 
 ## Dokploy GHCR worker deployment procedure (manual)
 
-Worker deployments remain **manual**. Keep native Dokploy auto deploy disabled for both services. Never modify production from CI.
+Worker deployments are **manual by default**. Use this procedure for initial setup, mixed releases and the maintainer. The optional projects worker timer requires explicit installation and verification as described in [deferred updates](docs/deferred-worker.md). Keep native Dokploy auto deploy disabled for both services. Never modify production from CI.
 
-1. After a commit is merged to `develop`, wait for the `Container release` workflow (`verify` and `publish`) to succeed and copy the published `ghcr.io/franprince/stitch-orchestrator@sha256:...` digest (or commit SHA tag) from the workflow summary or checksum artifact.
+Identify the idle target and its configuration before making a change.
+
+| Target                                 | SQLite volume               | HTTPS check                           |
+| -------------------------------------- | --------------------------- | ------------------------------------- |
+| `stitch-worker` (combined or projects) | `stitch-orchestrator-state` | `https://stitch.franprince.dev`       |
+| `stitch-maintainer`                    | `stitch-maintainer-state`   | Its own configured `DASHBOARD_ORIGIN` |
+
+For a manual update of the projects worker, pause both installed deployment timers, wait for their services to finish and reconcile outstanding requests before changing the target. Keep the maintainer independent.
+
+1. After a commit is merged to `develop`, wait for the `Container release` workflow (`verify` and `publish`) to succeed and copy the published `ghcr.io/franprince/stitch-orchestrator@sha256:...` digest from the workflow summary or checksum artifact.
 2. Verify the image's SLSA build provenance locally before deploying:
 
    ```sh
    gh attestation verify "oci://ghcr.io/franprince/stitch-orchestrator@sha256:<DIGEST>" --owner franprince
    ```
-3. _(One-time administrative setup in Dokploy, if not already configured)_: Configure Dokploy's `stitch-worker` service to pull from the Docker registry `ghcr.io/franprince/stitch-orchestrator` (using a read-only `read:packages` token if the GHCR package is private).
-4. Update the `stitch-worker` image reference in Dokploy to the verified commit SHA tag or immutable `@sha256:<DIGEST>` reference and trigger a manual deploy with `auto deploy` kept **off**.
+3. _(One-time administrative setup in Dokploy, if not already configured)_: Configure the selected Dokploy service to pull from the Docker registry `ghcr.io/franprince/stitch-orchestrator` (using a read-only `read:packages` token if the GHCR package is private).
+4. Update only the selected service in Dokploy to the verified immutable `@sha256:<DIGEST>` reference and trigger a manual deploy with `auto deploy` kept **off**.
 5. Preserve all existing Dokploy settings during every update:
    - Existing environment variables (never copy secrets into git, Docker images, or logs).
    - Single replica (`replicas: 1`).
    - Internal port `3180` and persistent `/var/lib/stitch` SQLite volume.
-6. After deploy, confirm single-replica status, passing Docker/Dokploy `HEALTHCHECK` (`GET /health` returns HTTP `200` after the first completed tick), `Worker tick complete` logs, and HTTPS availability on `https://stitch.franprince.dev`.
+6. After manual deployment, confirm single-replica status, passing Docker/Dokploy `HEALTHCHECK` (`GET /health` returns HTTP `200` after the first completed tick), `Worker tick complete` logs, and HTTPS availability at the selected target's origin. Check that exactly one running container uses the selected volume. Resume any timers paused for this change after verification.

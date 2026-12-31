@@ -6,7 +6,7 @@ Fran approved the revised [spec](spec.md) and implementation after the Chōwa re
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | 1–3        | Use the live Loop registry in the service. Remove the secondary mode switch. Persist a shared model request ledger and rolling limit. Preflight task selection and rotate projects.                                                                                    | Import, restart, settings, stale alternatives, quota, rate limit and pause tests                             |
 | 3, 5–6     | Extend the Google client with health, generation, assessment, messaging, resolution and archival. Reconcile durable operation receipts against fresh remote reads. Evaluate drain per goal.                                                                            | Offline v2alpha contract, ambiguous delivery, Great, regression, independent goals and synchronization tests |
-| 4–5        | Review exact Loop artifacts and change evidence. Keep existing batch and orchestrator gates. Use a restricted PR client for other selected apps. Verify workflows and actual jobs or positively confirm absence. Request targeted repairs and re-review new revisions. | Fixture PR lifecycle, altered head, obsolete work, conflicting reviews, missing and skipped CI tests         |
+| 4–5        | Review submitted Loop artifacts. Use a scoped PR client. Enforce the integration gate for worker candidates. Restrict proof of absent CI to eligible direct Loop merges under criterion 15. Check required jobs. Request targeted repairs and re-review new revisions. | Fixture PR lifecycle, altered head, obsolete work, conflicting reviews, missing and skipped CI tests         |
 | 1–8        | Show progress, waits, provider quotas and usage in the private dashboard and document billing and rollout.                                                                                                                                                             | Dashboard tests, frozen install, strict Biome, TypeScript, Bun and Python CI tests                           |
 
 Run all lifecycle simulations with isolated SQLite databases and stubbed transports. Never send a test to a live model, modify a production workspace or publish a deployment during verification.
@@ -56,7 +56,7 @@ For the manual switch to the attested worker image, retain deployment reporting 
 
 ## Batch progress
 
-- 32. After confirming the direct CI failure in Worker.step, signal an unavailable Loop review to dispatch. Exclude the reserved PR during planning and keep all quota, CI and final admission checks. Exercise the retry across restarts and allow one base refresh when the original retry lacks approval.
+- 32. After confirming the direct CI failure in Worker.step, signal an unavailable Loop review to dispatch. Apply [planner criterion 36](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time) to distinguish running CI from a passive wait. Exclude the reserved PR during planning and keep all quota, CI and final admission checks. Exercise the retry across restarts and allow one base refresh when the original retry lacks approval.
 - 33. Let LoopCycle verify a queued recovery with matching task, PR, head and current reservation. Apply the same restrictions as for CI retries in LoopReview, but check the current develop tip for recovery. Verify approvals, rejected decisions and changed heads offline.
 - 34. Pass the queued PR number through LoopCycle to the worker for reservation checks before review and handoff. Keep whole-batch checks for idle holds and all writes.
 
@@ -67,7 +67,7 @@ For the manual switch to the attested worker image, retain deployment reporting 
 - 36. Recognize only idle review timeouts before publication. Check the exact parent and latest source attempt, release the verified job atomically and preserve every sibling and the per-head retry marker across restarts.
 - 37. Check the original source separately from develop. Use a generic narrowing message and the existing per-head delivery receipt after validating fresh task, workspace, PR, head and base. Preserve the patch validator intact.
 - 38. Reuse integration ownership and conversation checks. Recheck the current task, superseded record, live conflict and source reservation before returning the exact job to ordinary planning.
-- 39. Share planner overlap and size checks with LoopCycle. Use the live configured batch size within the existing per-project and global caps. Keep sequential and isolated recovery paths at one refresh and wait for pending work from earlier polls.
+- 39. Share planner overlap and size checks with LoopCycle. Reserve direct review capacity while selecting compatible members. Follow [planner criterion 36](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time) for release on correction and the two 15-minute exceptions. Keep sequential and isolated recovery paths at one refresh and wait for pending work from earlier polls.
 - 40. Recheck the original task, goals, etags and workspace. Use a durable one-time request for a status update in the same task. Keep explicit or uncertain decisions, stops and archived work protected.
 
 ## Agent decisions for pending suggestions
@@ -112,11 +112,11 @@ Scope an automation-phase `AbortController` around `LoopCycle.advance()` and `Lo
 
 ## Automatic progress across projects
 
-Use the worker parallelism setting for independent Loop verification. Keep review budgets, freshness and ownership checks. Signal a new batch handoff only after the Loop turn ends.
+Use the worker parallelism setting for independent Loop verification. Keep review budgets, freshness and ownership checks. Use local project claims for task selection and submission, and reserve global turns for PR work. Signal a new batch handoff only after the Loop turn ends.
 
 Persist the first current project before concurrent Loop visits. In LoopCycle use the existing per-source recovery guard to separate historical verdicts from live findings. Exercise both review providers, mixed budgets, missing approvals, siblings, pauses and restart. Check processing summaries against the individual PR reasons and run repository gates.
 
-Revisit item 33. Separate queued recovery from CI retry, reuse the existing fix receipt and regression checks, and reserve capacity before sending. Limit automatic selection and starts by remaining batch space.
+Revisit item 33. Separate queued recovery from CI retry, reuse the existing fix receipt and regression checks, and reserve capacity before sending. Apply remaining batch space only to legacy writers without the shared planner. For shared planning, check [automatic task starts](../2026-12-25-batch-planner/spec.md#automatic-task-starts) against project backlog and available Loop slots independently of group size.
 
 ## Shared repository turn
 
@@ -167,3 +167,8 @@ Keep provider identifiers, wire formats, commands and user-facing labels in the 
 POST `action=select` sends the version, opaque `pick` values for additions, `repo` keys for removals and confirmation counts. Validate remotely before taking a SQLite write lock. Recheck authorization and membership inside one immediate transaction. Publish once after commit and clear removed projects from the Loop view. Keep the earlier single-action endpoints for clients opened before the upgrade.
 
 Exercise a mixed edit through the dashboard, expired authorization during validation, stale and duplicate rows, a filtered removal and restart. Use local fixtures for selection tests. Confirm production membership with read-only queries after deployment.
+
+## Read-only inspection and base-branch advice
+
+- 50. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, keep `readOnly: true` whenever `baseBranch !== "develop"` or the project registration denies writes (`access?.writable === false`), match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, keep API verdicts limited to the pre-existing set (`suggest`, `review`, `reject`, `stale`) by returning `suggest` with the read-only reason for clean read-only alternatives, and derive `Solo lectura` presentation, ordering, search, and filtering in `src/ui/loops.js` from `project.readOnly`.
+- 51. Replace disabled row checkboxes and `Iniciar` buttons with `Ver detalle` on read-only pending rows, open the read-only `Detalle de solución` modal in `src/ui/loops.js`, surface `Solo lectura` sidebar badges, multi-project capacity counts and a consolidated read-only alert, and keep `README.md` and `advisorHelp()` aligned with the advisor and panel.

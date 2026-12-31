@@ -1,9 +1,14 @@
 // The server supplies the first snapshot. All GitHub content stays in text nodes.
 const $ = (id) => document.getElementById(id);
 const depActiveBtn = $("dependabot-active");
+const depActiveLabel = $("dependabot-active-label");
 const failedMapButton = $("map-failed");
 const listSort = $("list-sort");
 const listPaging = $("list-paging");
+const mergeCount = $("merge-count");
+const mergeNotice = $("merge-notice");
+const workspaceHeading = $("heading");
+const reviewFilters = $("review-filters");
 const mapFilters = ["search", "stage", "level", "model", "verdict"].map($);
 function el(name, className = "", ...children) {
   const node = document.createElement(name);
@@ -190,7 +195,7 @@ const stages = {
   retryQueued: [
     "Corrección en cola",
     "blue",
-    "El CI falló. Este lote conserva el proyecto mientras espera la aprobación de Loop. Los demás proyectos pueden avanzar.",
+    "El reintento tiene prioridad hasta que el worker confirme el fallo y compruebe que solo falta la aprobación de Loop o de alcance. Entonces pueden avanzar otros PRs del proyecto.",
   ],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: [
@@ -239,7 +244,7 @@ function formatOnboarding(entry) {
     if (entry.status === "ok") {
       const count = entry.redirectedPRs ?? 0;
       return [
-        entry.routinesReady ? "Lotes activos" : reviewDisplay.missingRoutines,
+        entry.routinesReady ? "Integración automática activa" : reviewDisplay.missingRoutines,
         count === 1 ? "1 PR redirigido" : count + " PRs redirigidos",
         policyDeliveryStates[entry.policyDelivery] || policyDeliveryStates.unknown,
       ].join(" · ");
@@ -250,10 +255,12 @@ function formatOnboarding(entry) {
     if (entry === "Invalid workspace ID")
       return span("orange", onboardingErrors.invalid_workspace_id);
     if (/\bHTTP \d{3}$/.test(entry)) return span("orange", onboardingErrors.github_api_error);
-    return entry.replace(
-      /Revisar conexión de Stitch · (pending|sending|retry|unknown)\b/,
-      (_, token) => policyDeliveryStates[token] || policyDeliveryStates.unknown,
-    );
+    return entry
+      .replace(/^Lotes activos · /, "Integración automática activa · ")
+      .replace(
+        /Revisar conexión de Stitch · (pending|sending|retry|unknown)\b/,
+        (_, token) => policyDeliveryStates[token] || policyDeliveryStates.unknown,
+      );
   }
   return onboardingErrors.onboarding_failed;
 }
@@ -262,16 +269,25 @@ const selectedRepo = (r) => !$("repo").value || r.repo === $("repo").value;
 const outsideWorker = (repo) => !!repo && !data.repos.includes(repo);
 const integratedHash = "#prs-integrados";
 const section = (hash = location.hash) => (hash === integratedHash ? "#prs" : hash);
+const diagnostics = () => ["#procesamiento", "#lotes"].includes(section());
+const tasksView = () => section() === "#tareas";
 const titleFor = () =>
-  ({ "#prs": "Pull requests", "#releases": "Releases", "#loops": "Loops" })[section()] || "Resumen";
-const overview = () => !["#prs", "#releases", "#loops"].includes(section());
+  diagnostics()
+    ? "Diagnóstico de integraciones"
+    : {
+        "#prs": "PRs de Stitch",
+        "#releases": "Releases",
+        "#loops": "Loops",
+        "#tareas": "Tareas",
+      }[section()] || "Resumen";
+const overview = () =>
+  !diagnostics() && !tasksView() && !["#prs", "#releases", "#loops"].includes(section());
 const emptySummary = { open: 0, unassigned: 0, integrated: 0, onHold: 0, integratedBatches: 0 };
 let page = 0;
 let listPages = 1;
 let category = "";
 let loose = false;
 let failedMap = false;
-let mapOpen = false;
 let pendingRepo = "";
 let byBatch = new Map();
 let listAbort = null;
@@ -390,7 +406,7 @@ function batchRule() {
   const singleMinutes = data.quota?.singleMinutes ?? 0;
   const size =
     batchSize === 1
-      ? "Se revisa un PR por lote."
+      ? "Cada PR se revisa por separado."
       : "Se agrupan hasta " + batchSize + " PRs sin archivos en común.";
   return (
     size +
@@ -573,7 +589,7 @@ function overviewRows(result) {
         $("stage").value = "pending";
         page = 0;
         displayList();
-        $("heading").focus({ preventScroll: true });
+        workspaceHeading.focus({ preventScroll: true });
       },
       result.waitingCount + " en espera",
       icon("next"),
@@ -587,6 +603,94 @@ function overviewRows(result) {
     heading("Exitosos", "check", result.total),
     ...result.items.map(successRow),
   ];
+}
+
+function mergeDetail(entry) {
+  const { repo, num, title, base, branch, author, merged, sha } = entry;
+  showDetail(
+    repo + " #" + num,
+    link(repo, num, title, icon("external")),
+    fields(
+      ["Autor", author ? "@" + author : "Sin datos"],
+      ["Origen", branch],
+      ["Destino", base],
+      ["Merge", date(merged) + " ART"],
+      ...(sha
+        ? [
+            [
+              "Commit",
+              githubLink(
+                repo,
+                "/commit/" + encodeURIComponent(sha),
+                "flex",
+                sha.slice(0, 7),
+                icon("external"),
+              ),
+            ],
+          ]
+        : []),
+    ),
+  );
+}
+function mergeRow(entry) {
+  const { repo, num, title, base, branch, author, merged } = entry;
+  const more = button(
+    "quiet more",
+    "Ver merge de " + repo + " #" + num,
+    () => mergeDetail(entry),
+    icon("next"),
+  );
+  more.setAttribute("aria-haspopup", "dialog");
+  more.dataset.focusKey = "merge:" + repo + "#" + num;
+  const source = link(repo, num, el("b", "", "#" + num), span("truncate", title));
+  source.title = title;
+  const target = span("merge-target flex", icon("branch"), span("truncate", base));
+  target.title = branch + " → " + base;
+  const owner = span("merge-author truncate", author ? "@" + author : "—");
+  owner.title = owner.textContent;
+  const projectName = el("strong", "truncate", repo);
+  projectName.title = repo;
+  return bindRowClick(
+    div(
+      "merge-row",
+      div("project flex", span("project-icon " + repo, icon(repo)), projectName),
+      div("integrated-sources", source),
+      owner,
+      target,
+      time(merged),
+      more,
+    ),
+    more,
+  );
+}
+function renderMerges(result, filtered) {
+  const { items, total, pending, unavailable } = result;
+  const note = mergeNotice;
+  note.textContent = unavailable
+    ? "Actualizá el worker para consultar los merges de GitHub."
+    : pending?.length
+      ? "Historial incompleto · Falta sincronizar " + pending.join(", ") + "."
+      : "";
+  note.hidden = !note.textContent;
+  mergeCount.textContent = unavailable ? "—" : total;
+  const list = $("list");
+  if (items.length) list.replaceChildren(...items.map(mergeRow));
+  else if (filtered)
+    list.replaceChildren(emptyList(false, $("base").value, !!$("search").value.trim()));
+  else
+    list.replaceChildren(
+      div(
+        "empty",
+        icon("merge"),
+        el(
+          "h3",
+          "",
+          unavailable || pending?.length
+            ? "Sin merges sincronizados todavía."
+            : "Todavía no hay merges en GitHub.",
+        ),
+      ),
+    );
 }
 
 function successRow(b) {
@@ -703,7 +807,7 @@ function reason(r) {
     return span("muted", r.loopPR && !r.loopManual ? "Merge automático" : "Merge manual");
   if (r.base !== "develop") return span("muted", "Destino " + r.base);
   if (r.draft) return span("muted", "Borrador");
-  if (!data.batchRepos.includes(r.repo)) return span("muted", "Lotes desactivados");
+  if (!data.batchRepos.includes(r.repo)) return span("muted", "Integración automática desactivada");
   if (r.state !== "OPEN") return span("muted", "Sin asociación");
   if (r.eligibility?.status === "excluded") {
     const providerError =
@@ -717,16 +821,16 @@ function reason(r) {
     return cell;
   }
   if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
-    const wait = waitInfo(r.eligibility);
+    const wait = waitInfo(r.eligibility, r.preliminary);
     const cell = div(
       "eligibility-cell",
-      badge(["Esperando lote", "blue"]),
+      badge(["En espera", "blue"]),
       span("eligibility-note", wait.summary),
     );
     cell.title = wait.detail;
     return cell;
   }
-  return span("muted", "Sin lote");
+  return span("muted", "Sin asignar");
 }
 function canShowReviewAction(r) {
   return (
@@ -767,9 +871,9 @@ function prRow(r) {
     const others = otherPRs(b, r.num);
     association = button(
       "association",
-      "Ver lote " + b.id.slice(0, 7),
+      "Ver integración de #" + r.num,
       () => batchDetail(b),
-      span("flex", icon("layers"), "Lote " + b.id.slice(0, 7)),
+      span("flex", icon("merge"), "Ver integración"),
       span(
         "",
         r.integration
@@ -855,9 +959,9 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
     const viewUnassigned = unassigned
       ? button(
           "text-link",
-          "Ver PRs sin lote",
+          "Ver PRs sin asignar",
           () => $("loose").click(),
-          "Ver PRs sin lote",
+          "Ver PRs sin asignar",
           icon("arrow"),
         )
       : null;
@@ -884,7 +988,7 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
       );
     } else if (repo && !data.batchRepos.includes(repo)) {
       box.append(
-        el("h3", "", "Lotes desactivados"),
+        el("h3", "", "Integración automática desactivada"),
         el("p", "", "El procesamiento automático de lotes está desactivado para este proyecto."),
         viewUnassigned || viewPRs(),
       );
@@ -915,7 +1019,7 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
     }
   } else {
     const message = loose
-      ? "No hay PRs abiertos sin lote."
+      ? "No hay PRs abiertos sin asignar."
       : integrated
         ? "Todavía no hay PRs integrados."
         : "No hay PRs sin integrar.";
@@ -945,6 +1049,7 @@ const filterNames = {
   verdict: "Veredicto",
 };
 function visibleFilterControl(id, groups, integrated) {
+  if (overview()) return id === "base";
   if (id === "stage") return groups;
   if (id === "state" || id === "eligibility") return !groups && !integrated;
   if (id === "review" || id === "base") return !groups;
@@ -1012,14 +1117,14 @@ function buildViewUrl(activeFilters) {
   set("repo", pendingRepo || (activeFilters ? activeFilters.repo : $("repo").value));
   const hash = location.hash || "";
   const inLoops = hash === "#loops";
-  const inWorkspace = hash !== "#releases" && !inLoops;
+  const inWorkspace = hash !== "#releases" && !inLoops && !tasksView();
   if (inWorkspace) {
-    const groups = overview() && !loose;
+    const groups = diagnostics() && !loose;
     const integrated = hash === integratedHash;
-    if (overview() && loose) next.set("loose", "1");
+    if (diagnostics() && loose) next.set("loose", "1");
     if (groups && failedMap) next.set("map", "failed");
-    if (!overview()) set("category", category);
-    if (!integrated && (!overview() || loose)) set("processing", processingFilter);
+    if (section() === "#prs") set("category", category);
+    if (!integrated && (section() === "#prs" || loose)) set("processing", processingFilter);
     set("q", activeFilters ? activeFilters.q : $("search").value.trim());
     set("order", activeFilters ? activeFilters.order : $("order").value);
     if (page > 0) next.set("page", String(page));
@@ -1053,14 +1158,20 @@ function hydrateFromUrl(urlParams) {
   const repoParam = urlParams.get("repo");
   if (repoParam && data.prRepos.includes(repoParam)) pendingRepo = repoParam;
   const hash = location.hash || "";
-  if (hash === "#releases") return;
+  if (hash === "#releases" || tasksView()) return;
   if (hash === "#loops") {
     loopPanel.hydrateUrl(urlParams);
     return;
   }
   const integrated = hash === integratedHash;
-  loose = overview() && urlParams.get("loose") === "1";
-  const groups = overview() && !loose;
+  // Old links with map-specific filters still open the matching technical view.
+  if (
+    overview() &&
+    (urlParams.has("map") || urlParams.has("stage") || urlParams.get("loose") === "1")
+  )
+    history.replaceState(null, "", "/dashboard" + location.search + "#procesamiento");
+  loose = diagnostics() && urlParams.get("loose") === "1";
+  const groups = diagnostics() && !loose;
   const q = urlParams.get("q");
   if (q) $("search").value = q;
   setSelectValue("order", urlParams.get("order"));
@@ -1068,12 +1179,12 @@ function hydrateFromUrl(urlParams) {
   if (Number.isFinite(pageParam) && pageParam > 0) page = pageParam;
   failedMap = groups && Boolean(data.batchResults) && urlParams.get("map") === "failed";
   if (groups && urlParams.get("map") === "current") $("stage").value = "active";
-  if (!overview()) {
+  if (section() === "#prs") {
     const cat = urlParams.get("category");
     if (cat && categories.some(([k]) => k === cat) && !(integrated && cat === "open"))
       category = cat;
   }
-  if (!integrated && (!overview() || loose)) {
+  if (!integrated && (section() === "#prs" || loose)) {
     const proc = urlParams.get("processing");
     if (proc && Object.hasOwn(processingStates, proc)) processingFilter = proc;
   }
@@ -1082,14 +1193,6 @@ function hydrateFromUrl(urlParams) {
     setSelectValue(id, urlParams.get(id));
   }
   reconcileCategory();
-  mapOpen =
-    overview() &&
-    (loose ||
-      failedMap ||
-      mapFilters.some((el) => el.value.trim()) ||
-      $("order").value !== "" ||
-      page > 0 ||
-      ["all", "overview"].includes(urlParams.get("map")));
 }
 function resetFilters() {
   clearSearchTimer();
@@ -1116,11 +1219,19 @@ function filterChip(label, clear) {
   remove.type = "button";
   return span("filter-chip", span("", label), remove);
 }
-// The project board uses the entire snapshot, independently of the paged map.
+// Project cards use the full snapshot, independently of the filtered history.
 const openQueues = ["active", "eligible", "blocked", "manual"];
 // Live polls update only the activity text. The row controls belong to the slower
 // project snapshot and stay in place while the operator is using them.
-const activityBoard = { rows: new Map(), refresh: null };
+const activityBoard = {
+  rows: new Map(),
+  expanded: null,
+  refresh: null,
+  last: null,
+  offline: false,
+  at: 0,
+  listeners: new Set(),
+};
 let requestedState = "";
 function openQueue(repo, processing = "", state = "") {
   $("repo").value = repo;
@@ -1138,7 +1249,7 @@ function boardButton(repo, key, label, action, ...content) {
 
 const processingDescriptions = {
   active: "En revisión, CI o integración",
-  eligible: "A la espera de un lote",
+  eligible: "A la espera de revisión",
   blocked: "Necesitan un cambio o reintento",
   manual: "Requieren intervención",
 };
@@ -1155,15 +1266,15 @@ function queueCounts(repo, heading = false) {
         status,
         label + " · " + (n ?? "Sin datos"),
         () => openQueue(repo, status),
-        heading ? span("queue-copy", caption, span("", processingDescriptions[status])) : caption,
+        caption,
         el("strong", "", n ?? "—"),
-        ...(heading ? [icon("next")] : []),
       );
       control.className = "queue-count " + color;
       if (heading) control.dataset.focusKey = "totals:" + status;
       control.disabled = !n;
       control.dataset.status = status;
-      control.title = (heading ? "Ver PRs · " : repo + " · ") + label;
+      control.title =
+        (heading ? "Ver PRs · " : repo + " · ") + label + " · " + processingDescriptions[status];
       return control;
     }),
   );
@@ -1187,6 +1298,22 @@ function boardActions(repo) {
   );
   control.title = "Ver PRs abiertos · " + syncDetail(repo);
   const actions = div("board-actions flex", control);
+  if (!$("repo").value)
+    actions.append(
+      boardButton(
+        repo,
+        "merges",
+        "Ver merges",
+        () => {
+          $("repo").value = repo;
+          $("repo").onchange();
+          workspaceHeading.focus({ preventScroll: true });
+          scrollToWorkspace(true);
+        },
+        icon("merge"),
+        "Ver merges",
+      ),
+    );
   if (data.projectSettings?.some((p) => p.repo === repo)) {
     const settings = boardButton(
       repo,
@@ -1345,9 +1472,9 @@ function boardWork(repo, turn, batch, warning) {
     blocked: ["En espera", "orange"],
     waiting: ["En espera", "blue"],
     full: ["Sin turno libre", "orange"],
-    planning: ["Evaluando lote", "purple"],
+    planning: ["Evaluando PRs", "purple"],
     pending: ["Por asignar", "muted"],
-    active: ["Lote activo", "blue"],
+    active: ["En curso", "blue"],
     pc: ["CI en la PC", "blue"],
   };
   if (status === "active" && turn.reason) {
@@ -1405,31 +1532,66 @@ function jobOrigin(runner) {
   return runner === "unknown" ? "Origen sin confirmar" : runner;
 }
 
+const postMergeErrorMessages = {
+  rate_limited: "GitHub limitó las consultas REST.",
+  unauthorized: "Sin permisos de lectura en GitHub para consultar post-merge.",
+  branch_missing: "No se encontró la rama configurada en GitHub.",
+  incomplete_evidence: "La evidencia post-merge devuelta por GitHub está incompleta.",
+  upstream_error: "No se pudo consultar GitHub para actualizar el estado post-merge.",
+};
+
+function postMergeErrorMessage(error) {
+  return (
+    postMergeErrorMessages[error?.code] ||
+    "No se pudo consultar GitHub para actualizar el estado post-merge."
+  );
+}
+
 function postMergeDetail(repo, entry) {
+  const hasReading = Boolean(entry.sha);
   const content = [
     fields(
-      [
-        "Commit",
-        githubLink(
-          repo,
-          "/commit/" + entry.sha,
-          "flex",
-          entry.branch + " · " + entry.sha.slice(0, 7),
-          icon("external"),
-        ),
-      ],
-      ["Última lectura", date(entry.at)],
+      hasReading
+        ? [
+            "Commit",
+            githubLink(
+              repo,
+              "/commit/" + entry.sha,
+              "flex",
+              entry.branch + " · " + entry.sha.slice(0, 7),
+              icon("external"),
+            ),
+          ]
+        : ["Rama", entry.branch || "Sin registro"],
+      ["Última lectura", hasReading ? date(entry.at) : "Sin lectura previa"],
     ),
   ];
-  if (entry.stale)
+  if (entry.stale || entry.error) {
+    const notes = [
+      hasReading
+        ? "Sin actualizar. Se muestra la última lectura disponible."
+        : "No se pudo leer el estado post-merge.",
+    ];
+    if (entry.error) {
+      notes.push(postMergeErrorMessage(entry.error));
+      if (entry.error.at) notes.push("Último intento: " + date(entry.error.at));
+    }
+    const retryAt = githubRestRetryAt();
+    if (retryAt > 0)
+      notes.push(
+        "Límite de consultas REST de GitHub activo hasta las " +
+          timeOfDay(retryAt) +
+          " (" +
+          date(retryAt) +
+          ").",
+      );
     content.unshift(
-      div(
-        "callout orange",
-        icon("warning"),
-        "Sin actualizar. Se muestra la última lectura disponible.",
-      ),
+      div("callout orange", icon("warning"), div("", ...notes.map((line) => el("p", "", line)))),
     );
-  if (!entry.runs.length)
+  }
+  const runs = entry.runs || [];
+  const original = entry.original || [];
+  if (hasReading && !runs.length)
     content.push(el("p", "muted", "No se encontraron ejecuciones post-merge para este commit."));
   function addRun(run) {
     const link = githubLink(
@@ -1444,16 +1606,24 @@ function postMergeDetail(repo, entry) {
       content.push(
         fields(
           ...run.jobs.map((job) => [
-            job.name,
+            Number.isSafeInteger(run.id) && run.id > 0 && Number.isSafeInteger(job.id) && job.id > 0
+              ? githubLink(
+                  repo,
+                  "/actions/runs/" + run.id + "/job/" + job.id,
+                  "flex",
+                  job.name,
+                  icon("external"),
+                )
+              : job.name,
             span("flex", badge(postMergeStates[job.state]), jobOrigin(job.runner)),
           ]),
         ),
       );
   }
-  for (const run of entry.runs) addRun(run);
-  if (entry.original.length) {
+  for (const run of runs) addRun(run);
+  if (original.length) {
     content.push(el("h3", "", "Intento original en GitHub"));
-    for (const run of entry.original) addRun(run);
+    for (const run of original) addRun(run);
   }
   showDetail("Post-merge · " + repo, ...content);
 }
@@ -1461,19 +1631,47 @@ function postMergeDetail(repo, entry) {
 function boardPostMerge(repo) {
   const entry = data.postMerge?.[repo];
   if (!entry) return boardEmpty("Post-merge", "Sin datos");
-  const state = entry.stale ? ["Sin actualizar", "orange"] : postMergeState(entry.runs);
-  const runners = new Set(
-    entry.runs.flatMap((run) => run.jobs.map((job) => job.runner)).filter(Boolean),
-  );
+  if (!entry.sha && entry.error) {
+    const detail = [
+      entry.error.code === "rate_limited" ? "Límite REST" : "Sin lectura previa",
+      entry.branch,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return boardStep(
+      repo,
+      "post-merge",
+      ["Error al leer", "orange"],
+      "warning",
+      detail,
+      () => postMergeDetail(repo, entry),
+      true,
+    );
+  }
+  const runs = entry.runs || [];
+  const measured = postMergeState(runs);
+  const failing = measured[0] === "Falló";
+  const state = entry.stale && !failing ? ["Sin actualizar", "orange"] : measured;
+  const runners = new Set(runs.flatMap((run) => run.jobs.map((job) => job.runner)).filter(Boolean));
   const origin = [...runners].map(jobOrigin).join(" + ");
-  const detail = [origin || (entry.runs.length ? "Sin ejecutar" : ""), entry.branch]
+  const detail = [
+    entry.stale && failing ? "Sin actualizar" : "",
+    origin || (runs.length ? "Sin ejecutar" : ""),
+    entry.branch,
+  ]
     .filter(Boolean)
     .join(" · ");
   return boardStep(
     repo,
     "post-merge",
     state,
-    state[1] === "green" ? "check" : state[1] === "blue" ? "clock" : "pulse",
+    state[1] === "green"
+      ? "check"
+      : state[1] === "blue"
+        ? "clock"
+        : state[1] === "pink"
+          ? "warning"
+          : "pulse",
     detail,
     () => postMergeDetail(repo, entry),
     true,
@@ -1550,7 +1748,7 @@ function renderCapacity(usage) {
     items.push(meter("Turnos de proyecto", used, limit, "blue"));
     items.push(
       span(
-        "capacity-note",
+        "sr-only",
         (free ? free + plural(free, " libre", " libres") : "Sin turnos libres") +
           (reserved ? " · " + reserved + plural(reserved, " reservado", " reservados") : "") +
           " · 1 integración por proyecto",
@@ -1574,28 +1772,22 @@ function renderCapacity(usage) {
             quota.remaining === 0 ? "orange" : "purple",
           ),
     );
-  $("global-limits").replaceChildren(...items);
+  const limits = $("global-limits");
+  limits.replaceChildren(...items);
+  limits.title = items.map((item) => item.textContent).join(" · ");
+}
+
+function showProjectDetail(repo) {
+  activityBoard.expanded = repo;
+  for (const [key, { head, panel }] of activityBoard.rows) {
+    head.setAttribute("aria-expanded", String(key === repo));
+    panel.hidden = key !== repo;
+  }
 }
 
 function renderProjectBoard(repos) {
   const scope = $("repo").value;
-  const counts = data.processingCounts?.[scope];
-  const chart = svg("svg", {
-    class: "pr-distribution",
-    viewBox: "0 0 100 1",
-    preserveAspectRatio: "none",
-    "aria-hidden": true,
-  });
-  const total = openQueues.reduce((sum, key) => sum + (counts?.[key] ?? 0), 0);
-  let offset = 0;
-  if (total)
-    for (const key of openQueues) {
-      const width = (100 * (counts[key] ?? 0)) / total;
-      if (width)
-        chart.append(svg("rect", { x: offset, width, height: 1, class: processingStates[key][2] }));
-      offset += width;
-    }
-  $("pr-overview").replaceChildren(...(total ? [chart] : []), queueCounts(scope, true));
+  $("pr-overview").replaceChildren(queueCounts(scope, true));
   renderCapacity();
   const previousRows = activityBoard.rows;
   activityBoard.rows = new Map();
@@ -1606,7 +1798,7 @@ function renderProjectBoard(repos) {
     if (!releases.has(release.repo)) releases.set(release.repo, release);
   const sync = new Map(data.sync?.map((s) => [s.repo, s]));
   const stamps = new Map(data.stamps.map((s) => [s.repo, s.stamp]));
-  const rows = repos.map((repo) => {
+  const cards = repos.map((repo, index) => {
     const turn = turns.get(repo);
     const batch = turn?.batchId && (data.turnBatches?.[turn.batchId] || batches.get(turn.batchId));
     const entry = sync.get(repo);
@@ -1616,7 +1808,11 @@ function renderProjectBoard(repos) {
       "board-sub",
       n == null ? "Sin datos" : n + plural(n, " PR abierto", " PRs abiertos"),
     );
-    const manual = data.processingCounts?.[repo]?.manual;
+    const { manual, blocked } = data.processingCounts?.[repo] ?? {};
+    if (blocked)
+      sub.append(
+        span("board-blocked", " · " + blocked + plural(blocked, " bloqueado", " bloqueados")),
+      );
     if (warning) sub.append(span("board-warning", " · " + warning));
     else if (manual)
       sub.append(span("board-warning", " · " + manual + plural(manual, " manual", " manuales")));
@@ -1626,40 +1822,78 @@ function renderProjectBoard(repos) {
     more.tabIndex = 0;
     more.setAttribute("role", "region");
     more.setAttribute("aria-label", "Actividad de " + repo);
-    const head = el("summary", "project-head", project(repo, sub), primary, icon("down"));
+    const head = el("button", "project-head", project(repo, sub), primary, icon("down"));
+    sub.title = sub.textContent;
     head.dataset.focusKey = "board:expand:" + repo;
-    const row = el(
-      "details",
-      "board-row",
-      head,
+    const close = () => {
+      showProjectDetail(null);
+      head.focus();
+    };
+    const dismiss = button("quiet", "Cerrar detalle de " + repo, close, icon("close"));
+    dismiss.dataset.focusKey = "board:close:" + repo;
+    const oldest = data.oldestPR?.[repo];
+    const panel = el(
+      "section",
+      "board-details",
       div(
-        "board-details",
-        more,
-        div(
-          "board-grid",
-          boardLoops(repo),
-          boardWork(repo, turn, batch, warning),
-          boardPostMerge(repo),
-          boardRelease(repo, releases.get(repo)),
-        ),
-        ...(!scope ? [queueCounts(repo)] : []),
-        boardActions(repo),
+        "board-detail-head flex",
+        span("project-icon " + repo, icon(repo)),
+        el("h3", "truncate", repo),
+        dismiss,
       ),
+      more,
+      ...(oldest
+        ? [
+            button(
+              "text-link board-oldest",
+              "",
+              () => prDetail({ repo, num: oldest.num }),
+              "Más antiguo · #" +
+                oldest.num +
+                (oldest.createdAt ? " · abierto " + ago(oldest.createdAt) : "") +
+                (oldest.reason ? " · " + oldest.reason : ""),
+            ),
+          ]
+        : []),
+      div(
+        "board-grid",
+        boardLoops(repo),
+        boardWork(repo, turn, batch, warning),
+        boardPostMerge(repo),
+        boardRelease(repo, releases.get(repo)),
+      ),
+      ...(!scope ? [queueCounts(repo)] : []),
+      boardActions(repo),
     );
-    row.open =
-      scope && scope !== activityBoard.scope ? true : (previousRows.get(repo)?.row.open ?? false);
-    activityBoard.rows.set(repo, { row, primary, more });
-    return row;
+    panel.id = "project-detail-" + index;
+    panel.setAttribute("aria-label", "Detalle de " + repo);
+    head.setAttribute("aria-controls", panel.id);
+    head.onclick = (event) => {
+      if (!panel.hidden) return close();
+      showProjectDetail(repo);
+      if (event.detail === 0) more.focus({ preventScroll: true });
+      panel.scrollIntoView({ block: "nearest" });
+    };
+    head.onkeydown = panel.onkeydown = (event) => {
+      if (event.key === "Escape" && !panel.hidden) close();
+    };
+    activityBoard.rows.set(repo, { head, panel, primary, more });
+    return head;
   });
-  $("project-board").replaceChildren(
-    ...(rows.length ? rows : [div("empty", "No hay proyectos habilitados.")]),
+  const board = $("project-board");
+  const scrollLeft = board.firstElementChild?.scrollLeft || 0;
+  const strip = div(
+    "project-cards",
+    ...(cards.length ? cards : [div("empty", "No hay proyectos habilitados.")]),
   );
+  const expanded = scope && scope !== activityBoard.scope ? scope : activityBoard.expanded;
+  showProjectDetail(activityBoard.rows.has(expanded) ? expanded : null);
+  board.replaceChildren(strip, ...Array.from(activityBoard.rows.values(), (entry) => entry.panel));
+  strip.scrollLeft = scrollLeft;
   activityBoard.scope = scope;
   activityBoard.refresh?.();
-  for (const [repo, { row, more }] of activityBoard.rows) {
-    const offset = previousRows.get(repo)?.more.scrollTop;
-    if (row.open && offset) more.scrollTop = offset;
-  }
+  const offset = previousRows.get(expanded)?.more.scrollTop;
+  if (activityBoard.expanded && offset) activityBoard.rows.get(expanded).more.scrollTop = offset;
 }
 
 function currentSummary() {
@@ -1675,8 +1909,8 @@ function renderSummary() {
   const actionable = count(
     "actionable-pr",
     s.actionable ?? 0,
-    "PR con acciones de lote",
-    "PRs con acciones de lote",
+    "PR con acciones",
+    "PRs con acciones",
   );
   actionable.disabled = !s.actionable;
   actionable.hidden = !s.actionable;
@@ -1686,8 +1920,7 @@ function renderSummary() {
     "integración abierta",
     "integraciones abiertas",
   ).hidden = !s.integrations;
-  count("open-pr", s.open, "PR abierto", "PRs abiertos");
-  count("integrated-pr", s.integrated, "PR integrado", "PRs integrados");
+  count("open-pr", s.open, "PR abierto de Stitch", "PRs abiertos de Stitch");
 }
 function batchView() {
   if (failedMap) return "failed";
@@ -1708,13 +1941,15 @@ function canUseSnapshotList(groups) {
     !$("search").value.trim() &&
     filterKeys.every((id) => !$(id).value) &&
     Array.isArray(groups ? (data.currentBatches ?? data.batches) : data.rows) &&
-    (groups ||
+    (overview() ||
+      groups ||
       !data.rows.some(
         (r) => r.state === "CLOSED" && discardedSource(data.prBatches?.[r.batchId], r.num),
       ))
   );
 }
 function snapshotListPage(groups) {
+  if (overview()) return data.merges ?? { items: [], total: 0, unavailable: true };
   if (groups && data.batchResults) {
     const current = data.projectMap;
     return {
@@ -1753,8 +1988,12 @@ function buildListUrl(groups) {
   set("repo", $("repo").value);
   set("q", $("search").value.trim());
   set("order", $("order").value);
-  set("level", $("level").value);
   params.set("page", String(page));
+  if (overview()) {
+    set("base", $("base").value);
+    return "/dashboard/merges?" + params;
+  }
+  set("level", $("level").value);
   if (groups) {
     params.set("latest", "1");
     set("map", batchView());
@@ -1781,6 +2020,35 @@ function buildListUrl(groups) {
   params.set("pageSize", "10");
   return "/dashboard/prs?" + params;
 }
+function listHeader(groups, integrated, repo, result) {
+  const headers = groups
+    ? ["Proyecto", "Pull requests", "Revisión", "PR + CI", "Destino", "Estado"]
+    : [
+        "Pull request",
+        "GitHub",
+        integrated ? "Revisión" : "Procesamiento",
+        outsideWorker(repo) ? "Acciones" : "Integración y acciones",
+        "Actualizado",
+      ];
+  const labelsRow = headers.map((h) => span("", h));
+  if (groups) labelsRow.splice(1, 4, div("rail-labels", ...labelsRow.slice(1, 5)));
+  else if (integrated)
+    labelsRow[2] = div(
+      "pr-review",
+      span("", "Clasificación"),
+      span("", "Modelo"),
+      span("", "Veredicto"),
+    );
+  else labelsRow[2].className = "processing-heading";
+  return groups && result.work?.length && !result.items.length
+    ? div(
+        "batch-row project-work columns",
+        span("", "Proyecto y actividad"),
+        span("", "Tarea o PR"),
+        span("", "Estado"),
+      )
+    : div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
+}
 function renderListPage(groups, result, filtered, unassigned) {
   const integrated = location.hash === integratedHash;
   byBatch = new Map();
@@ -1793,15 +2061,15 @@ function renderListPage(groups, result, filtered, unassigned) {
   } else if (result.batches) {
     for (const [id, b] of Object.entries(result.batches)) byBatch.set(id, b);
   }
-  if (!overview()) {
+  if (section() === "#prs") {
     $("unmerged-count").textContent = result.unmergedTotal ?? 0;
     $("integrated-count").textContent = result.integratedTotal ?? 0;
     $("unmerged").setAttribute("aria-pressed", String(!integrated));
     $("integrated").setAttribute("aria-pressed", String(integrated));
   }
-  $("processing").hidden = integrated || groups;
-  if (integrated || groups) $("processing").open = false;
-  renderWaitSummary(groups);
+  $("processing").hidden = integrated || groups || overview();
+  if ($("processing").hidden) $("processing").open = false;
+  renderWaitSummary(groups || overview());
   $("map-waits").hidden = $("wait-summary").hidden;
   const size = result.pageSize || (groups ? 6 : 10);
   const total = result.total;
@@ -1813,7 +2081,7 @@ function renderListPage(groups, result, filtered, unassigned) {
     syncUrl();
   }
   const unblockBtn = $("unblock");
-  if (!integrated) {
+  if (!integrated && !overview()) {
     if (!groups) processingOptions(result.processingCounts, false);
     const targets = result.unblockTargets || [];
     const count = result.unblockCount ?? targets.length;
@@ -1863,34 +2131,6 @@ function renderListPage(groups, result, filtered, unassigned) {
   }
   const start = page * size;
   const repo = $("repo").value;
-  const headers = groups
-    ? ["Proyecto", "Pull requests", "Revisión", "PR + CI", "Destino", "Estado"]
-    : [
-        "Pull request",
-        "GitHub",
-        integrated ? "Revisión" : "Procesamiento",
-        outsideWorker(repo) ? "Acciones" : "Lote y acciones",
-        "Actualizado",
-      ];
-  const labelsRow = headers.map((h) => span("", h));
-  if (groups) labelsRow.splice(1, 4, div("rail-labels", ...labelsRow.slice(1, 5)));
-  else if (integrated)
-    labelsRow[2] = div(
-      "pr-review",
-      span("", "Clasificación"),
-      span("", "Modelo"),
-      span("", "Veredicto"),
-    );
-  else labelsRow[2].className = "processing-heading";
-  const head =
-    groups && result.work?.length && !result.items.length
-      ? div(
-          "batch-row project-work columns",
-          span("", "Proyecto y actividad"),
-          span("", "Tarea o PR"),
-          span("", "Estado"),
-        )
-      : div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
   const combined = groups && Boolean(result.running);
   const current = groups && batchView() === "current";
   const otherCount =
@@ -1899,18 +2139,21 @@ function renderListPage(groups, result, filtered, unassigned) {
       : integrated
         ? (result.unmergedTotal ?? 0)
         : (result.integratedTotal ?? 0);
-  if (combined) {
+
+  if (overview()) {
+    renderMerges(result, filtered || !!$("search").value.trim());
+  } else if (combined) {
     $("list").replaceChildren(...overviewRows(result));
   } else if (total) {
     const rows = result.items.map(groups ? batchRow : prRow);
     if (groups && result.work) rows.push(...result.work.map(projectWorkRow));
-    $("list").replaceChildren(head, ...rows);
+    $("list").replaceChildren(listHeader(groups, integrated, repo, result), ...rows);
   } else {
     $("list").replaceChildren(
       emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo),
     );
   }
-  listPaging.hidden = current || (groups && pages <= 1);
+  listPaging.hidden = current || ((overview() || groups) && pages <= 1);
   $("count").textContent = current
     ? total + " " + plural(total, "proyecto en proceso", "proyectos en proceso")
     : total
@@ -1921,11 +2164,13 @@ function renderListPage(groups, result, filtered, unassigned) {
         " de " +
         total +
         " " +
-        (combined
-          ? plural(total, "lote exitoso", "lotes exitosos")
-          : groups
-            ? plural(total, "lote", "lotes")
-            : plural(total, "PR", "PRs"))
+        (overview()
+          ? plural(total, "merge", "merges")
+          : combined
+            ? plural(total, "lote exitoso", "lotes exitosos")
+            : groups
+              ? plural(total, "lote", "lotes")
+              : plural(total, "PR", "PRs"))
       : combined
         ? "Sin integraciones exitosas"
         : "0 resultados";
@@ -1971,11 +2216,28 @@ function syncListToolbar(groups, integrated, unassigned) {
   const stateEl = $("state");
   const modelEl = $("model");
   const verdictEl = $("verdict");
-  search.placeholder = groups || integrated ? "Buscar PR o lote" : "Buscar PR o motivo";
+  search.placeholder = overview()
+    ? "Buscar PR o autor"
+    : groups
+      ? "Buscar PR o intento"
+      : "Buscar PR o motivo";
+  search.setAttribute(
+    "aria-label",
+    overview() ? "Buscar por PR, proyecto, autor o rama" : "Buscar PR, proyecto o motivo",
+  );
+  workspaceHeading.textContent = overview()
+    ? "Merges en GitHub"
+    : loose
+      ? "PRs sin asignar"
+      : "Historial técnico";
+  mergeCount.hidden = !overview();
+  if (!overview()) mergeNotice.hidden = true;
+  reviewFilters.hidden = overview();
+  $("review").parentElement.hidden = overview();
   $("loose-count").textContent = unassigned;
   if (overview()) renderSummary();
-  $("modes").hidden = !overview();
-  $("pr-lists").hidden = overview();
+  $("modes").hidden = !diagnostics();
+  $("pr-lists").hidden = section() !== "#prs";
   listSort.hidden = groups && batchView() === "current";
   failedMapButton.hidden = !data.batchResults;
   $("waiting-stage").hidden = !data.batchResults;
@@ -1987,19 +2249,50 @@ function syncListToolbar(groups, integrated, unassigned) {
   $("pr-filter").hidden = groups;
   const repo = $("repo").value;
   if (depActiveBtn) {
-    const deferred = data.dependabot?.deferredRepos || [];
-    const matching = repo ? deferred.filter((r) => r === repo) : deferred;
-    const showDep = overview() && groups && matching.length > 0;
+    const dep = data.dependabot || { active: [], recent: [], deferredRepos: [] };
+    const deferred = (dep.deferredRepos || []).filter((r) => !repo || r === repo);
+    const activeItems = (dep.active || []).filter((r) => !repo || r.repo === repo);
+    const attentionItems = (dep.recent || []).filter(
+      (r) => (r.status === "blocked" || r.status === "unresolved") && (!repo || r.repo === repo),
+    );
+    const hasAttention = attentionItems.length > 0;
+    const showDep = deferred.length > 0 || hasAttention;
     depActiveBtn.hidden = !showDep;
+    depActiveBtn.classList.toggle("attention", hasAttention);
     if (showDep) {
-      depActiveBtn.title =
-        "Dependabot activo en " +
-        matching.join(", ") +
-        ". Abrí Estado del servicio para ver el detalle.";
+      if (hasAttention) {
+        if (depActiveLabel) {
+          depActiveLabel.textContent =
+            "Dependabot · " +
+            attentionItems.length +
+            " " +
+            plural(attentionItems.length, "alerta", "alertas");
+        }
+        const parts = [
+          attentionItems.length +
+            " " +
+            plural(attentionItems.length, "PR requiere", "PRs requieren") +
+            " atención manual",
+        ];
+        if (activeItems.length > 0) {
+          parts.push(activeItems.length + " " + plural(activeItems.length, "activo", "activos"));
+        }
+        if (deferred.length > 0) {
+          parts.push("difiere lotes en " + deferred.join(", "));
+        }
+        depActiveBtn.title =
+          "Dependabot: " + parts.join(" · ") + ". Abrí Estado del servicio para ver el detalle.";
+      } else {
+        if (depActiveLabel) depActiveLabel.textContent = "Dependabot activo";
+        depActiveBtn.title =
+          "Dependabot activo en " +
+          deferred.join(", ") +
+          ". Abrí Estado del servicio para ver el detalle.";
+      }
     }
   }
   modelEl.parentElement.hidden = verdictEl.parentElement.hidden = loose;
-  stateEl.parentElement.hidden = $("eligibility").parentElement.hidden = integrated;
+  stateEl.parentElement.hidden = $("eligibility").parentElement.hidden = integrated || overview();
   stateEl.querySelector('[value="closed"]').hidden = loose;
   $("order-label").textContent = order.selectedOptions[0].text;
   $("search-clear").hidden = !search.value;
@@ -2090,7 +2383,7 @@ function applyListState(state) {
   for (const id of filterKeys) $(id).value = state.filters[id] || "";
 }
 async function displayList(prefetched) {
-  const groups = overview() && !loose;
+  const groups = diagnostics() && !loose;
   const integrated = location.hash === integratedHash;
   const unassigned = currentSummary().unassigned;
   const { filtered, state: attemptedState } = syncListToolbar(groups, integrated, unassigned);
@@ -2165,12 +2458,14 @@ async function displayList(prefetched) {
       if (repoChanged) display(undefined, true);
       updatePressed();
       syncListToolbar(
-        overview() && !loose,
+        diagnostics() && !loose,
         location.hash === integratedHash,
         currentSummary().unassigned,
       );
     } else {
       listEl.replaceChildren(listErrorState(retry));
+      mergeNotice.hidden = true;
+      mergeCount.textContent = "—";
       $("count").textContent = "Sin datos";
       $("page").textContent = "–";
       prevBtn.disabled = true;
@@ -2553,10 +2848,10 @@ function renderBatchDetail(detail, options = {}) {
     originals.append(
       button(
         "text-link",
-        "Desbloquear en lote",
+        "Desbloquear PRs",
         () => unblockDialog(targets),
         icon("layers"),
-        "Desbloquear en lote",
+        "Desbloquear PRs",
         targets.length,
       ),
     );
@@ -2747,7 +3042,7 @@ function renderBatchDetail(detail, options = {}) {
                     " " +
                     plural(b.review.lines, "línea", "líneas"),
                 ],
-                ["Criterio del lote", selection(b.review)],
+                ["Criterio de integración", selection(b.review)],
               ]
             : []),
         ),
@@ -3177,57 +3472,55 @@ function createModalMutation(options = {}) {
     status.replaceChildren(span("spinner"), span("", message));
   }
 
-  function setStale(message, opts = {}) {
+  function applyOutcome(
+    nextState,
+    message,
+    opts,
+    { isLocked, showRefresh, relabelClose, enableSubmit, clearWhenHidden },
+  ) {
     const actions = opts.actions || defaultActions;
     const closeBtn = opts.closeButton || defaultClose;
     const submitBtn = opts.submitButton || defaultSubmit;
-    const keepSubmit = Boolean(opts.keepSubmit);
-    const showRefresh = opts.showRefresh !== false;
-    state = "stale";
-    locked = !keepSubmit;
+    state = nextState;
+    locked = isLocked;
     status.replaceChildren();
     alert.textContent = message;
-    setCloseLabel(closeBtn);
+    if (relabelClose) setCloseLabel(closeBtn);
+    else if (closeBtn) closeBtn.disabled = false;
     if (submitBtn) {
-      if (keepSubmit) {
-        submitBtn.hidden = false;
-      } else {
+      if (locked) {
         submitBtn.disabled = true;
         submitBtn.hidden = true;
+      } else {
+        submitBtn.hidden = false;
+        if (enableSubmit) submitBtn.disabled = false;
       }
     }
     if (locked) onLock?.();
-    if (showRefresh) ensureRefresh(actions, !keepSubmit);
+    if (showRefresh) ensureRefresh(actions, locked);
+    else if (clearWhenHidden) clearRefresh();
+  }
+
+  function setStale(message, opts = {}) {
+    const keepSubmit = Boolean(opts.keepSubmit);
+    applyOutcome("stale", message, opts, {
+      isLocked: !keepSubmit,
+      showRefresh: opts.showRefresh !== false,
+      relabelClose: true,
+      enableSubmit: false,
+      clearWhenHidden: false,
+    });
   }
 
   function setError(message, opts = {}) {
-    const actions = opts.actions || defaultActions;
-    const closeBtn = opts.closeButton || defaultClose;
-    const submitBtn = opts.submitButton || defaultSubmit;
     const recoverable = Boolean(opts.recoverable);
-    const showRefresh = opts.showRefresh ?? !recoverable;
-    state = "error";
-    locked = !recoverable;
-    status.replaceChildren();
-    alert.textContent = message;
-    if (recoverable) {
-      if (closeBtn) closeBtn.disabled = false;
-      if (submitBtn) {
-        submitBtn.hidden = false;
-        submitBtn.disabled = false;
-      }
-      if (showRefresh) ensureRefresh(actions, false);
-      else clearRefresh();
-    } else {
-      setCloseLabel(closeBtn);
-      if (submitBtn) {
-        submitBtn.disabled = true;
-        submitBtn.hidden = true;
-      }
-      onLock?.();
-      if (showRefresh) ensureRefresh(actions, true);
-      else clearRefresh();
-    }
+    applyOutcome("error", message, opts, {
+      isLocked: !recoverable,
+      showRefresh: opts.showRefresh ?? !recoverable,
+      relabelClose: !recoverable,
+      enableSubmit: true,
+      clearWhenHidden: true,
+    });
   }
 
   return {
@@ -3362,6 +3655,52 @@ function mergeAction(r) {
     r,
   );
 }
+function findCachedRowIndex(r) {
+  return data.rows
+    ? data.rows.findIndex((x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha)
+    : -1;
+}
+async function submitPrModalAction({
+  pr,
+  submitButton,
+  cancelButton,
+  mutation,
+  submittingMessage,
+  path,
+  params,
+  requestOptions = {},
+  staleMessage,
+  rateLimitDetail,
+  unknownErrorMessage,
+  onResponse,
+}) {
+  submitButton.disabled = cancelButton.disabled = true;
+  mutation.setSubmitting(submittingMessage);
+  const notifyDetached = createDetachedNotifier(submitButton, pr);
+  try {
+    const res = await postForm(path, params, {
+      staleStatuses: [400, 409],
+      ...requestOptions,
+    });
+    if (res.reloaded) return;
+    if (res.stale) {
+      mutation.setStale(staleMessage);
+      notifyDetached(staleMessage);
+      return;
+    }
+    if (res.data?.result === "rate_limited") {
+      syncGithubRetryAt(res.data.retryAt);
+      const message = githubRateLimitMessage(res.data.retryAt, rateLimitDetail);
+      mutation.setError(message, { recoverable: true });
+      notifyDetached(message);
+      return;
+    }
+    onResponse(res.data, notifyDetached);
+  } catch {
+    mutation.setError(unknownErrorMessage, { recoverable: false, showRefresh: true });
+    notifyDetached(unknownErrorMessage);
+  }
+}
 function confirmMerge(r) {
   const pr = r.repo + " #" + r.num;
   const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
@@ -3369,8 +3708,6 @@ function confirmMerge(r) {
     "btn primary",
     "Confirmar merge",
     async () => {
-      submit.disabled = cancel.disabled = true;
-      mutation.setSubmitting("Verificando el PR en GitHub…");
       const errors = {
         stale:
           "El PR, el veredicto o los permisos cambiaron. Actualizá el panel antes de continuar.",
@@ -3381,62 +3718,59 @@ function confirmMerge(r) {
         unknown:
           "GitHub no confirmó el resultado. Revisá Integrados tras la próxima sincronización antes de volver a intentarlo.",
       };
-      const notifyDetached = createDetachedNotifier(submit, pr);
-      try {
-        const res = await postForm(
-          "/dashboard/orchestrator-merge",
-          { repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base },
-          { timeoutMs: 60000, staleStatuses: [400, 409] },
-        );
-        if (res.reloaded) return;
-        if (res.stale) {
-          mutation.setStale(errors.stale);
-          notifyDetached(errors.stale);
-          return;
-        }
-        const { result, commit, retryAt } = res.data;
-        if (result !== "merged") {
-          if (result === "rate_limited") {
-            syncGithubRetryAt(retryAt);
-            const message = githubRateLimitMessage(retryAt, "No se envió el merge.");
-            mutation.setError(message, { recoverable: true });
+      await submitPrModalAction({
+        pr,
+        submitButton: submit,
+        cancelButton: cancel,
+        mutation,
+        submittingMessage: "Verificando el PR en GitHub…",
+        path: "/dashboard/orchestrator-merge",
+        params: { repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base },
+        requestOptions: { timeoutMs: 60000 },
+        staleMessage: errors.stale,
+        rateLimitDetail: "No se envió el merge.",
+        unknownErrorMessage: errors.unknown,
+        onResponse: (responseData, notifyDetached) => {
+          const { result, commit } = responseData;
+          if (result !== "merged") {
+            if (result === "turn_busy") {
+              const message =
+                responseData.reason +
+                " No se envió el merge. Actualizá el panel al terminar el turno.";
+              mutation.setStale(message);
+              notifyDetached(message);
+              return;
+            }
+            const message = errors[result] || errors.unknown;
+            mutation.setError(
+              message,
+              result === "unavailable"
+                ? { recoverable: true }
+                : { recoverable: false, showRefresh: true },
+            );
             notifyDetached(message);
             return;
           }
-          const message = errors[result] || errors.unknown;
-          if (result === "unavailable") {
-            mutation.setError(message, { recoverable: true });
-          } else {
-            mutation.setError(message, { recoverable: false, showRefresh: true });
-          }
-          notifyDetached(message);
-          return;
-        }
-        if (submit.isConnected) $("detail").close();
-        Object.assign(r, {
-          state: "MERGED",
-          integrated: true,
-          processing: undefined,
-          reviewAction: undefined,
-          canMerge: false,
-          updated: new Date().toISOString(),
-        });
-        if (data.rows) {
-          const idx = data.rows.findIndex(
-            (x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha,
-          );
+          if (submit.isConnected) $("detail").close();
+          Object.assign(r, {
+            state: "MERGED",
+            integrated: true,
+            processing: undefined,
+            reviewAction: undefined,
+            canMerge: false,
+            updated: new Date().toISOString(),
+          });
+          const idx = findCachedRowIndex(r);
           if (idx >= 0) data.rows.splice(idx, 1);
-        }
-        if (typeof data.unmergedTotal === "number" && data.unmergedTotal > 0) data.unmergedTotal--;
-        if (typeof data.rowsTotal === "number" && data.rowsTotal > 0) data.rowsTotal--;
-        if (typeof data.integratedTotal === "number") data.integratedTotal++;
-        display();
-        void refresh();
-        notice(pr + " integrado en develop · " + commit.slice(0, 7));
-      } catch {
-        mutation.setError(errors.unknown, { recoverable: false, showRefresh: true });
-        notifyDetached(errors.unknown);
-      }
+          if (typeof data.unmergedTotal === "number" && data.unmergedTotal > 0)
+            data.unmergedTotal--;
+          if (typeof data.rowsTotal === "number" && data.rowsTotal > 0) data.rowsTotal--;
+          if (typeof data.integratedTotal === "number") data.integratedTotal++;
+          display();
+          void refresh();
+          notice(pr + " integrado en develop · " + commit.slice(0, 7));
+        },
+      });
     },
     icon("merge"),
     "Confirmar merge",
@@ -3471,10 +3805,10 @@ function integrationPRFields(r, batch) {
   if (batchId) {
     batchButton = button(
       "text-link",
-      "Ver lote " + batchId.slice(0, 7),
+      "Ver intento " + batchId.slice(0, 7),
       () => void batchDetail(batch || batchId),
       icon("layers"),
-      "Lote " + batchId.slice(0, 7),
+      "Intento " + batchId.slice(0, 7),
       icon("arrow"),
     );
     batchButton.setAttribute("aria-haspopup", "dialog");
@@ -3490,13 +3824,14 @@ function integrationPRFields(r, batch) {
   return fields(
     ["Estado", badge(prState(r))],
     ["Tipo", "Integración del worker · Solo lectura"],
-    ...(batchButton ? [["Lote asociado", batchButton]] : []),
+    ...(batchButton ? [["Integración asociada", batchButton]] : []),
     ...(included ? [["PRs incluidos", included]] : []),
-    ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
-    ...(batch && !outsideWorker(r.repo) ? [["Veredicto del lote", verdictLabel(batch)]] : []),
+    ...(batch?.review ? [["Criterio de integración", selection(batch.review)]] : []),
+    ...(batch && !outsideWorker(r.repo) ? [["Veredicto de integración", verdictLabel(batch)]] : []),
     ...(r.modified ? [["Cambios", badge(["Modificado", "orange"])]] : []),
     ["Destino", r.base],
     ["SHA actual", r.sha.slice(0, 7)],
+    ...(r.createdAt ? [["Abierto", date(r.createdAt)]] : []),
     ["Actualizado", date(r.updated)],
   );
 }
@@ -3528,7 +3863,7 @@ function renderPRDetail(detail, options = {}) {
                       ? [reviewDisplay.errorBadge, "pink"]
                       : r.eligibility.status === "excluded"
                         ? ["Revisión manual", "orange"]
-                        : ["Esperando lote", "blue"],
+                        : ["En espera", "blue"],
                   ),
                 ],
               ]
@@ -3550,12 +3885,13 @@ function renderPRDetail(detail, options = {}) {
           ...(r[reviewDisplay.feedbackField]
             ? [[reviewDisplay.githubLabel, feedbackStates[r[reviewDisplay.feedbackField]]]]
             : []),
-          ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
-          ...(!outsideWorker(r.repo) ? [["Veredicto del lote", verdictLabel(batch)]] : []),
+          ...(batch?.review ? [["Criterio de integración", selection(batch.review)]] : []),
+          ...(!outsideWorker(r.repo) ? [["Veredicto de integración", verdictLabel(batch)]] : []),
           ["Revisión de GitHub", githubReview(r)],
           ...(r.modified ? [["Cambios", "Modificado"]] : []),
           ["Destino", r.base],
           ["SHA actual", r.sha.slice(0, 7)],
+          ...(r.createdAt ? [["Abierto", date(r.createdAt)]] : []),
           ["Actualizado", date(r.updated)],
         ),
   ];
@@ -3625,25 +3961,13 @@ function renderPRDetail(detail, options = {}) {
         ),
       );
     if (r.base !== "develop") {
-      content.push(
-        el(
-          "p",
-          "",
-          "No hay lote asociado a este SHA. Stitch solo agrupa PRs que apuntan a develop.",
-        ),
-      );
+      content.push(el("p", "", "Stitch solo agrupa PRs que apuntan a develop."));
     } else if (r.draft) {
-      content.push(el("p", "", "No hay lote asociado a este SHA. Stitch omite los borradores."));
+      content.push(el("p", "", "Stitch omite los borradores."));
     } else if (!data.batchRepos.includes(r.repo)) {
-      content.push(
-        el(
-          "p",
-          "",
-          "No hay lote asociado a este SHA. El procesamiento de lotes está desactivado para este proyecto.",
-        ),
-      );
+      content.push(el("p", "", "La integración automática está desactivada para este proyecto."));
     } else if (r.state !== "OPEN") {
-      content.push(el("p", "", "No hay lote asociado a este SHA."));
+      content.push(el("p", "", "Sin integración para este commit."));
     } else if (r.eligibility?.status === "excluded") {
       const blockers = el(
         "ul",
@@ -3661,16 +3985,20 @@ function renderPRDetail(detail, options = {}) {
           "p",
           "muted",
           r.eligibility.source === "preliminary"
-            ? "Evaluación preliminar con datos de GitHub. Stitch no incluirá este PR en un lote automático."
-            : "Confirmado por el worker para este SHA. Stitch no incluirá este PR en un lote automático.",
+            ? "Evaluación preliminar con datos de GitHub. Stitch no integrará este PR automáticamente."
+            : "Confirmado por el worker para este SHA. Stitch no integrará este PR automáticamente.",
         ),
       );
     } else if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
       content.push(
-        el("p", "", "No hay lote asociado a este SHA. " + waitInfo(r.eligibility).detail),
+        el(
+          "p",
+          "",
+          "Sin integración para este commit. " + waitInfo(r.eligibility, r.preliminary).detail,
+        ),
       );
     } else if (!r.processing || r.processing.status === "eligible") {
-      content.push(el("p", "", "No hay lote asociado a este SHA. " + batchRule()));
+      content.push(el("p", "", "Sin integración para este commit. " + batchRule()));
     }
   }
   for (const entry of detail.history || []) {
@@ -3678,7 +4006,7 @@ function renderPRDetail(detail, options = {}) {
       batchLink(
         entry,
         entry.id === r.batchId
-          ? "Lote"
+          ? "Integración"
           : !matchesRevision(entry, r.sha)
             ? "Versión anterior"
             : "Intento anterior",
@@ -3706,7 +4034,7 @@ async function prDetail(r) {
           },
           {
             warning: detailWarningCallout(
-              "No se pudieron cargar los datos actualizados del PR, las decisiones de alcance ni el historial de lotes. Se muestra el resumen guardado.",
+              "No se pudieron cargar los datos actualizados del PR, las decisiones de alcance ni el historial de integraciones. Se muestra el resumen guardado.",
               () => void prDetail(r),
             ),
           },
@@ -4401,7 +4729,10 @@ function onboardingInfo(entry) {
     return { content: String(entry.message ?? ""), error: !!entry.error };
   }
   const message = String(entry ?? "");
-  const ok = message.startsWith("Lotes activos · ") && message.endsWith(" · Stitch informado");
+  const ok =
+    (message.startsWith("Integración automática activa · ") ||
+      message.startsWith("Lotes activos · ")) &&
+    message.endsWith(" · Stitch informado");
   return { content: formatOnboarding(entry), error: !!message && !ok };
 }
 function onboardingEntries() {
@@ -4552,7 +4883,7 @@ function pauseControls() {
       paused: Boolean(data.quota.paused),
       disabled: stopped("*"),
       summary:
-        "¿Pausar las revisiones de PRs? Los lotes en curso, la sincronización y las releases continúan.",
+        "¿Pausar las revisiones de PRs? Las integraciones en curso, la sincronización y las releases continúan.",
       resumeTitle: "Primero reanudá el orquestador",
       submitProps: (btn, mode) => {
         btn.dataset.action = mode;
@@ -4691,11 +5022,11 @@ function reviewControls(...intro) {
   capacity.append(
     setting(
       "parallelBatches",
-      "Lotes simultáneos",
+      "Integraciones simultáneas",
       "",
       (data.quota.usedTurns ?? activeRepos.length) + " en curso · 1 integración por proyecto",
     ),
-    setting("batchSize", "Máximo de PRs por lote", "", "Solo PRs compatibles"),
+    setting("batchSize", "Máximo de PRs por integración", "", "Solo PRs compatibles"),
   );
   const capacityNote = el("p", "settings-note");
   capacityNote.setAttribute("aria-live", "polite");
@@ -4824,7 +5155,7 @@ function reviewControls(...intro) {
     hint.textContent = !global.validity.valid
       ? "Elegí un límite entero entre 0 y 9999."
       : global.valueAsNumber === 0
-        ? "Sin límite diario local de lotes. Se mantienen los turnos y las pausas."
+        ? "Sin límite diario local de integraciones. Se mantienen los turnos y las pausas."
         : left > 0
           ? "Cupo global disponible al guardar · " + left
           : "Cupo agotado. Para revisar ahora, subí el límite a " + (used + 1) + " o más.";
@@ -4838,7 +5169,7 @@ function reviewControls(...intro) {
     el(
       "p",
       "settings-note",
-      "Global en 0 quita el límite diario de lotes. En cada proyecto, 0 pausa las revisiones y Auto usa la capacidad global. Las consultas por API conservan su propio límite.",
+      "Global en 0 quita el límite diario de integraciones. En cada proyecto, 0 pausa las revisiones y Auto usa la capacidad global. Las consultas por API conservan su propio límite.",
     ),
   );
   const submit = Object.assign(el("button", "btn primary", "Guardar cambios"), {
@@ -4932,7 +5263,7 @@ const dependabotStates = {
   waiting: ["Esperando CI", "purple"],
   diagnosing: ["Diagnosticando", "purple"],
   repair: ["Reparando", "orange"],
-  unresolved: ["Sin resolver", "muted"],
+  unresolved: ["Sin resolver", "orange"],
   blocked: ["Bloqueado", "pink"],
   closed: ["Cerrado", "muted"],
   merged: ["Integrado", "green"],
@@ -4950,13 +5281,28 @@ function dependabotSection(expand = false) {
   const activeRows = Array.isArray(dep.active) ? dep.active : [];
   const recentRows = Array.isArray(dep.recent) ? dep.recent : [];
   const deferredRepos = Array.isArray(dep.deferredRepos) ? dep.deferredRepos : [];
+  const attentionRows = recentRows.filter(
+    (r) => r.status === "blocked" || r.status === "unresolved",
+  );
+  const otherRecentRows = recentRows.filter(
+    (r) => r.status !== "blocked" && r.status !== "unresolved",
+  );
   const summaryParts = [];
   if (activeRows.length) {
     summaryParts.push(activeRows.length + " " + plural(activeRows.length, "activo", "activos"));
   }
   if (deferredRepos.length) {
     summaryParts.push(
-      deferredRepos.length + " " + plural(deferredRepos.length, "lote diferido", "lotes diferidos"),
+      deferredRepos.length +
+        " " +
+        plural(deferredRepos.length, "proyecto diferido", "proyectos diferidos"),
+    );
+  }
+  if (attentionRows.length) {
+    summaryParts.push(
+      attentionRows.length +
+        " " +
+        plural(attentionRows.length, "requiere atención", "requieren atención"),
     );
   }
   if (!summaryParts.length) {
@@ -4969,12 +5315,14 @@ function dependabotSection(expand = false) {
   const renderRow = (row) => {
     const [label, tone] = dependabotStates[row.status] || [row.status || "Desconocido", "muted"];
     const badges = [span("dependabot-badge " + tone, label)];
-    if (row.busy) badges.push(span("dependabot-badge defer", "Difiere lotes"));
+    if (row.busy) badges.push(span("dependabot-badge defer", "Difiere integraciones"));
     const branchLabel = dependabotBranchLabel(row.branch);
     const meta = [branchLabel, row.updated ? "actualizado " + ago(row.updated) : ""]
       .filter(Boolean)
       .join(" · ");
-    return div(
+    const reasonText =
+      row.status === "blocked" || row.status === "unresolved" ? formatDependabotReason(row) : "";
+    const rowEl = div(
       "dependabot-row",
       div(
         "dependabot-row-head flex",
@@ -4982,9 +5330,12 @@ function dependabotSection(expand = false) {
         ...badges,
       ),
       ...(meta ? [el("p", "dependabot-meta muted", meta)] : []),
+      ...(reasonText ? [el("p", "dependabot-reason", reasonText)] : []),
     );
+    if (row.status) rowEl.dataset.status = row.status;
+    return rowEl;
   };
-  const items = [...activeRows, ...recentRows].map(renderRow);
+  const items = [...activeRows, ...attentionRows, ...otherRecentRows].map(renderRow);
   const content = [
     el(
       "p",
@@ -4996,7 +5347,7 @@ function dependabotSection(expand = false) {
           el(
             "p",
             "dependabot-defer-note",
-            "Lotes diferidos temporalmente en: " + deferredRepos.join(", ") + ".",
+            "Proyectos diferidos temporalmente en: " + deferredRepos.join(", ") + ".",
           ),
         ]
       : []),
@@ -5006,7 +5357,7 @@ function dependabotSection(expand = false) {
   ];
   const group = settingsGroup("Mantenimiento de Dependabot", summaryParts.join(" · "), ...content);
   group.className = "settings-group dependabot-group";
-  if (expand || activeRows.length) group.open = true;
+  if (expand || activeRows.length || attentionRows.length) group.open = true;
   return group;
 }
 const loopRoles = [
@@ -5121,7 +5472,7 @@ function projectControls(initialRepo) {
       ),
       div("project-fields", ...loopRoles.map(([, label], i) => field(label, inputs[i]))),
       note(reviewDisplay.providerHelp),
-      note("Los lotes de integración y Dependabot se configuran por separado."),
+      note("Los PRs de Stitch y Dependabot se configuran por separado."),
     ];
   };
   const save = Object.assign(el("button", "btn primary", "Guardar proyecto"), {
@@ -5256,7 +5607,7 @@ function projectControls(initialRepo) {
           heading.scrollIntoView({ block: "start" });
         },
         icon(symbol),
-        { loops: "Revisión", workflow: "CI", layers: "Lotes" }[symbol],
+        { loops: "Revisión", workflow: "CI", layers: "Integración" }[symbol],
       );
       go.type = "button";
       jumps.append(go);
@@ -5338,7 +5689,7 @@ function projectControls(initialRepo) {
           : "En repositorios privados compatibles, la PC verifica el bloqueo de facturación antes de reintentar.",
         github:
           "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.",
-        pc: "Los nuevos PRs y lotes de Stitch esperan a la PC desde el primer intento. Se aplica tras la próxima sincronización con GitHub. No cambia Dependabot ni las publicaciones.",
+        pc: "Los nuevos PRs de Stitch esperan a la PC desde el primer intento. Se aplica tras la próxima sincronización con GitHub. No cambia Dependabot ni las publicaciones.",
       }[policy.value];
     };
     policy.onchange = () => {
@@ -5386,7 +5737,7 @@ function projectControls(initialRepo) {
       ]);
       section(
         "layers",
-        "Lotes",
+        "Integración",
         div(
           "project-fields",
           field("Máximo de intentos en 24 h", batchLimitInput),
@@ -5400,7 +5751,7 @@ function projectControls(initialRepo) {
           "Dejá vacío para usar el reparto global. Con 0 se pausan las revisiones y la PC deja de tomar trabajos del proyecto.",
         ),
       );
-    } else section("layers", "Lotes", note("Este proyecto no procesa lotes."));
+    } else section("layers", "Integración", note("Este proyecto no tiene integración automática."));
     isDirty = () => tracked.some((changed) => changed());
     syncDirty();
     body.scrollTop = 0;
@@ -5452,6 +5803,81 @@ function projectControls(initialRepo) {
   };
 }
 
+function rolloutStatus(update) {
+  const { sha, live, count, phase, projects } = update;
+  const label = {
+    pending: "Actualización pendiente",
+    postponed: "Actualización postergada",
+    draining: "Terminando el trabajo activo",
+    deploying: "Actualizando el worker",
+    offline: "Esperando al controlador",
+    reverted: "Se restauró la versión anterior",
+  };
+  const detail = {
+    pending: "Si sigue ocupado, dejará de tomar trabajo a partir de " + date(update.drain) + ".",
+    postponed: "El worker sigue tomando trabajo hasta " + date(update.postpone) + ".",
+    draining:
+      "Se actualizará cuando terminen las operaciones en curso. Para reintentar una release, volvé a solicitarlo cuando se reabra la cola. Si pasa una hora, vuelve a tomar trabajo durante 30 minutos.",
+    deploying: "La cola se reanudará después de verificar la versión.",
+    offline: "Hace más de cinco minutos que la PC no confirma la versión. La cola sigue activa.",
+    reverted: "Falló la actualización. Revisá el registro del controlador.",
+  };
+  const form = workerForm("rollout-controls", "/dashboard/rollout");
+  form.append(
+    Object.assign(el("input"), { type: "hidden", name: "sha", value: sha }),
+    el("h3", "", label[phase]),
+    el(
+      "p",
+      "",
+      count +
+        " " +
+        plural(count, "merge", "merges") +
+        " · " +
+        sha.slice(0, 7) +
+        " · " +
+        date(update.since),
+    ),
+    el("p", "muted", detail[phase]),
+  );
+  if (projects.length && phase !== "reverted")
+    form.append(el("p", "", "Esperando a " + projects.join(", ")));
+  const controls = div("flex rollout-actions");
+  if (phase !== "deploying" && phase !== "reverted") {
+    for (const [action, text] of [
+      ["drain", "Actualizar al finalizar"],
+      ["postpone", "Posponer 1 h"],
+    ]) {
+      if (
+        (action === "drain" && phase === "draining") ||
+        (action === "postpone" && phase === "postponed")
+      )
+        continue;
+      controls.append(
+        Object.assign(el("button", "text-link", text), {
+          name: "action",
+          value: action,
+          type: "submit",
+        }),
+      );
+    }
+  }
+  controls.append(
+    githubLink(
+      update.repo,
+      "/compare/" + live + "..." + sha,
+      "text-link",
+      "Ver cambios",
+      icon("external"),
+    ),
+  );
+  form.append(controls);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (event.submitter) void submitMutation(form, event.submitter, "worker");
+  };
+  return form;
+}
+
 function healthDetail(options = {}) {
   const {
     feedback = null,
@@ -5475,6 +5901,7 @@ function healthDetail(options = {}) {
     retryAt > 0 && workerLabel === "Límite de GitHub" ? span("orange", workerLabel) : workerLabel;
   const statusPanel = [
     fields(["Worker", workerValue], ["Último ciclo", date(data.worker.updated)]),
+    ...(data.rollout ? [rolloutStatus(data.rollout)] : []),
     ...(data.selectors?.length
       ? [
           div(
@@ -5559,8 +5986,8 @@ function healthDetail(options = {}) {
                   "p",
                   "",
                   data.quota.limit === 0
-                    ? "Lotes sin límite diario local"
-                    : "Cupo local de lotes · " +
+                    ? "Integraciones sin límite diario local"
+                    : "Cupo local de integraciones · " +
                         data.quota.remaining +
                         " de " +
                         data.quota.limit +
@@ -5747,7 +6174,13 @@ function showStatus(repos = visibleRepos()) {
                   ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
                   : onboardingAlert
                     ? "Revisar importación"
-                    : "Worker activo";
+                    : data.rollout
+                      ? data.rollout.phase === "reverted"
+                        ? "Actualización revertida"
+                        : "Actualización del worker"
+                      : data.workerRole === "maintainer"
+                        ? "Maintainer activo"
+                        : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
   $("worker").classList.toggle(
     "limited",
@@ -5785,10 +6218,10 @@ function display(prefetchedList, keepList = false) {
   $("hero").classList.toggle("overview", overview());
   $("overview").hidden = !overview();
   $("summary").hidden = !overview() || !choices.length;
-  $("live-compact").hidden = overview();
+  $("live-compact").hidden = overview() || tasksView();
   $("metric-period").hidden = section() !== "#prs";
-  $("workspace").hidden = releases || loops || (overview() && !mapOpen);
-  syncMapToggle();
+  $("workspace").hidden = releases || loops || tasksView();
+  $("tasks-view").hidden = !tasksView();
   $("loop-panel").hidden = !loops;
   $("loop-settings").hidden = !loops && !data.projectSettings?.length;
   $("new").hidden = !releases;
@@ -5815,9 +6248,12 @@ function display(prefetchedList, keepList = false) {
   if (loops) {
     syncUrl();
     loopPanel.display();
+  } else if (tasksView()) {
+    syncUrl();
+    tasksPanel.display();
   } else if (!releases) {
-    if (!overview()) metrics();
-    if (overview()) {
+    if (section() === "#prs") metrics();
+    if (overview() || diagnostics()) {
       if (data.turns?.length) renderTurns();
       $("batch-capacity").hidden = true;
       $("turns").hidden = true;
@@ -5880,6 +6316,8 @@ function notice(message, bad = false, action = null) {
 }
 function workerFeedback(result, fallback = "") {
   const messages = {
+    drain: "El worker se actualizará al terminar el trabajo en curso.",
+    postpone: "Actualización postergada una hora.",
     reviewers: "Proveedores de Loops guardados en todos los proyectos compatibles.",
     project: "Configuración del proyecto guardada. Se aplica a los próximos pedidos.",
     save:
@@ -5892,7 +6330,7 @@ function workerFeedback(result, fallback = "") {
       (data.quota?.remaining !== 0
         ? "El worker ya está comprobando la cola."
         : "La cola espera el próximo cupo."),
-    pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",
+    pause: "Nuevas revisiones en pausa. Las integraciones en curso y las releases continúan.",
     start: "Se reanudó el procesamiento. Se respetan las demás pausas y límites.",
     stop: "Pausa completa aplicada. Las operaciones ya enviadas pueden terminar.",
     blocked: "El proyecto está en pausa. Reanudalo para crear una release.",
@@ -6117,8 +6555,8 @@ async function submitMutation(form, submitter, kind) {
       return;
     }
     const message =
-      workerFeedback(payload?.result)?.message ||
       payload?.error ||
+      workerFeedback(payload?.result)?.message ||
       "No se pudo crear la release. Intentá de nuevo.";
     if (currentModal() && modalMutation) {
       dispatchModalError(result.outcome, message);
@@ -6171,7 +6609,7 @@ let pendingRefresh = false;
 // above the one being read. Preserve a visible row that survived the update.
 function captureMapPosition() {
   const list = $("list");
-  if (!overview() || loose || !mapOpen || list.getBoundingClientRect().top >= 0) return;
+  if ((!overview() && !diagnostics()) || loose || list.getBoundingClientRect().top >= 0) return;
   const visible = [];
   for (const control of list.querySelectorAll(".more[data-focus-key]")) {
     const row = control.parentElement;
@@ -6219,8 +6657,8 @@ async function refresh({ manual = false, auto = false } = {}) {
   try {
     const releases = location.hash === "#releases";
     const loops = location.hash === "#loops";
-    const groups = overview() && !loose;
-    const needList = !releases && !loops && !canUseSnapshotList(groups);
+    const groups = diagnostics() && !loose;
+    const needList = !releases && !loops && !tasksView() && !canUseSnapshotList(groups);
     const listUrl = needList ? buildListUrl(groups) : null;
     const canCondList = Boolean(needList && listUrl === lastListUrl && lastListData);
     const listSeqAtStart = listSeq;
@@ -6249,13 +6687,16 @@ async function refresh({ manual = false, auto = false } = {}) {
       pendingRefresh = true;
       return;
     }
-    if (listSeqAtStart !== listSeq || (needList && listUrl !== buildListUrl(overview() && !loose)))
+    if (
+      listSeqAtStart !== listSeq ||
+      (needList && listUrl !== buildListUrl(diagnostics() && !loose))
+    )
       return;
     const listNotModified = needList && prefetchedData === NOT_MODIFIED;
     const resolvedListData = listNotModified ? lastListData : prefetchedData;
     const rawList =
       needList && !listNotModified && resolvedListData ? JSON.stringify(resolvedListData) : null;
-    const restoreMap = auto && groups ? captureMapPosition() : undefined;
+    const restoreMap = auto && (overview() || groups) ? captureMapPosition() : undefined;
     const dataUnchanged = dataNotModified || raw === lastPayload;
     const listUnchanged = !needList || listNotModified || rawList === lastListPayload;
     if (dataUnchanged && listUnchanged) {
@@ -6323,6 +6764,820 @@ async function refresh({ manual = false, auto = false } = {}) {
     setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
   }
 }
+// Vista por tarea (#tareas). It reads the same private endpoints as the other
+// sections and explains the worker's own reasons without changing any decision.
+const taskSteps = ["Código", "Revisión", "CI", "develop"];
+const taskLanes = {
+  work: ["Trabajando", "Avanza ahora", "blue", "pulse"],
+  you: ["Te toca a vos", "No avanza sin tu decisión", "purple", "edit"],
+  wait: ["Frenado, sigue solo", "No tenés que hacer nada", "orange", "clock"],
+  change: ["Frenado hasta un cambio", "El commit actual no alcanza", "pink", "warning"],
+};
+// [reason, lane, step, title, how it continues, timing]. The first match wins.
+// An unknown reason keeps its original text instead of a guessed explanation.
+const taskRules = [
+  [/Stitch está trabajando/, "work", 0, "Stitch escribe código", "Al terminar, vuelve a revisión."],
+  [
+    /propuesta para resolver|Aplicando la solución/,
+    "work",
+    0,
+    "Resolviendo conflictos",
+    "Al terminar, vuelve a revisión.",
+  ],
+  [/resultado de la rutina de (\w+)/, "work", 1, "Lo revisa $1", "Si aprueba, pasa a CI.", "hour"],
+  [/^(\w+) está revisando/, "work", 1, "Lo revisa $1", "Si aprueba, pasa a CI.", "hour"],
+  [/El PR está en revisión/, "work", 1, "En revisión", "Si aprueba, pasa a CI."],
+  [/^CI de respaldo/, "work", 2, "Corre el CI en la PC", "Si pasa, se integra en develop."],
+  [
+    /Se comprueban el CI|controles de CI/,
+    "work",
+    2,
+    "Corre el CI",
+    "Si pasa, se integra en develop.",
+  ],
+  [/Se está integrando/, "work", 3, "Integrando en develop", "Falta confirmar el merge."],
+  [/Se confirma el merge/, "work", 3, "Cerrando los PRs", "El merge ya está hecho."],
+  [
+    /pausa global|proyecto está en pausa|revisiones nuevas están en pausa|están en pausa\.$/i,
+    "you",
+    1,
+    "Está en pausa",
+    "Sigue cuando lo reanudes en Configuración.",
+  ],
+  [
+    /cupo de revisiones en cero|API en cero/,
+    "you",
+    1,
+    "Tiene el cupo en cero",
+    "Sigue cuando subas el límite en Configuración.",
+  ],
+  [
+    /pago[\s\S]*aprobación automática|aprobación automática[\s\S]*pago/i,
+    "you",
+    1,
+    "Cambia pagos",
+    "El worker no aprueba solo los cambios en pagos.",
+  ],
+  [
+    /aprobación automática/,
+    "you",
+    1,
+    "Queda fuera de la aprobación automática",
+    "Revisalo antes de integrar.",
+  ],
+  [/Supera el límite de/, "you", 1, "Es demasiado grande", "Revisalo antes de integrar."],
+  [
+    /afecta credenciales|configuración protegida/,
+    "you",
+    1,
+    "Toca configuración protegida",
+    "Revisalo antes de integrar.",
+  ],
+  [
+    /está en borrador/i,
+    "you",
+    0,
+    "Está en borrador",
+    "Sigue cuando lo marques como listo en GitHub.",
+  ],
+  [
+    /próxima sincronización|sincronización de GitHub|cierre en GitHub/,
+    "wait",
+    0,
+    "Falta sincronizar con GitHub",
+    "El worker lo comprueba en la próxima sincronización.",
+    "loop",
+  ],
+  [
+    /^Espera a que termine la integración de (#[\d#, ]+)\./,
+    "wait",
+    1,
+    "Espera al $1",
+    "Empieza cuando termine esa integración.",
+    "after",
+  ],
+  [
+    /^Espera el CI en la PC del PR (#\d+)/,
+    "wait",
+    1,
+    "Espera el CI del $1",
+    "Empieza cuando termine ese CI.",
+    "pc",
+  ],
+  [
+    /Pendiente de verificación antes de enviarlo a (?!la rutina)(\w+)/,
+    "wait",
+    1,
+    "Falta enviarlo a revisión",
+    "El worker lo verifica y se lo ofrece a $1.",
+    "loop",
+  ],
+  [
+    /Pendiente de verificación antes de enviarlo a la rutina de (\w+)/,
+    "wait",
+    1,
+    "Falta enviarlo a revisión",
+    "El worker lo verifica y se lo manda a $1, que tiene hasta 1 h.",
+    "loop",
+  ],
+  [
+    /^Revisión recibida/,
+    "wait",
+    1,
+    "Falta la comprobación final",
+    "Ya tiene revisión. Loop la compara con develop.",
+    "loop",
+  ],
+  [
+    /^En cola para (\w+) en la PC/,
+    "wait",
+    1,
+    "En cola para $1",
+    "La PC tiene 5 minutos para tomarla.",
+    "loop",
+  ],
+  [
+    /no tomó la revisión en 5 minutos/,
+    "wait",
+    1,
+    "La PC no la tomó a tiempo",
+    "Loop verifica el PR y la vuelve a ofrecer.",
+    "loop",
+  ],
+  [
+    /^Aprobado para integrar en lote/,
+    "wait",
+    2,
+    "Aprobado, espera CI",
+    "El worker verifica el lote antes de correr el CI.",
+    "cycle",
+  ],
+  [
+    /^(\w+) no devolvió resultado después de una hora/,
+    "wait",
+    1,
+    "$1 no respondió",
+    "El worker busca la respuesta tardía y puede reintentar una vez.",
+  ],
+  [
+    /requiere una revisión aprobada|espera una revisión nueva/,
+    "wait",
+    1,
+    "Falta una revisión nueva",
+    "Sigue cuando llegue esa revisión.",
+  ],
+  [
+    /sugerencia ya no está activa/,
+    "wait",
+    0,
+    "Falta confirmar el descarte",
+    "Sigue cuando Loop confirme que ya no hace falta.",
+  ],
+  [
+    /turnos están ocupados/,
+    "wait",
+    1,
+    "Espera un turno libre",
+    "Empieza cuando termine otra integración.",
+  ],
+  [
+    /agotó (?:el|su) cupo|cupo restante|verificación de cupo/,
+    "wait",
+    1,
+    "Sin cupo de revisiones",
+    "Sigue cuando se libere el próximo lugar.",
+    "quota",
+  ],
+  [/corrección está en cola/, "wait", 0, "Falló el CI", "La corrección ya está en cola.", "cycle"],
+  [
+    /preparando una release/,
+    "wait",
+    3,
+    "Se prepara una release",
+    "Sigue cuando termine la release.",
+  ],
+  [/Esperando otro commit/, "change", 0, "Espera un commit de Stitch", "Ya se le pidió el cambio."],
+  [
+    /^Revisión de (\w+) sin confirmar/,
+    "change",
+    1,
+    "Se cortó la revisión de $1",
+    "Se repite con otro commit o si avanza develop.",
+  ],
+  [
+    /^El parche|evidencia|control(?:es)? .*regresión|corrección antes del reintento/,
+    "change",
+    0,
+    "La revisión pidió cambios",
+    "Se vuelve a revisar con un commit nuevo.",
+  ],
+];
+const taskMinute = 60_000;
+const clip = (text, max = 150) =>
+  text.length > max ? text.slice(0, max).replace(/\s+\S*$/, "") + "…" : text;
+
+function explainTask({ status, reason = "", until }) {
+  const known = taskRules.find(([pattern]) => pattern.test(reason));
+  if (known) {
+    const [pattern, lane, step, title, how, timing = ""] = known;
+    const match = pattern.exec(reason)[1] ?? "";
+    const fill = (text) => text.replace("$1", match);
+    return { lane, step, title: fill(title), how: fill(how), timing, until };
+  }
+  const text = clip(reason) || "Sin motivo registrado.";
+  if (status === "active") return { lane: "work", step: 1, title: "En curso", how: text, until };
+  if (status === "manual")
+    return { lane: "you", step: 1, title: "Necesita tu revisión", how: text, until };
+  if (status === "eligible")
+    return { lane: "wait", step: 1, title: "En cola", how: text, timing: "cycle", until };
+  // Reviewers write free-form objections. Anything else stays literal.
+  if (reason.length > 150)
+    return {
+      lane: "change",
+      step: 0,
+      title: "La revisión pidió cambios",
+      how: "Se vuelve a revisar con un commit nuevo.",
+    };
+  return { lane: "change", step: 1, title: "Bloqueado", how: text, until };
+}
+
+function duration(ms) {
+  const minutes = Math.max(1, Math.round(ms / taskMinute));
+  if (minutes < 60) return minutes + " min";
+  const hours = Math.floor(minutes / 60);
+  if (hours >= 24) return Math.floor(hours / 24) + plural(Math.floor(hours / 24), " día", " días");
+  return hours + " h" + (minutes % 60 ? " " + (minutes % 60) + " min" : "");
+}
+
+const queueClosed = () => ["draining", "deploying"].includes(data.rollout?.phase);
+// The worker reopens its queue one hour after closing it if work never ends.
+const queueReopens = () => data.rollout.drain + 60 * taskMinute;
+
+function taskTiming(task, now) {
+  const { lane, timing, until, since } = task;
+  if (until > now) {
+    const label = lane === "work" ? "como máximo" : "próximo intento";
+    return [duration(until - now), label + " · " + timeOfDay(until)];
+  }
+  if (lane === "you") return ["Cuando decidas", ""];
+  if (lane === "work") {
+    if (since) return [duration(now - since), task.sinceLabel];
+    return timing === "hour" ? ["Hasta 1 h", "límite de la revisión"] : ["Ahora", ""];
+  }
+  if (lane === "wait") {
+    if (["loop", "cycle"].includes(timing) && queueClosed())
+      return data.rollout.phase === "draining" && queueReopens() > now
+        ? [duration(queueReopens() - now), "como máximo · cola cerrada"]
+        : ["Al actualizarse", "cola cerrada"];
+    if (timing === "loop") return ["~1 min", "próximo intento"];
+    if (timing === "cycle")
+      return ["~" + (data.quota?.busySeconds ?? 30) + " s", "próximo intento"];
+    if (timing === "after") return ["Después", ""];
+    if (timing === "quota" && data.quota?.nextAt > now)
+      return [duration(data.quota.nextAt - now), "a las " + timeOfDay(data.quota.nextAt)];
+  }
+  return ["Sin hora", ""];
+}
+
+// A Stitch task and its PR are one piece of work. The PR is known only when
+// the planner reports a single task for the project.
+function collectTasks(rows, activity, now) {
+  const tasks = [];
+  const taken = new Set();
+  const key = (repo, num) => repo + "/" + num;
+  const byPR = new Map(rows.map((r) => [key(r.repo, r.num), r]));
+  const turns = new Map(data.turns?.map((t) => [t.repo, t]));
+  for (const t of activity?.loops ?? []) {
+    // Reviews of finished tasks are also reported by their PR.
+    if (/_(?:REVIEW|QUEUED)$/.test(t.state)) continue;
+    const running = activity.loops.filter((o) => o.repo === t.repo && o.state === "ACTIVE");
+    const work = (activity.usage?.background ?? []).filter((w) => w.repo === t.repo && w.tasks);
+    const num =
+      t.state === "ACTIVE" && running.length === 1 && work.length === 1 && work[0].tasks === 1
+        ? work[0].pr
+        : undefined;
+    const row = num && byPR.get(key(t.repo, num));
+    if (row) taken.add(key(t.repo, num));
+    const base = { repo: t.repo, step: 0, prs: [row ?? { repo: t.repo, title: t.title }] };
+    if (t.paused)
+      tasks.push({
+        ...base,
+        lane: "you",
+        title: "Está en pausa",
+        how: "Sigue cuando lo reanudes en Configuración.",
+      });
+    else if (t.state === "ACTIVE")
+      tasks.push({
+        ...base,
+        lane: "work",
+        title: "Stitch escribe código",
+        how:
+          row?.processing.status === "manual"
+            ? "Al terminar, te toca revisarlo."
+            : "Al terminar, pasa a revisión.",
+        since: t.updated,
+        sinceLabel: t.stale ? "sin actualizar" : "desde el último avance",
+      });
+    else if (t.state === "AWAITING_USER_INPUT")
+      tasks.push({
+        ...base,
+        lane: "you",
+        title: "Stitch te hizo una pregunta",
+        how: "Sigue cuando respondas en la tarea.",
+      });
+    else if (t.state === "BLOCKED")
+      tasks.push({
+        ...base,
+        lane: "change",
+        title: "Tarea bloqueada",
+        how: "Abrí Loops para ver el motivo.",
+      });
+    else
+      tasks.push({
+        ...base,
+        lane: "wait",
+        title: "Tarea en cola",
+        how: "Stitch todavía no la empezó.",
+      });
+  }
+  for (const r of rows) {
+    if (taken.has(key(r.repo, r.num))) continue;
+    const info = explainTask(r.processing);
+    const turn = turns.get(r.repo);
+    if (info.timing === "pc") info.until ??= turn?.pcUntil;
+    const batch = activity?.batches?.find((b) => b.repo === r.repo && b.prs.includes(r.num));
+    if (batch && info.lane === "work" && !info.until)
+      Object.assign(info, { since: batch.started, sinceLabel: "en este intento" });
+    tasks.push({ ...info, repo: r.repo, prs: [r] });
+  }
+  for (const d of activity?.dependencies ?? []) {
+    const [label] = dependabotStates[d.status] ?? [d.status];
+    const lane = { waiting: "wait", blocked: "you", unresolved: "you" }[d.status] ?? "work";
+    tasks.push({
+      repo: d.repo,
+      prs: [{ repo: d.repo, num: d.pr, title: "Dependabot", external: true }],
+      lane,
+      step: d.status === "review" ? 1 : ["repair", "sync"].includes(d.status) ? 0 : 2,
+      title: "Dependabot · " + label,
+      how: lane === "you" ? "Revisalo en GitHub." : "Si pasa, se integra.",
+      since: d.updated,
+      sinceLabel: "desde el último avance",
+    });
+  }
+  for (const x of activity?.releases ?? [])
+    tasks.push({
+      repo: x.repo,
+      prs: [{ repo: x.repo, title: "Release " + x.version, release: true }],
+      lane: x.state === "queued" ? "wait" : "work",
+      step: 3,
+      title: x.state === "queued" ? "Release en cola" : "Publicando una release",
+      how: x.state === "queued" ? "Empieza cuando el proyecto quede libre." : "De develop a main.",
+      since: x.started,
+      sinceLabel: "en curso",
+    });
+  // PRs of one project held by the same reason share one row.
+  const groups = new Map();
+  for (const task of tasks) {
+    const id = [task.lane, task.repo, task.title, task.how, task.since ?? ""].join("|");
+    const group = groups.get(id);
+    if (!group) groups.set(id, { ...task, id });
+    else {
+      group.prs = [...group.prs, ...task.prs];
+      if (task.until) group.until = Math.min(group.until ?? task.until, task.until);
+    }
+  }
+  return [...groups.values()].map((group) => ({ ...group, time: taskTiming(group, now) }));
+}
+
+function taskAlert(feed, now) {
+  const worker = feed.activity?.worker;
+  if (feed.failed)
+    return {
+      color: "pink",
+      time: "Sin conexión",
+      title: "No se pudo leer el estado del worker",
+      detail: feed.at
+        ? "Lo que ves es de las " + timeOfDay(feed.at) + ". Se vuelve a consultar solo."
+        : "Se vuelve a consultar solo.",
+    };
+  if (stopped("*"))
+    return {
+      color: "purple",
+      time: "En pausa",
+      title: "El worker está en pausa global",
+      detail: "Sigue cuando lo reanudes en Configuración.",
+    };
+  if (worker?.state === "stale")
+    return {
+      color: "pink",
+      time: worker.updated ? duration(now - Date.parse(worker.updated)) : "Sin ciclos",
+      title: "El worker no completa un ciclo",
+      detail: "Las tareas pueden estar frenadas. Revisá el servicio si sigue así.",
+    };
+  const update = data.rollout;
+  if (update?.phase === "deploying")
+    return {
+      color: "orange",
+      time: "Ahora",
+      title: "El worker se está actualizando",
+      detail: "Vuelve a tomar trabajo cuando se verifique la versión nueva.",
+    };
+  if (update?.phase === "draining") {
+    const left = queueReopens() - now;
+    return {
+      color: "orange",
+      time: left > 0 ? "Hasta " + duration(left) : "En breve",
+      title: "El worker no toma trabajo nuevo porque se va a actualizar",
+      detail:
+        (update.projects.length
+          ? "Espera que termine " + update.projects.join(", ") + ". "
+          : "Está por actualizarse. ") +
+        (left > 0 ? "Si no puede, vuelve a las " + timeOfDay(queueReopens()) + "." : ""),
+      postpone: true,
+    };
+  }
+  if (update?.phase === "pending" && update.drain > now)
+    return {
+      color: "orange",
+      time: "En " + duration(update.drain - now),
+      title:
+        "A las " + timeOfDay(update.drain) + " el worker deja de tomar trabajo para actualizarse",
+      detail:
+        "Vuelve apenas termine lo que está en curso y se actualice. Si no termina, vuelve a las " +
+        timeOfDay(queueReopens()) +
+        ".",
+      postpone: true,
+    };
+  if (data.quota?.paused)
+    return {
+      color: "purple",
+      time: "En pausa",
+      title: "Las revisiones nuevas están en pausa",
+      detail: "Siguen cuando las reanudes en Configuración.",
+    };
+}
+
+function renderTaskAlert(alert) {
+  const box = div(
+    "task-alert " + alert.color,
+    el("strong", "task-alert-time", alert.time),
+    div("task-alert-copy", el("h2", "", alert.title), el("p", "", alert.detail)),
+  );
+  if (alert.postpone) {
+    const form = workerForm("", "/dashboard/rollout");
+    const send = Object.assign(el("button", "btn", "Posponer 1 h"), {
+      name: "action",
+      value: "postpone",
+      type: "submit",
+    });
+    send.dataset.focusKey = "task:postpone";
+    form.append(
+      Object.assign(el("input"), { type: "hidden", name: "sha", value: data.rollout.sha }),
+      send,
+    );
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      if (event.submitter) void submitMutation(form, event.submitter, "worker");
+    };
+    box.append(form);
+  }
+  return box;
+}
+
+function taskSource(pr) {
+  const open = pr.release
+    ? () => openProjectView(pr.repo, "releases")
+    : !pr.num
+      ? () => openProjectView(pr.repo, "loops")
+      : () => prDetail(pr);
+  const name = pr.num ? "#" + pr.num : pr.release ? "Release" : "Tarea";
+  const title = pr.release ? pr.title.replace(/^Release /, "") : pr.title || "";
+  const content = [
+    icon(pr.release ? "rocket" : pr.num ? "pull" : "loops"),
+    el("strong", "", name),
+    span("truncate", title),
+  ];
+  const node = pr.external
+    ? link(pr.repo, pr.num, ...content)
+    : button("", "Ver " + name + " de " + pr.repo + " · " + title, open, ...content);
+  node.className = "task-source flex";
+  node.title = pr.processing?.reason || title;
+  node.dataset.focusKey = "task:pr:" + pr.repo + ":" + (pr.num ?? title);
+  if (pr.num && !pr.external) node.setAttribute("aria-haspopup", "dialog");
+  return node;
+}
+
+const taskSourceHeight = 38;
+function taskMerge(count) {
+  const height = count * taskSourceHeight - 6;
+  const middle = height / 2;
+  const lines = svg("svg", {
+    class: "task-merge",
+    viewBox: "0 0 40 " + height,
+    width: 40,
+    height,
+    "aria-hidden": true,
+  });
+  for (let i = 0; i < count; i++) {
+    const y = i * taskSourceHeight + 16;
+    lines.append(svg("path", { d: `M0 ${y}C24 ${y} 16 ${middle} 40 ${middle}` }));
+  }
+  return lines;
+}
+
+function renderTask(task, expanded, expand) {
+  const [, , color, symbol] = taskLanes[task.lane];
+  const max = 4;
+  const all = expanded || task.prs.length <= max;
+  const shown = all ? task.prs : task.prs.slice(0, max - 1);
+  const sources = shown.map(taskSource);
+  if (!all) {
+    const more = button(
+      "task-source task-more",
+      "",
+      () => expand(task.id),
+      "Ver " + (task.prs.length - shown.length) + " más",
+    );
+    more.dataset.focusKey = "task:more:" + task.id;
+    sources.push(more);
+  }
+  const flow = el("ol", "task-flow");
+  flow.setAttribute("aria-label", "Recorrido");
+  taskSteps.forEach((name, i) => {
+    const state = i < task.step ? "done" : i === task.step ? "current" : "next";
+    const step = el(
+      "li",
+      state,
+      icon(state === "done" ? "check" : state === "current" ? symbol : "next"),
+      name,
+      span(
+        "sr-only",
+        state === "done" ? " · listo" : state === "current" ? " · " + task.title : " · pendiente",
+      ),
+    );
+    if (state === "current") step.setAttribute("aria-current", "step");
+    flow.append(step);
+  });
+  const [value, note] = task.time;
+  return el(
+    "li",
+    "task-row " + color,
+    div("task-project flex", span("project-icon " + task.repo, icon(task.repo)), task.repo),
+    div("task-path", div("task-sources", ...sources), taskMerge(sources.length), flow),
+    div(
+      "task-status",
+      el("h3", "", task.title),
+      div("task-time", el("strong", "", value), span("", note)),
+      el("p", "", task.how),
+    ),
+  );
+}
+
+function createTasksPanel() {
+  const feed = { rows: null, activity: null, at: 0, failed: false };
+  const expanded = new Set();
+  const pageCache = new Map();
+  let cachedRepo = null;
+  let timer = null;
+  let loading = false;
+  let inFlightRepo = null;
+  let loadSeq = 0;
+  let rowsAt = 0;
+  let activityAt = 0;
+  let rowsFailed = false;
+  let activityFailed = false;
+  let signature = "";
+
+  function syncFeedStatus() {
+    feed.failed = rowsFailed || activityFailed;
+    if (rowsFailed && activityFailed) {
+      feed.at = rowsAt && activityAt ? Math.min(rowsAt, activityAt) : 0;
+    } else if (activityFailed) {
+      feed.at = activityAt;
+    } else if (rowsFailed) {
+      feed.at = rowsAt;
+    } else {
+      feed.at = Math.max(rowsAt, activityAt);
+    }
+  }
+
+  function syncActivity() {
+    if (!activityBoard) return;
+    const wasOffline = activityFailed;
+    feed.activity = activityBoard.last ?? null;
+    activityFailed = Boolean(activityBoard.offline);
+    if ((!activityFailed || !activityAt) && activityBoard.at) activityAt = activityBoard.at;
+    syncFeedStatus();
+    if (wasOffline && !activityFailed && rowsFailed && tasksView()) void load();
+  }
+  if (activityBoard?.listeners) {
+    activityBoard.listeners.add(() => {
+      syncActivity();
+      if (tasksView()) render();
+    });
+  }
+  syncActivity();
+
+  function rowsUrl(next, repo) {
+    let url = "/dashboard/prs?category=open&pageSize=50&page=" + next;
+    if (repo) url += "&repo=" + encodeURIComponent(repo);
+    return url;
+  }
+  async function readRows(repo, seq) {
+    const rows = [];
+    const nextCache = new Map();
+    let allNotModified = true;
+    let finalPages = 1;
+    for (let next = 0, pages = 1; next < pages; next++) {
+      const url = rowsUrl(next, repo);
+      const cached = pageCache.get(next);
+      const etag = cached && cached.url === url ? cached.etag : null;
+      const init = etag
+        ? { signal: AbortSignal.timeout(15000), headers: { "If-None-Match": etag } }
+        : { signal: AbortSignal.timeout(15000) };
+      const res = await fetchDashboard(url, init);
+      if (!res) return null;
+      if (res.status === 304 && cached && cached.url === url) {
+        const nextEtag = res.headers?.get?.("etag") || cached.etag;
+        nextCache.set(next, { ...cached, etag: nextEtag });
+        rows.push(...cached.items);
+        pages = cached.pages;
+      } else {
+        if (!res.ok) throw Error("tasks_unavailable");
+        const nextEtag = res.headers?.get?.("etag") || null;
+        const result = await res.json();
+        nextCache.set(next, { url, etag: nextEtag, items: result.items, pages: result.pages });
+        rows.push(...result.items);
+        pages = result.pages;
+        allNotModified = false;
+      }
+      finalPages = pages;
+    }
+    if (seq !== loadSeq || cachedRepo !== repo) return null;
+    pageCache.clear();
+    const keepPages = Math.max(finalPages, 1);
+    for (const [key, entry] of nextCache) {
+      if (key < keepPages) pageCache.set(key, entry);
+    }
+    if (allNotModified && feed.rows) return { notModified: true, rows: feed.rows };
+    // The list can shift between pages.
+    return {
+      notModified: false,
+      rows: [...new Map(rows.map((r) => [r.repo + "/" + r.num, r])).values()].filter(
+        (r) => r.state === "OPEN" && r.processing && !r.integration,
+      ),
+    };
+  }
+  async function load() {
+    if (document.hidden) return;
+    const repo = $("repo").value;
+    if (repo !== cachedRepo) {
+      pageCache.clear();
+      cachedRepo = repo;
+    }
+    if (loading && inFlightRepo === repo) return;
+    const seq = ++loadSeq;
+    loading = true;
+    inFlightRepo = repo;
+    try {
+      const result = await readRows(repo, seq);
+      if (!result || seq !== loadSeq) return;
+      rowsFailed = false;
+      rowsAt = Date.now();
+      feed.rows = result.rows;
+      syncFeedStatus();
+    } catch {
+      if (seq !== loadSeq) return;
+      rowsFailed = true;
+      syncFeedStatus();
+    } finally {
+      if (seq === loadSeq) {
+        loading = false;
+        inFlightRepo = null;
+      }
+    }
+    if (tasksView()) render();
+  }
+  function schedule() {
+    if (timer !== null) return;
+    timer = setTimeout(async () => {
+      timer = null;
+      if (!tasksView()) return;
+      await load();
+      schedule();
+    }, 10000);
+  }
+  function render() {
+    const now = Date.now();
+    const repo = $("repo").value;
+    const box = $("tasks-view");
+    const alert = taskAlert(feed, now);
+    const tasks = feed.rows
+      ? collectTasks(feed.rows, feed.activity, now).filter((t) => !repo || t.repo === repo)
+      : null;
+    // Redraw only when something visible changed, so reading and focus stay put.
+    const view = JSON.stringify([
+      alert,
+      repo,
+      [...expanded],
+      data.csrf,
+      data.quota?.usedTurns,
+      tasks?.map((t) => [t.id, t.time, t.step, t.prs.map((p) => [p.num, p.title, p.sha])]),
+    ]);
+    if (view === signature) return;
+    signature = view;
+    const focused = document.activeElement;
+    const target = captureFocusTarget(focused);
+    const content = alert ? [renderTaskAlert(alert)] : [];
+    if (!tasks) {
+      if (!alert)
+        content.push(div("detail-loading flex", span("spinner"), span("", "Cargando tareas…")));
+    } else {
+      const count = (list) => list.reduce((n, t) => n + t.prs.length, 0);
+      const lanes = Object.entries(taskLanes).map(([lane, labels]) => {
+        const list = tasks.filter((t) => t.lane === lane);
+        return { lane, labels, list, n: count(list) };
+      });
+      const totals = div("task-totals");
+      for (const { lane, labels, n } of lanes) {
+        const [name, hint, color] = labels;
+        const total = button(
+          "task-total " + color,
+          "",
+          () => $("task-lane-" + lane)?.scrollIntoView({ block: "start" }),
+          el("strong", "", n),
+          span("", el("b", "", name), el("small", "", hint)),
+        );
+        total.disabled = !n;
+        total.dataset.focusKey = "task:total:" + lane;
+        totals.append(total);
+      }
+      content.push(totals);
+      for (const { lane, labels, list, n } of lanes) {
+        if (!n) continue;
+        const [name, , color] = labels;
+        const heading = el("h2", "task-lane-title " + color, name, span("section-count", n));
+        const { usedTurns, activeRepos, parallelBatches } = data.quota ?? {};
+        const used = usedTurns ?? activeRepos?.length;
+        const turns =
+          lane === "work" && used != null
+            ? [
+                span(
+                  "task-turns",
+                  used + " de " + parallelBatches + " turnos de integración en uso",
+                ),
+              ]
+            : [];
+        const section = el(
+          "section",
+          "card task-lane",
+          div("task-lane-head flex", heading, ...turns),
+          el(
+            "ul",
+            "",
+            ...list.map((t) =>
+              renderTask(t, expanded.has(t.id), (id) => {
+                expanded.add(id);
+                render();
+              }),
+            ),
+          ),
+        );
+        section.id = "task-lane-" + lane;
+        content.push(section);
+      }
+      const repos = repo ? [repo] : data.prRepos;
+      const idle = repos.filter((name) => !tasks.some((t) => t.repo === name));
+      if (idle.length) content.push(el("p", "task-idle", "Sin tareas: " + idle.join(", ") + "."));
+    }
+    box.replaceChildren(...content);
+    if (focused && !focused.isConnected) restoreFocusIfUnfocused(target);
+  }
+  return {
+    display() {
+      const repo = $("repo").value;
+      const repoChanged = cachedRepo !== null && repo !== cachedRepo;
+      if (repoChanged) {
+        pageCache.clear();
+        cachedRepo = repo;
+        feed.rows = null;
+        rowsAt = 0;
+        loadSeq++;
+        loading = false;
+        inFlightRepo = null;
+      } else if (cachedRepo === null) {
+        cachedRepo = repo;
+      }
+      syncActivity();
+      signature = "";
+      render();
+      if (!feed.rows || repoChanged || !rowsAt || Date.now() - rowsAt > 5000) void load();
+      schedule();
+    },
+  };
+}
+
+const tasksPanel = createTasksPanel();
 const loopPanel = createLoopPanel();
 $("worker").onclick = () => healthDetail();
 if (depActiveBtn) {
@@ -6676,7 +7931,7 @@ $("open-pr").onclick = () => {
 $("unmerged").onclick = () => {
   location.hash = "prs";
 };
-$("integrated").onclick = $("integrated-pr").onclick = () => {
+$("integrated").onclick = () => {
   location.hash = integratedHash;
 };
 function scrollToWorkspace(force = false) {
@@ -6684,24 +7939,7 @@ function scrollToWorkspace(force = false) {
   if (force || workspace.getBoundingClientRect().top < 0)
     workspace.scrollIntoView({ block: "start" });
 }
-function syncMapToggle() {
-  $("jump-map").setAttribute("aria-expanded", String(mapOpen));
-  $("map-label").textContent = mapOpen ? "Ocultar mapa de lotes" : "Ver mapa de lotes";
-}
-function showMap(open) {
-  mapOpen = open;
-  $("workspace").hidden = !open;
-  syncMapToggle();
-}
-function jumpToMap() {
-  showMap(true);
-  $("heading").focus({ preventScroll: true });
-  scrollToWorkspace(true);
-}
-$("jump-map").onclick = () => {
-  if (mapOpen) showMap(false);
-  else jumpToMap();
-};
+$("technical-history").onclick = () => $("help").close();
 failedMapButton.onclick = () => mode(false, true);
 $("groups").onclick = () => mode(false);
 $("loose").onclick = () => mode(true);
@@ -6789,8 +8027,7 @@ window.onhashchange = ({ oldURL } = {}) => {
   requestedProcessing = "";
   loose = false;
   failedMap = false;
-  mapOpen = false;
-  if (overview() && data.projectMap) $("order").value = "";
+  if (overview() || diagnostics()) $("order").value = "";
   display();
   if (overview() && oldURL && new URL(oldURL).hash === "#loops") void refresh();
   window.scrollTo(0, 0);
@@ -6835,9 +8072,8 @@ document.addEventListener("keydown", (event) => {
     !event.altKey &&
     !event.target.closest("input,select,textarea")
   ) {
-    if (overview() || !$("workspace").hidden) {
+    if (!$("workspace").hidden) {
       event.preventDefault();
-      if (overview()) showMap(true);
       $("search").focus();
     } else if (!$("loop-panel").hidden) {
       event.preventDefault();

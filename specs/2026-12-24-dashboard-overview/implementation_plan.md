@@ -87,3 +87,19 @@ For 34, reserve space for project summaries, timing and capacity. Keep variable-
 ## Full PR history
 
 For 35–36, extend computeCharts in src/dashboard-query.ts with a bounded full-history series per project and for all projects. Reuse the classified snapshot and existing category predicates. Keep the recent series for older clients. In page.ts and ui/panel.js, restore the visible cards, label the period and scale each curve to fit. Verify dates, counts, filters, compatibility and responsive layouts. Update the guide and help.
+
+## Project cards and integrated PRs
+
+For 37, use the existing activity feed and inventory in panel.js and activity.js. Replace the board and sidebar layout in page.ts, panel.css and processing.css with a responsive card grid and compact controls. For 38, store GitHub merges separately during metrics sync, backfill existing installations in bounded pages and serve a private, paginated query. Render the project, PR, author, branch and merge time. For 39, move the old processing map to a technical route linked from help. Test the dashboard harness, mixed merges, old links, live refresh and responsive layouts. Update help and README, then run the local gates.
+
+For 40, separate the project buttons from their controlled regions in panel.js. Place those regions below the card container in normal document flow. Keep the active project by repository name when rendering updated data. Test the first, middle and last positions, switching, closing, keyboard focus, refresh and the phone strip.
+
+For 41, use the planner's PR inventory for the dashboard quota, current map, global settings and live meter. Keep other activity on the cards and support the previous worker's combined task and review rows. Check initial, refreshed and disconnected readings and update the operator guide and help.
+
+## Collapsible live activity and stable polling
+
+For 42, add `#live-toggle` (`Ocultar detalle` / `Mostrar detalle`), `#live-summary`, and `#live-body` in `src/page.ts` (removing `role="status"` from `#live-status`), and wire `localStorage` persistence (`stitch-live-collapsed`) with a `<= 690px` collapsed default in `src/ui/activity.js`. Replace unconditional `replaceChildren()` calls during 5-second polls with `reconcileKeyed()` and `updateActivityLine()`, route worker state transitions through `#notice-status`, enrich `#live-brief` with waiting counts and turn usage, and add the sticky `#live-log-paused` banner with `#live-log-resume` (**Ir al inicio**) in **Registro del worker**. Style collapsed state, sticky pause banner, and mobile `>= 44px` touch targets in `src/ui/panel.css` and `src/ui/processing.css`. Cover all behaviors in `src/dashboard-assets.test.ts` and update `README.md`, dashboard help in `src/page.ts`, and Chōwa records.
+
+## Task view for side-by-side evaluation
+
+For 43, add a section in `src/page.ts` and render it from `src/ui/panel.js` with the existing PR list, activity and rollout data. Map worker reasons to a lane, step and timing in one table with a literal fallback. Poll every ten seconds only while the route is open and redraw only on visible changes. Keep the diff inside the files the automatic interface release accepts, with styles in `src/ui/panel.css` and tests in `src/dashboard-ui.test.ts`. No worker or API changes.

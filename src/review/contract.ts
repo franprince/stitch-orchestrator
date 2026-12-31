@@ -71,7 +71,6 @@ export const reviewMessages = {
   noConfirmedSession: "El lote no tiene una sesión de Claude confirmada.",
   assessmentFailed:
     "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
-  feedbackActivity: " · Codex revisa #",
   observation: "En observación tras la evaluación de Astra.",
   requestFeedback: "Solicitar revisión de Codex",
   feedbackTitle: "Revisión de Codex",

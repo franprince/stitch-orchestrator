@@ -3,7 +3,7 @@ import type { Dashboard } from "./dashboard";
 import { ownRepo } from "./loop-api";
 import type { LoopApps } from "./loop-apps";
 import type { Loops } from "./loops";
-import { classify, type Metrics } from "./metrics";
+import { classify, type Metrics, oldestPullFirst } from "./metrics";
 import type { Repo } from "./queue";
 import type { BlockResolutions } from "./review/block-resolution";
 import { assessmentField, assessmentTarget } from "./review/contract";
@@ -66,7 +66,7 @@ export function createLoopTargets(deps: LoopTargetsDeps): NonNullable<Worker["lo
             isStopped: () => stopped,
           }
         : undefined;
-    return active.map((row) => {
+    return active.sort(oldestPullFirst).map((row) => {
       let loopReassess = false;
       if (!row.conflict && resolutionContext && !worker.requests.get(row)) {
         const resolution = resolutions.action(history, row, resolutionContext);

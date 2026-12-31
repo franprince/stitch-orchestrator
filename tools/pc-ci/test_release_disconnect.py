@@ -79,6 +79,25 @@ class ReleaseDisconnect(unittest.TestCase):
         self.queue.assert_called_once_with(managed=True)
         self.posts.assert_not_called()
 
+    def test_worker_reservation_during_final_run_read_prevents_vm(self):
+        self.pending()
+        read = a.release_runs
+        calls = 0
+
+        def reserve(*args):
+            nonlocal calls
+            runs = read(*args)
+            calls += 1
+            if calls == 2:
+                self.queue.side_effect = lambda managed: {"unavailable": True, "fallback": []}
+            return runs
+
+        with patch.object(a, "release_runs", reserve):
+            self.assertFalse(a.process_release(self.q))
+        self.assertEqual(calls, 2)
+        self.vm.assert_not_called()
+        self.posts.assert_not_called()
+
     def timeout_sibling(self):
         self.jobs[3].update(conclusion="cancelled", steps=[
             dict(status="completed", conclusion="success"),

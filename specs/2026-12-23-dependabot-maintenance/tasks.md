@@ -16,3 +16,5 @@
 ## Shared project turns
 
 - [x] Use verified imports for discovery and check shared project capacity before executing maintenance or claiming a review.
+- [x] Verify that an existing project selection defers both dispatch and PC pickup. Check that pickup resumes after release.
+- [x] Verify that resuming Loop collects the pending opinion and defers its application to the next available turn.

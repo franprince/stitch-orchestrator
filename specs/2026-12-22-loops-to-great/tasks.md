@@ -23,6 +23,7 @@
 - [x] Reuse verified holds after unrelated target changes without carrying approvals across bases.
 - [x] Verify an approved repair and isolate the denied GitHub REST reads for the private import.
 - [x] Test and implement equivalent negative checks using the existing GitHub PR reader, then run repository verification.
+- [x] Align criteria 4 and 15 with the [integration gate](../2026-12-23-managed-ci/spec.md#integration-gate) for configured checks and direct Loop merges.
 
 ## Autonomous PR decisions
 
@@ -144,6 +145,7 @@ Local verification passed with Bun 1.4.5, Biome (`250` files clean), TypeScript 
 Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 Bun tests and 73 offline PC CI tests. The tests simulated provider responses. Production rollout and verification remain separate.
 
 - [x] Reproduce a suppressed repair, test same-head deduplication across restarts, saturated capacity and automatic start resumption.
+- [x] Limit the one-batch rule in criterion 33 and its plan to legacy writers without the shared planner.
 
 ## Shared repository turn
 
@@ -161,6 +163,8 @@ Verified locally with Bun 1.4.5, frozen dependencies, Biome, TypeScript, 1,325 B
 - [x] Verify pytest literal messages, old baselines, a change of quoting, duplicate checks, missing comparisons, incomplete guards and removal of message validation.
 
 ## Shared project turns
+
+- [x] Verify that manual and automatic task starts still use Loop capacity while another project occupies the only PR turn (20).
 
 - [x] Pin each verified workspace, including the renamed repository, at migration. Revalidate imports on restart, preserve removals and refuse stale membership during pickup.
 
@@ -204,3 +208,8 @@ Verified locally on develop `f7311e8e` with Bun 1.4.5, frozen dependencies, stri
 - [x] Update panel help, README and the architecture index. Render the Mermaid diagram locally.
 
 Local verification uses simulated workspace and GitHub data. Live verification reads membership without saving a new selection.
+
+## Read-only inspection and base-branch advice
+
+- [x] 50. Verify `baseBranch` preservation, read-only write blocking when `baseBranch !== "develop"` or registration denies writes, base-branch PR matching, and backward-compatible API verdicts (`suggest` for clean read-only alternatives; only `suggest`/`review`/`reject`/`stale` emitted) in `src/loop-apps.test.ts` and `src/loops.test.ts`.
+- [x] 51. Verify read-only `Solo lectura` derivation from API `suggest` (display, ordering, search, and filters), `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard-loops-readonly.test.ts`.

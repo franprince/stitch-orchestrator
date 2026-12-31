@@ -1,18 +1,19 @@
 import { includesRevision } from "../candidate";
 import type { Processing, ProcessingPull as Pull } from "../processing";
-import { type BatchReasonCode, formatBatchReason, formatKnownBatchReason } from "../reasons";
+import { formatBatchReason, formatKnownBatchReason } from "../reasons";
 import type { Batch } from "../worker";
+import { reviewStatus } from "./github-review";
 import { type Provider, providerFor } from "./providers";
-import { blockedReview, mismatchedSession } from "./review-report";
+import { blockedReview, manualReasonCodes, mismatchedSession } from "./review-report";
 export type PendingReview =
   "codex-queued" | "codex-expired" | "codex-result" | "codex-running" | "codex-unknown";
-const blocked = (reason: string): Processing => ({ status: "blocked", reason });
-const manual = (reason: string): Processing => ({ status: "manual", reason });
-const eligible = (reason: string): Processing => ({
+export const blocked = (reason: string): Processing => ({ status: "blocked", reason });
+export const manual = (reason: string): Processing => ({ status: "manual", reason });
+export const eligible = (reason: string): Processing => ({
   status: "eligible",
   reason,
 });
-const waitingForLoop = (reason: string): Processing => ({
+export const waitingForLoop = (reason: string): Processing => ({
   status: "eligible",
   reason,
   waitingForLoop: true,
@@ -39,12 +40,6 @@ export function manualReview(row: Pull, paused: boolean) {
     return manual("El resultado de Codex no habilita el merge. Revisá el PR en GitHub.");
   return manual("El orquestador requiere revisión de Codex y merge manual.");
 }
-
-const manualReasonCodes = new Set<BatchReasonCode>([
-  "inspection_required",
-  "backend_inspection_required",
-  "recovery_inputs_changed",
-]);
 
 export function previousAttempt(batch: Batch, row: Pull): Processing {
   const recovery = batch.recovery?.find((r) => r.pr === row.num);
@@ -76,14 +71,14 @@ export function previousAttempt(batch: Batch, row: Pull): Processing {
   if (code) {
     const reason = formatBatchReason(batch);
     if (manualReasonCodes.has(code)) return manual(recovery?.reason || reason);
-    return blocked(reason || recovery?.reason || "El lote anterior sigue en espera.");
+    return blocked(reason || recovery?.reason || "La integración anterior sigue en espera.");
   }
   if (/manual|inspección/i.test(message)) return manual(recovery?.reason ?? message);
   return blocked(
     formatKnownBatchReason({ message }) ||
       recovery?.reason ||
       message ||
-      "El lote anterior sigue en espera.",
+      "La integración anterior sigue en espera.",
   );
 }
 
@@ -123,7 +118,7 @@ export function protectedReview(row: Pull, reviewWait?: Processing): Processing 
     return blocked("GitHub requiere una revisión para integrar.");
   if (reviewWait && row.codexReview !== "RUNNING" && row.reviewAction?.status !== "sent")
     return reviewWait;
-  if (row.codexReview === "CLEAN" || row.codexReview === "APPROVED")
+  if (reviewStatus(row).approved)
     return {
       status: "active",
       reason: "Revisión aprobada. Se verifican ambos controles de CI antes de integrar en develop.",
@@ -135,7 +130,9 @@ export function protectedReview(row: Pull, reviewWait?: Processing): Processing 
     };
   if (row.reviewAction?.status === "sent" || row.codexReview === "RUNNING")
     return { status: "active", reason: "Esperando la revisión de Codex para este commit." };
-  return eligible("El worker pedirá la revisión de Codex antes de integrar en develop.");
+  return eligible(
+    "El worker pedirá una revisión de Codex o verificará si sigue vigente la anterior tras actualizar la rama con develop.",
+  );
 }
 export function scopeBlock(row: Pull) {
   if (row.eligibility?.status === "excluded") {

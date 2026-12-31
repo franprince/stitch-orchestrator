@@ -8,6 +8,7 @@ from unittest.mock import patch
 import ui_release as source
 import ui_rollout as ui
 
+WORKER = "f" * 64 + ":2026-12-30T01:02:03.000000000Z:0"
 SHA = "a" * 40
 LIVE = "b" * 40
 NEW = "sha256:" + "1" * 64
@@ -25,6 +26,21 @@ class Release(unittest.TestCase):
                      "src/ui/classification.js", "src/ui/reasons.js", ".github/workflows/ci.yml",
                      "Dockerfile.ui", "src/ui/new.js", "src/ui/common.css", "bun.lock", "tools/a.py"):
             self.assertFalse(source.eligible(visual | {path}, lambda: True), path)
+
+    def test_allowlist_paths_exist(self):
+        root = Path(__file__).resolve().parents[2]
+        known_deleted = {
+            "src/ui/resolution.js",
+            "src/ui/selector.js",
+            "src/ui/unblock.js",
+        }
+        allowlist = source.VISUAL | source.EXTRA | source.BUILD
+        missing = {path for path in allowlist if not (root / path).is_file()}
+        self.assertEqual(missing, known_deleted)
+        for path in sorted(allowlist - known_deleted):
+            self.assertTrue((root / path).is_file(), path)
+        for path in sorted(known_deleted):
+            self.assertFalse((root / path).is_file(), path)
 
     def test_only_browser_globals(self):
         def config(name, rule=True):
@@ -53,8 +69,7 @@ class Release(unittest.TestCase):
         with self.assertRaises(ValueError):
             history.compatible("other-branch", SHA)
 
-    @patch("ui_release.api")
-    def test_checks_match_real_attempt_and_sha(self, api):
+    def push_attempts(self, api):
         runs, responses = [], {}
         for index, (path, names) in enumerate(source.JOBS.items(), 1):
             runs.append(dict(path=path, head_sha=SHA, head_branch="develop", event="push",
@@ -65,6 +80,12 @@ class Release(unittest.TestCase):
             responses[f"/actions/runs/{index}/attempts/2/jobs?per_page=100"] = dict(
                 jobs=jobs, total_count=len(jobs))
         api.side_effect = lambda path: responses.get(path, dict(total_count=len(runs), workflow_runs=runs))
+        return runs, responses["/actions/runs/2/attempts/2/jobs?per_page=100"]
+
+    @patch("ui_release.api")
+    def test_checks_match_real_attempt_and_sha(self, api):
+        runs, release = self.push_attempts(api)
+        jobs = release["jobs"]
         self.assertEqual(source.verified_run(SHA), (2, 2))
         for key, wrong in (("run_attempt", 1), ("conclusion", "skipped"), ("head_sha", LIVE), ("steps", [])):
             with patch.dict(jobs[0], {key: wrong}), self.assertRaises(ValueError):
@@ -73,8 +94,42 @@ class Release(unittest.TestCase):
             source.verified_run(SHA)
         with patch.dict(runs[1], conclusion="failure"), self.assertRaisesRegex(ValueError, "Unsuccessful"):
             source.verified_run(SHA)
+        for index in range(len(runs)):
+            with patch.dict(runs[index], conclusion="cancelled"), \
+                    self.assertRaisesRegex(source.Cancelled, "Cancelled push checks .+ " + SHA):
+                source.verified_run(SHA)
+        # A cancelled workflow cannot hide failed or incomplete evidence.
+        for index in range(len(runs)):
+            with patch.dict(runs[index], conclusion="cancelled"):
+                sibling = runs[1-index]
+                with patch.dict(sibling, conclusion="failure"), self.assertRaisesRegex(ValueError, "Unsuccessful"):
+                    source.verified_run(SHA)
+                with patch.dict(sibling, status="queued", conclusion=None), self.assertRaises(source.PendingChecks):
+                    source.verified_run(SHA)
+                with patch.dict(sibling, path="other"), self.assertRaisesRegex(ValueError, "Waiting for CI"):
+                    source.verified_run(SHA)
+        with patch.dict(runs[0], conclusion="cancelled"), patch.dict(jobs[0], conclusion="skipped"), \
+                self.assertRaisesRegex(ValueError, "unsuccessful push job"):
+            source.verified_run(SHA)
         runs.pop()
         with self.assertRaises(ValueError):
+            source.verified_run(SHA)
+
+    @patch("ui_release.api")
+    def test_cancelled_push_must_not_hide_a_failed_skipped_or_incomplete_job(self, api):
+        runs, release = self.push_attempts(api)
+        runs[1]["conclusion"] = "cancelled"
+        first, second = release["jobs"]
+        second.update(conclusion="cancelled", steps=[])
+        with self.assertRaises(source.Cancelled):
+            source.verified_run(SHA)
+        for invalid in (dict(conclusion="failure"), dict(conclusion="skipped"), dict(steps=[]),
+                        dict(head_sha=LIVE), dict(run_attempt=1), dict(conclusion=None)):
+            with patch.dict(first, invalid), self.assertRaisesRegex(ValueError, "unsuccessful push job"):
+                source.verified_run(SHA)
+        with patch.dict(release, jobs=[first], total_count=1), self.assertRaisesRegex(ValueError, "push job"):
+            source.verified_run(SHA)
+        with patch.dict(release, jobs=[], total_count=0), self.assertRaises(source.Cancelled):
             source.verified_run(SHA)
 
     def test_checksum(self):
@@ -131,10 +186,10 @@ class Fixture:
     def inspect(self, digest):
         assert self.digest == digest
         if digest == OLD:
-            return "worker", LIVE
+            return WORKER, LIVE
         if self.fail == "health":
             raise ConnectionError()
-        return ("different" if self.fail == "worker" else "worker"), SHA
+        return ("different" if self.fail == "worker" else WORKER), SHA
 
 
 @patch("ui_rollout.time.sleep", lambda _: None)
@@ -146,7 +201,7 @@ class Rollout(unittest.TestCase):
         self.site = Fixture()
 
     def start(self, fresh=lambda: True):
-        ui.rollout(self.site, self.path, dict(old=OLD, live=LIVE, previous="base", worker="worker"),
+        ui.rollout(self.site, self.path, dict(old=OLD, live=LIVE, previous="base", worker=WORKER, tip=SHA),
                    SHA, NEW, fresh)
 
     def state(self):
@@ -242,6 +297,38 @@ class ProductionBoundary(unittest.TestCase):
 
 class Prefetch(unittest.TestCase):
     @patch.dict("os.environ", STITCH_SSH="target")
+    @patch("ui_release.run")
+    def test_waiting_worker_rechecks_cache_and_pulls_only_if_missing(self, run):
+        # Exercise the remote script with fake Docker and no network.
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "image"
+            pulls = Path(directory) / "pulls"
+
+            def simulate(*args):
+                docker = """
+                sudo() {
+                    case "$3" in
+                      pull) echo pulled >>pulls; echo "$revision" >image ;;
+                      image) cat image ;;
+                      *) exit 1 ;;
+                    esac
+                }
+                """
+                return subprocess.check_output(["sh", "-c", docker + args[-1]], cwd=directory,
+                                               env=dict(revision=SHA), text=True)
+
+            run.side_effect = simulate
+            cache.write_text(SHA)
+            ui.prefetch(NEW, SHA, cached=True)
+            self.assertFalse(pulls.exists())
+            cache.unlink()
+            ui.prefetch(NEW, SHA, cached=True)
+            self.assertEqual(pulls.read_text(), "pulled\n")
+            cache.write_text(LIVE)
+            with self.assertRaisesRegex(ValueError, "revision"):
+                ui.prefetch(NEW, SHA, cached=True)
+
+    @patch.dict("os.environ", STITCH_SSH="target")
     @patch("ui_release.run", return_value=SHA + "\n")
     def test_pinned_vps_pull_and_revision(self, run):
         for invalid in ("latest", NEW + " extra", NEW + "\n"):
@@ -332,7 +419,7 @@ class LatestUI(unittest.TestCase):
     def test_use_only_ui_digest_once_across_non_ui_merges(self, pull, production, checks, release, history, tip):
         history.return_value.latest_ui.return_value = SHA
         site = Fixture()
-        site.baseline = lambda: dict(old=OLD, live="previous", previous="base", worker="worker")
+        site.baseline = lambda: dict(old=OLD, live=LIVE, previous="base", worker=WORKER)
         production.return_value = site
         with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", UI_STATE=root):
             ui.main()

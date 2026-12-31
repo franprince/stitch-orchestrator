@@ -134,7 +134,22 @@ test("Codex rechecks imported apps before handing off a queued review", async ()
   db.run("INSERT INTO loop_busy VALUES(?)", [repo]);
   expect(await claimCodex(db, env, () => api)).toBeNull();
   db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
-  const job = await claimCodex(db, env, () => api);
+  // The newer PR was offered to the PC first. Its slot should go to the
+  // oldest source even if that source was just pushed again.
+  db.run("UPDATE loop_effects SET result=json_set(result,'$.createdAt','2026-11-01T01:00:00Z')");
+  db.run("INSERT INTO loop_effects VALUES(?, ?, 'routine-review', ?, ?, 1, 'retry', ?)", [
+    "b".repeat(64),
+    repo,
+    repo + "/41",
+    Date.now() - 5000,
+    JSON.stringify({ ...offer, pr: 41, createdAt: "2026-12-01T01:00:00Z" }),
+  ]);
+  const visited: number[] = [];
+  const job = await claimCodex(db, env, (_repo, num) => {
+    visited.push(num);
+    return api;
+  });
+  expect(visited).toEqual([42]);
   expect(job).not.toBeNull();
   expect(job?.id).toBe("a".repeat(64));
   expect(job?.purpose).toBe("review");
@@ -282,8 +297,8 @@ test("claimCodex caches branches/develop per repo for initial filtering, skips i
     `pulls/${validPr}`,
     "branches/develop",
   ]);
-  // The seven additional registry/capacity probes are constant across offers.
-  expect(readinessQueries).toBe(27);
+  // The eight additional registry, capacity and selection probes are constant across offers.
+  expect(readinessQueries).toBe(28);
 });
 
 test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opinion and revalidates before claiming", async () => {
