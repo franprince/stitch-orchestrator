@@ -18,6 +18,7 @@ const collectMs = 5 * 60000;
 const individualMs = 45 * 60000;
 type Pending = "reviewing" | "checking" | "merging" | "sourceCI";
 type Turn = { pr: number; sha: string; since: number } & Partial<Record<Pending, true>>;
+const hasPending = (m: Turn) => !!(m.reviewing || m.checking || m.merging || m.sourceCI);
 export type Approved = {
   createdAt?: string;
   item: Item;
@@ -304,11 +305,7 @@ export class ProjectBatch {
     const solo = state.separate?.[0];
     const turn = state.turn ?? [];
     // The writer needs every selected source even if only one is running CI.
-    if (
-      turn.some(
-        (m) => heads.get(m.pr) === m.sha && (m.reviewing || m.checking || m.merging || m.sourceCI),
-      )
-    )
+    if (turn.some((m) => heads.get(m.pr) === m.sha && hasPending(m)))
       for (const m of turn) retained.add(m.pr);
     const canExpire = (m: Member) => !retained.has(m.pr) && heads.get(m.pr) === m.sha;
     if (solo && canExpire(solo) && individualExpired(solo, state.since, this.now))
@@ -595,8 +592,9 @@ export class ProjectBatch {
       const chosen = this.candidates(valid);
       const expected = state.selectedCount ?? state.turn?.length ?? 0;
       if (expected > 1 && chosen.length !== expected) {
-        // A changed head or base can invalidate compatibility. Never publish a subset.
-        if (this.current()) this.setTurn([]);
+        // Never publish a subset. Keep the original count and the surviving
+        // heads until the writer reconciles any outstanding checks.
+        if (this.current() && !state.turn?.some(hasPending)) this.setTurn([]);
         return;
       }
       // A running Stitch task excluded the other sources from inspection.

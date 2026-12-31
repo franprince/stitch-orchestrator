@@ -179,3 +179,8 @@ Re-review at `1ef30fce` found two gaps. Six regression tests failed on their ass
 - [x] Verify slow successful polls and collection after Loop resumes (36).
 
 The ten new regression cases failed on `0925b09b` and passed after the changes. A previously answered GitHub command also allowed a verified approval to carry forward. One restart test now covers both sides of the 15-minute deadline. Local checks passed with Bun 1.4.5, Biome, TypeScript, 1,804 Bun tests and 177 PC tests. External services were simulated. No production rollout.
+
+- [x] Verify that withdrawal leaves an outstanding source check reserved, even after its approval expires, and never publishes a subset.
+- [x] Verify that the dashboard explains a selected head change, an external command alone does not report a running bot, and the exact local command remains eligible for a second opinion.
+
+The follow-up passed strict Biome, TypeScript, 1,807 Bun tests and 177 PC tests locally with simulated services.

@@ -2669,3 +2669,15 @@ test("PR435 an unlinked PR names the PR that holds the selection", async () => {
   const waiting = panel.prDetail(ownRepo, 25)?.pr;
   expect(waiting?.processing?.reason).toContain("#24");
 });
+
+test("a changed selected head waits for revalidation without naming itself as a blocker", async () => {
+  const { panel, worker } = await linkedPRs([24]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  ensureBatchState(db);
+  const turn = [{ pr: 24, sha: sha(23), since: Date.now() }];
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [ownRepo, "w", JSON.stringify({ turn })]);
+  const waiting = panel.prDetail(ownRepo, 24)?.pr;
+  expect(waiting?.processing?.reason).toContain("revalide el nuevo commit");
+  expect(waiting?.canMerge).toBeFalse();
+});

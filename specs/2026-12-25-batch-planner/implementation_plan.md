@@ -111,3 +111,5 @@ On each Loop poll, record in `project_selection_idle` the first time Loop cannot
 ## Follow-up to the review of 0925b09b
 
 Recheck manual actions against the live selection before each protected write. Count unanswered protected posts consistently across the dashboard and planner. Compare direct review commands with bot activity before carrying an approval. Reserve capacity for compatible peers before review, track source checks and split checks by exact revision, record Loop availability per project and collect sent dependency opinions independently of new dispatch.
+
+Keep the expected batch size while checking a surviving source after withdrawal. A read of its CI is allowed even when approval has expired. Compare direct commands to the exact local receipt before treating them as independent requests. Recheck the wait reason when a selected commit changes.

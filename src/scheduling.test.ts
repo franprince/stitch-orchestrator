@@ -1304,3 +1304,51 @@ test("PR435 live source CI keeps turn at expiry", async () => {
   settled.refreshTurn(new Map(pulls.map((p) => [p.number, p.head.sha])), new Set());
   expect(settled.mustWait(3)).toBeFalse();
 });
+
+test("a withdrawn sibling cannot release or publish a source with live CI after admission expires", async () => {
+  const { worker, repo, pulls } = batchQueue(3);
+  const db = worker.q.db;
+  registeredProject(db, repo, "w", false);
+  ensureBatchState(db);
+  const turn = pulls.slice(0, 2).map((p) => ({
+    pr: p.number,
+    sha: p.head.sha,
+    since: Date.now(),
+    ...(p.number === 1 && { sourceCI: true }),
+  }));
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    repo,
+    "w",
+    JSON.stringify({ turn, selectedCount: 2 }),
+  ]);
+  const heads = new Map([
+    [1, turn[0].sha],
+    [3, pulls[2].head.sha],
+  ]);
+  const admitted: number[] = [];
+  const poll = async () => {
+    const group = new ProjectBatch(db, new LoopEffects(db), repo, "w", 2, () => true);
+    group.refreshTurn(heads, new Set());
+    group.offer({
+      item: {
+        pr: 1,
+        head_sha: turn[0].sha,
+        paths: ["src/1.ts"],
+        lines: 5,
+        branch: pulls[0].head.ref,
+      },
+      base: "b".repeat(40),
+      check: async () => true,
+    });
+    await group.advance(heads, undefined, false, (items) =>
+      admitted.push(...items.map((x) => x.item.pr)),
+    );
+  };
+  await poll();
+  expect(liveSelection(db, repo).map((m) => m.pr)).toEqual([1]);
+  worker.loopAdmission = () => false;
+  expect(await worker.plan(repo)).toBeUndefined();
+  await poll();
+  expect(liveSelection(db, repo)).toBeEmpty();
+  expect(admitted).toEqual([]);
+});

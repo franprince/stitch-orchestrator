@@ -1224,8 +1224,17 @@ export class Worker {
         if ("reason" in source) return { j, rejected: source };
         const base = await scopeBase();
         if (signal.aborted) return;
-        if (this.loopAdmission?.(r, j.num, j.sha, base) === false)
+        if (this.loopAdmission?.(r, j.num, j.sha, base) === false) {
+          // A withdrawn sibling or expired approval prevents publication,
+          // but cannot prevent reconciliation of an already observed run.
+          if (
+            selected.some((m) => m.pr === j.num && m.sha === j.sha && "sourceCI" in m && m.sourceCI)
+          ) {
+            const run = await sourceCheck(limitedApi, r, source.item, source.pull.head.ref);
+            if (!signal.aborted) recordSourceCheck(this.q.db, r, j.num, j.sha, run.pendingCI);
+          }
           return { j, loopWait: true as const };
+        }
         let latest = source.pull;
         if (priority && latest.mergeable === null) {
           latest = await limitedApi("pulls/" + source.item.pr);
@@ -1410,7 +1419,7 @@ export class Worker {
     signal?: AbortSignal,
   ): Promise<
     | { kind: "aborted" }
-    | { kind: "loopWait"; base: string }
+    | { kind: "loopWait"; base: string; pendingCI?: boolean }
     | { kind: "skip" }
     | { kind: "integrating" }
     | { kind: "reject"; reason: string }
@@ -1496,7 +1505,7 @@ export class Worker {
     // The recovery may have been queued before a restart or a base change.
     if (!manual) {
       if (this.loopAdmission?.(repo, num, sha, base_sha) === false)
-        return { kind: "loopWait", base: base_sha };
+        return { kind: "loopWait", base: base_sha, pendingCI: prefetchedFailure?.pendingCI };
       const blocked = await unchangedReviewBlock(api, parent, sha, base_sha);
       if (signal?.aborted) return { kind: "aborted" };
       if (blocked) return { kind: "blockedRecovery", blocked };
@@ -1697,6 +1706,8 @@ export class Worker {
           inspected++;
           if (res.kind === "aborted" || res.kind === "skip") return "continue";
           if (res.kind === "loopWait") {
+            if (selected.length && res.pendingCI !== undefined)
+              recordSourceCheck(this.q.db, r, request.num, request.sha, res.pendingCI);
             // An individually queued replacement has passed priorReady and
             // still needs Loop admission. Keep first refusal next tick, but
             // let independent admitted PRs use this idle turn in the meantime.

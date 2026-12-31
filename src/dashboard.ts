@@ -569,7 +569,12 @@ export class Dashboard {
       const members = selections?.get(row.repo) ?? [];
       const queued = active && !selectionAllows(members, row.num, row.sha);
       const pendingReview = queued
-        ? { queued: true, reason: queueReason(members) }
+        ? {
+            queued: true,
+            reason: members.some((m) => m.pr === row.num)
+              ? "Esperando que Loop revalide el nuevo commit."
+              : queueReason(members),
+          }
         : active && automatic && requestMap?.get(reviewRequestKey(row))?.error !== null
           ? project?.wait
             ? { reason: project.wait }

@@ -89,7 +89,7 @@ async function discussion(api: API, pr: number) {
 export async function githubFeedback(
   api: API,
   item: Pick<Item, "pr" | "head_sha">,
-  options?: { includeEarlier: boolean },
+  options?: { includeEarlier: boolean; confirmedCommand?: number | null },
 ) {
   const path = "pulls/" + item.pr;
   const [issueComments, rawReviews] = await Promise.all([
@@ -110,6 +110,7 @@ export async function githubFeedback(
     summaries[0].commit !== item.head_sha &&
     issueComments.find((c) => {
       if (
+        c.id === options.confirmedCommand ||
         c.user.type !== "User" ||
         !["OWNER", "MEMBER", "COLLABORATOR"].includes(c.author_association) ||
         typeof c.body !== "string" ||
@@ -172,10 +173,11 @@ export async function githubFeedback(
       .digest("hex");
     // COMMENTED is not approval. Forward all inline findings, independently
     // of severity icons or Markdown, to the validator for the same revision.
-    const running =
-      !!unanswered || summary?.state === "RUNNING" || reviews.some((r) => r.state === "PENDING");
+    // A command vetoes carried approval but only bot evidence proves an
+    // active review. Do not continually renew the global execution slot.
+    const running = summary?.state === "RUNNING" || reviews.some((r) => r.state === "PENDING");
     function classify(): "pending" | "block" | "ok" | "uncertain" | undefined {
-      if (running) return "pending";
+      if (running || unanswered) return "pending";
       if (notes.length) return "block";
       // The summary may arrive just before the inline comments.
       if (summary?.state === "FINDINGS") return "pending";

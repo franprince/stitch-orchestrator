@@ -491,6 +491,18 @@ test("only a confirmed unanswered mention can escalate after one hour of active 
   expect(await boot().advance(candidate, authorized, allowScope)).toBe("waiting");
   expect(calls).toBe(0);
   db.run("UPDATE orchestrator_reviews SET comment_id=45");
+  // The sender may be the repository owner. Its own confirmed command
+  // still follows the one-hour second opinion policy after a sync.
+  state.comments = [
+    summaryFor(reviewed),
+    {
+      id: 45,
+      user: { login: "franprince", type: "User" },
+      author_association: "OWNER",
+      body: "@codex review",
+      created_at: new Date(Date.now() - 3600001).toISOString(),
+    },
+  ];
   expect(await boot().advance(candidate, authorized, allowScope)).toBe("evaluated");
   expect(await boot().advance(candidate, authorized, allowScope)).toBe("merged");
   expect(calls).toBe(1);
@@ -1532,4 +1544,21 @@ test("a command answered by the edited summary and ordinary discussion allow car
     },
   ];
   expect(await manual.advance(ready, authorized, allowScope)).toBe("merged");
+});
+
+test("a direct request stops approval reuse without fabricating a running bot", async () => {
+  const { manual, state, ready } = synchronized();
+  state.comments.push({
+    id: 1000,
+    user: { login: "franprince", type: "User" },
+    author_association: "OWNER",
+    body: "@codex review",
+    created_at: new Date().toISOString(),
+  });
+  expect(await manual.advance(ready, authorized, allowScope)).toBe("review_pending");
+  expect(state.writes).toEqual([]);
+  state.comments[0] = summaryFor(sha);
+  expect(await manual.advance({ ...ready, codexReview: "CLEAN" }, authorized, allowScope)).toBe(
+    "merged",
+  );
 });
