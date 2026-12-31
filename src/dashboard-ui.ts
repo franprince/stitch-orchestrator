@@ -55,7 +55,11 @@ export function dashboardUI(
     if (!sid) return page(loginPage(false, assets.commonCss.queryPath));
     try {
       const response = await read(endpoint, {
-        headers: { cookie: dashboardCookie + "=" + sid, accept: "application/json" },
+        headers: {
+          cookie: dashboardCookie + "=" + sid,
+          accept: "application/json",
+          "x-stitch-snapshot": "2",
+        },
         redirect: "error",
         signal: AbortSignal.timeout(10_000),
       });

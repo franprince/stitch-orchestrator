@@ -1746,9 +1746,11 @@ export class Dashboard {
       const refresh = path === "/dashboard/data";
       if (!session) return refresh ? respond("", 401) : respond(loginPage(false));
       if (refresh) {
+        const compact = req.headers.get("x-stitch-snapshot") === "2";
         const state = this.snapshotState();
         const etag = weakEtag(
           path,
+          compact ? "v2" : "v1",
           state.version,
           JSON.stringify(state.rollout ?? null),
           JSON.stringify(state.deployments ?? null),
@@ -1758,7 +1760,18 @@ export class Dashboard {
           String(githubRetryAt()),
           session.csrf,
         );
-        return conditionalJson(etag, () => this.snapshot(session.csrf, state));
+        return conditionalJson(etag, () => {
+          const snap = this.snapshot(session.csrf, state);
+          if (compact) return snap;
+          // Retain currentBatches on legacy /dashboard/data requests so pre-migration
+          // stitch-ui images and open browser tabs keep working during worker-first rollouts.
+          const compatBatches = [...snap.projectMap.items, ...snap.batchResults.items];
+          return {
+            ...snap,
+            currentBatches: compatBatches,
+            currentBatchesTotal: Math.max(snap.batchResults.total, compatBatches.length),
+          };
+        });
       }
       const data = this.snapshot(session.csrf);
       // A no-referrer policy on a form navigation can turn its Origin into

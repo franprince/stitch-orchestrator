@@ -6469,6 +6469,7 @@ async function submitMutation(form, submitter, kind) {
     if (result.outcome === "csrf_mismatch") {
       const snapRes = await fetch("/dashboard/data", {
         cache: "no-store",
+        headers: { "X-Stitch-Snapshot": "2" },
         signal: AbortSignal.timeout(15000),
       });
       if (snapRes.status === 401) {
@@ -6671,9 +6672,9 @@ async function refresh({ manual = false, auto = false } = {}) {
     const canCondList = Boolean(needList && listUrl === lastListUrl && lastListData);
     const listSeqAtStart = listSeq;
     const signal = AbortSignal.timeout(15000);
-    const dataFetchOpts = dataEtag
-      ? { signal, headers: { "If-None-Match": dataEtag } }
-      : { signal };
+    const dataHeaders = { "X-Stitch-Snapshot": "2" };
+    if (dataEtag) dataHeaders["If-None-Match"] = dataEtag;
+    const dataFetchOpts = { signal, headers: dataHeaders };
     const [res, prefetchedData] = await Promise.all([
       fetchDashboard("/dashboard/data", dataFetchOpts),
       needList

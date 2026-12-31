@@ -35,7 +35,11 @@ function authenticatedDashboard() {
   const render = dashboardUI(origin, async (url, options) => {
     expect(url.href).toBe(origin + "/dashboard/data");
     expect(options.redirect).toBe("error");
-    expect(options.headers).toEqual({ cookie, accept: "application/json" });
+    expect(options.headers).toEqual({
+      cookie,
+      accept: "application/json",
+      "x-stitch-snapshot": "2",
+    });
     return panel.handle(new Request(url, options));
   });
   return { panel, render };
@@ -1057,5 +1061,111 @@ test("Tareas keeps the failed source timestamp when the other source keeps succe
     }
   } finally {
     Date.now = realDateNow;
+  }
+});
+
+test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and omits it for x-stitch-snapshot: 2", async () => {
+  const worker = new Worker(new Queue());
+  const now = Date.now();
+  worker.save(
+    {
+      repo: "alpha",
+      id: "compat-active",
+      attempt: 1,
+      base_sha: "a".repeat(40),
+      started: now - 10_000,
+      state: "merging",
+      items: [{ pr: 1, head_sha: "b".repeat(40), paths: ["src/a.ts"] }],
+    },
+    "merging",
+  );
+  worker.save(
+    {
+      repo: "beta",
+      id: "compat-done",
+      attempt: 1,
+      base_sha: "c".repeat(40),
+      started: now - 20_000,
+      state: "done",
+      pr: 20,
+      items: [{ pr: 2, head_sha: "d".repeat(40), paths: ["src/b.ts"] }],
+    },
+    "done",
+  );
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    ["alpha", "beta"],
+    ["alpha", "beta"],
+    new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
+  );
+  panel.sessions.set(session, { csrf: token, expires: now + 60_000 });
+
+  const spy = spyOn(dashboardQuery, "queryBatches");
+  try {
+    // 1. Legacy stitch-ui / open browser tab request (no x-stitch-snapshot header)
+    const legacyRes = await panel.handle(
+      new Request(origin + "/dashboard/data", {
+        headers: { cookie, accept: "application/json" },
+      }),
+    );
+    expect(legacyRes.status).toBe(200);
+    expect(spy).toHaveBeenCalledTimes(1);
+    const legacyEtag = legacyRes.headers.get("etag");
+    expect(legacyEtag).toBeTruthy();
+    const legacyData = (await legacyRes.json()) as Record<string, unknown>;
+    expect(Array.isArray(legacyData.currentBatches)).toBeTrue();
+    expect((legacyData.currentBatches as Array<{ id: string }>).map((b) => b.id)).toEqual([
+      "compat-active",
+      "compat-done",
+    ]);
+    expect(legacyData.currentBatchesTotal).toBe(2);
+
+    // 2. Updated stitch-ui / panel.js request (x-stitch-snapshot: 2) omits currentBatches
+    //    and must not receive a cross-version 304 when sending the legacy ETag.
+    const v2Res = await panel.handle(
+      new Request(origin + "/dashboard/data", {
+        headers: {
+          cookie,
+          accept: "application/json",
+          "x-stitch-snapshot": "2",
+          "if-none-match": legacyEtag!,
+        },
+      }),
+    );
+    expect(v2Res.status).toBe(200);
+    const v2Etag = v2Res.headers.get("etag");
+    expect(v2Etag).toBeTruthy();
+    expect(v2Etag).not.toBe(legacyEtag);
+    const v2Data = (await v2Res.json()) as Record<string, unknown>;
+    expect("currentBatches" in v2Data).toBeFalse();
+    expect("currentBatchesTotal" in v2Data).toBeFalse();
+
+    // 3. Matching v2 ETag returns 304 Not Modified.
+    const v2NotModified = await panel.handle(
+      new Request(origin + "/dashboard/data", {
+        headers: {
+          cookie,
+          accept: "application/json",
+          "x-stitch-snapshot": "2",
+          "if-none-match": v2Etag!,
+        },
+      }),
+    );
+    expect(v2NotModified.status).toBe(304);
+
+    // 4. Updated dashboardUI works against both legacy worker snapshots (with currentBatches)
+    //    and v2 worker snapshots (without currentBatches).
+    const renderAgainstLegacyWorker = dashboardUI(origin, async () => Response.json(legacyData));
+    expect((await renderAgainstLegacyWorker(request())).status).toBe(200);
+
+    const renderAgainstV2Worker = dashboardUI(origin, async (url, options) => {
+      return panel.handle(new Request(url, options));
+    });
+    const v2HtmlRes = await renderAgainstV2Worker(request());
+    expect(v2HtmlRes.status).toBe(200);
+    expect(await v2HtmlRes.text()).not.toContain('"currentBatches"');
+  } finally {
+    spy.mockRestore();
   }
 });
