@@ -1117,6 +1117,78 @@
     justify-self: end;
   }
 }
+@media (max-width: 760px), (pointer: coarse) {
+  #loop-panel .btn:not(.pagination *),
+  .loop-pr-btn,
+  .loop-warning-action {
+    height: auto !important;
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+  #loop-select,
+  .loop-filters button,
+  .loop-help,
+  .loop-name,
+  .loop-stitch-link,
+  .loop-advice a,
+  .loop-choice-remove,
+  .loop-result a {
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+  #loop-select {
+    font-size: 16px;
+  }
+  .loop-name {
+    display: inline-flex;
+    align-items: center;
+  }
+  .loop-row.can-pick {
+    grid-template-columns: var(--touch-min) minmax(0, 1fr) auto;
+  }
+  .loop-row input {
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: var(--touch-min);
+    height: var(--touch-min);
+    min-width: var(--touch-min);
+    min-height: var(--touch-min);
+    margin: 0 0 0 -10px;
+    background: transparent;
+    border: 0;
+  }
+  .loop-row input::before {
+    content: "";
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    border: 1.5px solid var(--muted);
+    background: var(--inset);
+    transition:
+      background 0.16s,
+      border-color 0.16s;
+  }
+  .loop-row input:checked::before {
+    background: var(--purple);
+    border-color: var(--purple);
+  }
+  .loop-row input:checked::after {
+    content: "";
+    position: absolute;
+    width: 5px;
+    height: 9px;
+    border: solid #111118;
+    border-width: 0 2px 2px 0;
+    transform: translateY(-1px) rotate(45deg);
+  }
+  .loop-row input:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+}
 @media (max-width: 540px) {
   #loop-advisor {
     padding-inline: 11px;

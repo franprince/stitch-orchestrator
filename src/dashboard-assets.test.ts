@@ -1689,3 +1689,26 @@ test("live activity bar collapses and expands while preserving the chosen state 
   expect(primary.children[0]).toBe(initialLineNode);
   expect(initialLineNode.querySelector(".live-time")?.textContent).toBe("Hace 3 min");
 });
+
+test("mobile stylesheets enforce 44px touch targets via shared --touch-min token", () => {
+  const panelCss = readFileSync(join(import.meta.dir, "ui", "panel.css"), "utf8");
+  const processingCss = readFileSync(join(import.meta.dir, "ui", "processing.css"), "utf8");
+  const loopsCss = readFileSync(join(import.meta.dir, "ui", "loops.css"), "utf8");
+
+  expect(panelCss).toContain(
+    "@media (max-width: 760px), (pointer: coarse) {\n  :root {\n    --touch-min: 44px;\n  }",
+  );
+  expect(panelCss).toContain("min-height: var(--touch-min);");
+  expect(panelCss).toContain("min-width: var(--touch-min);");
+  expect(panelCss).not.toContain("min-height: 27px;");
+  expect(panelCss).not.toMatch(/\.actions \.btn\s*\{[^}]*height:\s*38px/);
+  expect(panelCss).not.toContain("min-width: 26px;");
+
+  expect(processingCss).toContain("min-height: var(--touch-min);");
+  expect(processingCss).toContain("min-width: var(--touch-min);");
+  expect(processingCss).not.toContain("height: 32px;");
+
+  expect(loopsCss).toContain("min-height: var(--touch-min);");
+  expect(loopsCss).toContain("min-width: var(--touch-min);");
+  expect(loopsCss).toContain(".loop-row input::before");
+});
