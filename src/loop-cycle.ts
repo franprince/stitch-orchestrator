@@ -372,7 +372,11 @@ export class LoopCycle {
     const project = directory?.get(repo);
     if (directory && (!project || project.workspace !== board.workspace)) return;
     const access = publicationAccess(repo, this.config.writer, project?.workflow_sha);
-    const prior = new Map(this.effects.recentReviews(repo, !!project).map((job) => [job.pr, job]));
+    const activePrs = new Set<number>();
+    for (const t of relevant) if (t.pr) activePrs.add(t.pr);
+    const prior = new Map(
+      this.effects.recentReviews(repo, !!project, activePrs).map((job) => [job.pr, job]),
+    );
     const pending = new Map<string, string>();
     if (subscription)
       for (const t of relevant) {
@@ -583,7 +587,7 @@ export class LoopCycle {
           continue;
         const tip = row.developOid;
         const currentBase = !tip || !row.baseSha || row.baseSha === tip;
-        const green = confirmed(row) || (currentBase && row.ciHead === row.sha);
+        const green = confirmed(row) || (currentBase && row.ciPassedHead === row.sha);
         const feedback = reviewStatus(row);
         const botApproval = currentBase && feedback.approved;
         const last = this.inspectedProgress.get(visitKey(t));

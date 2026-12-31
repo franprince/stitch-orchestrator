@@ -131,3 +131,17 @@ Use the existing GitHub rollup, review receipts and Loop admission for the curre
 Keep the pending collection in ProjectBatch across unrelated inspections. In LoopCycle separate observed progress, verified review receipts and PC offer expiry. Apply the same evidence checks before grouping older snapshots. Exercise criteria 17, 20, 29 and 32 with simulated polls, including a renewal and a CI transition outside the inspection budget. Share the approval predicate between scheduling and the dashboard.
 
 Bind the same priority test to the projects, maintainer and combined roles. Exercise the same fixed individual turn on both split workers. Record a passive remote result check just like other inspections, then verify that the next cycle reaches the remaining PRs.
+
+## Priority evidence after #436
+
+Store the Claude base at dispatch and repair old receipts on exact replay with the same compare-and-set used for votes (20). After a rollup-only denial use scoped, time-limited Actions reads on the full and incremental inventory paths (24). Validate the configured project jobs, managed workflow or both orchestrator workflows. Exercise stale and unavailable evidence, both worker roles and a compatible batch.
+
+## Review follow-up for #460
+
+Resolve required jobs from the verified project configuration before granting an Actions hint (24). Track whether the project declared its jobs independently of any gate or workflow override. Keep merge defaults unchanged. Keep the three concurrent lookups and six-second budget. Rotate the first group by PR number per project after timeouts, independently of GitHub response order and the planner's selection order (20, 24). Use explicit environments in tests and a controlled deadline to exercise repeated timeouts. Share the Claude receipt identity check between timeout handling and exact replay (20).
+
+## Skipped checks and selection priority
+
+Read check names, execution results and commit statuses with the existing inventory queries. Share the required job list with Actions. Reject incomplete results, isolate optional field denials and refresh priority even when only job conclusions change. Store verified hints separately from legacy aggregate-only evidence. Exercise the same selection with both roles, including approvals and compatible peers (20, 24).
+
+Preserve workflow paths and job names through both priority checks. Share the job outcome rules while validating each API's evidence separately. Exercise explicit denial of the rollup state and workflow metadata. Test each role with the exact required jobs and vary just one conclusion (20, 24).

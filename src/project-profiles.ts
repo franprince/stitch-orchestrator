@@ -72,7 +72,10 @@ export function resolveCI(repo: string, env: Record<string, string | undefined>)
     throw Error("Configuración de CI inválida");
   const configured = { ...base, gate, workflow, jobs } satisfies Profile;
   const explicit = ["WORKFLOW", "JOBS", "GATE"].some((key) => env[prefix + key] !== undefined);
-  return { ...configured, explicit, inferred: !presets.has(repo) && !explicit };
+  // Configuring a gate or workflow leaves new imports on the default job.
+  // Ranking needs a declared list even when merge checks use that default.
+  const jobsConfigured = presets.has(repo) || env[prefix + "JOBS"] !== undefined;
+  return { ...configured, explicit, inferred: !presets.has(repo) && !explicit, jobsConfigured };
 }
 
 export function configureCI(repo: string, env: Record<string, string | undefined>) {
