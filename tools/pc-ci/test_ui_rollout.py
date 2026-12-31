@@ -27,6 +27,21 @@ class Release(unittest.TestCase):
                      "Dockerfile.ui", "src/ui/new.js", "src/ui/common.css", "bun.lock", "tools/a.py"):
             self.assertFalse(source.eligible(visual | {path}, lambda: True), path)
 
+    def test_allowlist_paths_exist(self):
+        root = Path(__file__).resolve().parents[2]
+        known_deleted = {
+            "src/ui/resolution.js",
+            "src/ui/selector.js",
+            "src/ui/unblock.js",
+        }
+        allowlist = source.VISUAL | source.EXTRA | source.BUILD
+        missing = {path for path in allowlist if not (root / path).is_file()}
+        self.assertEqual(missing, known_deleted)
+        for path in sorted(allowlist - known_deleted):
+            self.assertTrue((root / path).is_file(), path)
+        for path in sorted(known_deleted):
+            self.assertFalse((root / path).is_file(), path)
+
     def test_only_browser_globals(self):
         def config(name, rule=True):
             return dict(overrides=[dict(includes=["src/ui/batch-map.js"], javascript=dict(globals=[name]))],
