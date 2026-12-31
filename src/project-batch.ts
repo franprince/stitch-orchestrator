@@ -13,9 +13,10 @@ import { fingerprint, type LoopEffects } from "./review/receipts";
 import { batchExclusion, inspectionOnly, largeChange } from "./review/review-model";
 import { oid } from "./review-patch";
 
+export const reviewWindow = 4;
 const collectMs = 5 * 60000;
 const individualMs = 45 * 60000;
-type Pending = "reviewing" | "checking" | "merging";
+type Pending = "reviewing" | "checking" | "merging" | "sourceCI";
 type Turn = { pr: number; sha: string; since: number } & Partial<Record<Pending, true>>;
 export type Approved = {
   createdAt?: string;
@@ -102,7 +103,7 @@ type Candidate = Pick<Approved, "item" | "base">;
 // Run the same compatibility check on inventory and on approved inputs. Try each
 // subset so one large or overlapping change cannot strand a compatible set.
 export function compatible<T extends Candidate>(offers: T[], size: number, anchorFirst = false) {
-  const candidates = offers.slice(0, 4);
+  const candidates = offers.slice(0, reviewWindow);
   let best: T[] = [];
   for (let mask = 1; mask < 1 << candidates.length; mask++) {
     if (anchorFirst && !(mask & 1)) continue;
@@ -302,8 +303,13 @@ export class ProjectBatch {
     const state = this.state;
     const solo = state.separate?.[0];
     const turn = state.turn ?? [];
-    for (const m of turn)
-      if ((m.reviewing || m.checking || m.merging) && heads.get(m.pr) === m.sha) retained.add(m.pr);
+    // The writer needs every selected source even if only one is running CI.
+    if (
+      turn.some(
+        (m) => heads.get(m.pr) === m.sha && (m.reviewing || m.checking || m.merging || m.sourceCI),
+      )
+    )
+      for (const m of turn) retained.add(m.pr);
     const canExpire = (m: Member) => !retained.has(m.pr) && heads.get(m.pr) === m.sha;
     if (solo && canExpire(solo) && individualExpired(solo, state.since, this.now))
       this.expired.add(solo.pr);
@@ -335,14 +341,30 @@ export class ProjectBatch {
     client: (repo: string, pr: number, sha: string) => API,
     collect: boolean,
     signal?: AbortSignal,
-  ) {
+    reservePeer: (pr: number) => boolean = () => true,
+  ): Promise<"selected" | "collecting" | "stale"> {
     const first = candidates[0];
-    if (this.turnPRs.length) return this.inTurn(first.pr);
-    if (!this.current() || signal?.aborted) return false;
-    let selection = [first];
+    if (this.turnPRs.length) {
+      if (!this.inTurn(first.pr)) return "stale";
+      // Split batches and old snapshots can carry a solo without a turn.
+      const solo = this.state.separate?.[0];
+      if (
+        solo &&
+        solo.sha === first.sha &&
+        !this.state.turn?.length &&
+        this.current() &&
+        !signal?.aborted
+      ) {
+        this.lockTurn([first], this.state.since);
+        this.save();
+      }
+      return "selected";
+    }
+    if (!this.current() || signal?.aborted) return "stale";
+    const selection = [first];
     if (this.multiple && (candidates.length > 1 || collect)) {
       const inputs = await Promise.all(
-        candidates.slice(0, 4).map(async ({ pr, sha }) => {
+        candidates.slice(0, reviewWindow).map(async ({ pr, sha }) => {
           try {
             const source = await inspectSource(client(this.repo, pr, sha), this.repo, pr, sha, {
               signal,
@@ -354,16 +376,19 @@ export class ProjectBatch {
           }
         }),
       );
-      if (!this.current() || signal?.aborted) return false;
+      if (!this.current() || signal?.aborted) return "stale";
       if (inputs[0]) {
         const group = compatible(
           inputs.filter((v) => v !== undefined),
           this.size,
           true,
         );
-        if (group.length > 1)
-          selection = group.map(({ item }) => ({ pr: item.pr, sha: item.head_sha }));
-        else if (
+        if (group.length > 1) {
+          for (const { item } of group.slice(1)) {
+            if (!reservePeer(item.pr)) break;
+            selection.push({ pr: item.pr, sha: item.head_sha });
+          }
+        } else if (
           collect &&
           candidates.length === 1 &&
           group.length === 1 &&
@@ -380,7 +405,7 @@ export class ProjectBatch {
     delete this.state.waiting;
     this.lockTurn(selection);
     this.save();
-    return true;
+    return "selected";
   }
   leaveTurn(pr: number) {
     if (this.current() && this.state.turn?.some((m) => m.pr === pr))
@@ -391,10 +416,10 @@ export class ProjectBatch {
     this.save();
   }
   // Keep the time already spent by each selected source.
-  private lockTurn(selected: Member[]) {
+  private lockTurn(selected: Member[], since = this.now) {
     this.state.turn = selected.map(
       ({ pr, sha }) =>
-        this.state.turn?.find((m) => m.pr === pr && m.sha === sha) ?? { pr, sha, since: this.now },
+        this.state.turn?.find((m) => m.pr === pr && m.sha === sha) ?? { pr, sha, since },
     );
     this.state.selectedCount = selected.length;
   }

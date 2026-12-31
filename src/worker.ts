@@ -43,6 +43,7 @@ import {
   isOpenDevelopPR,
   type PreviousPC,
   type SourceFailure,
+  sourceCheck,
   sourceCI,
 } from "./ci";
 import { retryable, retryRun, retryWait } from "./ci-retry";
@@ -65,7 +66,12 @@ import {
 } from "./original-pr";
 import { type PCRequest, pcWait, selectionProof, waitingOnPC } from "./pc-ci";
 import { type PlanNote, PlanningNotes } from "./planning-notes";
-import { completeSelection, liveSelection, selectionAllows } from "./project-evidence";
+import {
+  completeSelection,
+  liveSelection,
+  recordSourceCheck,
+  selectionAllows,
+} from "./project-evidence";
 import {
   absentSelection,
   publishSelection,
@@ -1241,15 +1247,14 @@ export class Worker {
             Boolean(latest.labels?.some(rejectionLabel)));
         if (priorityPullBlocked) return;
         const branch = rows.find((p) => p.number === j.num)!.head.ref;
-        const [failure, requested] = priority
-          ? await Promise.all([
-              sourceCI(limitedApi, r, source.item, branch),
-              changesRequested(limitedApi, source.item.pr, {
-                ownerId: this.env.DASHBOARD_OWNER_ID,
-              }),
-            ])
-          : [await sourceCI(limitedApi, r, source.item, branch), false];
-        return { j, source, base, failure, requested };
+        const [{ failure, pendingCI }, requested] = await Promise.all([
+          sourceCheck(limitedApi, r, source.item, branch),
+          priority &&
+            changesRequested(limitedApi, source.item.pr, {
+              ownerId: this.env.DASHBOARD_OWNER_ID,
+            }),
+        ]);
+        return { j, source, base, failure, requested, pendingCI };
       },
       async (result) => {
         if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
@@ -1268,6 +1273,7 @@ export class Worker {
         // once all earlier candidates have left capacity for this one.
         const { source, base, failure, requested } = result;
         const { item } = source;
+        if (selected.length) recordSourceCheck(this.q.db, r, j.num, j.sha, result.pendingCI);
         if (!this.admitted(limitedApi, r, item, base)) {
           if (priority) return "continue";
           earlyReturn = await this.repairPlan(r, item, base, undefined, {
@@ -1419,6 +1425,7 @@ export class Worker {
         base_sha: string;
         previousPC?: PreviousPC;
         failure: Awaited<ReturnType<typeof sourceCI>>;
+        pendingCI: boolean;
       }
   > {
     const { repo, num, sha } = request;
@@ -1470,19 +1477,19 @@ export class Worker {
     }
     const needsBaseForPC = Boolean(parent?.pc && parent.direct && approvedOriginalCI(parent, sha));
     if (!parent || (!needsBaseForPC && manual)) {
-      const [requested, base_sha, failure] = await Promise.all([
+      const [requested, base_sha, { failure, pendingCI }] = await Promise.all([
         hasChangesRequested(),
         ctx.getBase(),
-        sourceCI(api, repo, item, latest.head.ref),
+        sourceCheck(api, repo, item, latest.head.ref),
       ]);
       if (signal?.aborted) return { kind: "aborted" };
       if (requested) return { kind: "reject", reason: requestedChanges };
-      return { kind: "ready", item, latest, base_sha, failure };
+      return { kind: "ready", item, latest, base_sha, failure, pendingCI };
     }
     const [requested, base_sha, prefetchedFailure] = await Promise.all([
       hasChangesRequested(),
       ctx.getBase(),
-      !needsBaseForPC ? sourceCI(api, repo, item, latest.head.ref) : Promise.resolve(undefined),
+      !needsBaseForPC ? sourceCheck(api, repo, item, latest.head.ref) : Promise.resolve(undefined),
     ]);
     if (signal?.aborted) return { kind: "aborted" };
     if (requested) return { kind: "reject", reason: requestedChanges };
@@ -1516,11 +1523,10 @@ export class Worker {
             attempt: parent.pc.attempt,
           }
         : undefined;
-    const failure = needsBaseForPC
-      ? await sourceCI(api, repo, item, latest.head.ref, previousPC)
-      : prefetchedFailure;
+    const { failure, pendingCI } =
+      prefetchedFailure ?? (await sourceCheck(api, repo, item, latest.head.ref, previousPC));
     if (signal?.aborted) return { kind: "aborted" };
-    return { kind: "ready", item, latest, base_sha, previousPC, failure };
+    return { kind: "ready", item, latest, base_sha, previousPC, failure, pendingCI };
   }
 
   private retrySources(repo: Repo) {
@@ -1732,6 +1738,8 @@ export class Worker {
             return "continue";
           }
           let plan: Plan | undefined;
+          if (selected.length)
+            recordSourceCheck(this.q.db, r, request.num, request.sha, res.pendingCI);
           if (!this.admitted(api, r, res.item, res.base_sha, reject)) {
             if (parent && !manual && !parent.pr && !parent.previous_pr) {
               plan = await this.repairPlan(r, res.item, res.base_sha, parent.id, {

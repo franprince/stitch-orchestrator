@@ -3,6 +3,7 @@ import { reviewable } from "./candidate";
 import { workflows } from "./ci-config";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { registeredProject } from "./fixtures/project";
+import { ProjectBatch } from "./project-batch";
 import {
   ensureBatchState,
   liveSelection,
@@ -14,6 +15,7 @@ import { projectUsage } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
 import { loopBudget } from "./review/loop-budget";
+import { LoopEffects } from "./review/receipts";
 import { classifyReview, inspectionOnly } from "./review/review-model";
 import type { Batch } from "./worker";
 
@@ -1250,4 +1252,55 @@ test("frontend API clients do not turn an approved batch into a backend inspecti
     expect(inspectionOnly({ paths: [path], lines: 1251 })).toBeTrue();
     expect(inspectionOnly({ paths: [path], lines: 1250 })).toBeFalse();
   }
+});
+
+test("PR435 live source CI keeps turn at expiry", async () => {
+  const { worker, repo, pulls } = batchQueue(3);
+  const db = worker.q.db;
+  registeredProject(db, repo, "w", false);
+  ensureBatchState(db);
+  const chosen = pulls.slice(0, 2);
+  const turn = chosen.map((p) => ({
+    pr: p.number,
+    sha: p.head.sha,
+    since: Date.now() - 46 * 60000,
+  }));
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    repo,
+    "w",
+    JSON.stringify({ turn, selectedCount: 2 }),
+  ]);
+  worker.loopSelected = (_r, num) => num <= 2;
+  const client = worker.client;
+  let readCI = false;
+  worker.client = (r) => async (path, method, data) => {
+    const second = pulls[1].head;
+    if (path.startsWith("actions/runs?") && path.includes(second.sha)) {
+      readCI = true;
+      return {
+        workflow_runs: [
+          {
+            id: 17,
+            status: "in_progress",
+            event: "pull_request",
+            head_sha: second.sha,
+            head_branch: second.ref,
+            path: ".github/workflows/" + workflows[r],
+          },
+        ],
+      };
+    }
+    return client(r)(path, method, data);
+  };
+  expect(await worker.plan(repo)).toBeUndefined();
+  expect(readCI).toBeTrue();
+  const group = new ProjectBatch(db, new LoopEffects(db), repo, "w", 2, () => true);
+  group.refreshTurn(new Map(pulls.map((p) => [p.number, p.head.sha])), new Set());
+  expect(group.mustWait(3)).toBeTrue();
+  expect(group.turnPRs).toEqual([1, 2]);
+  worker.client = client;
+  expect((await worker.plan(repo))?.items.map((i) => i.pr)).toEqual([1, 2]);
+  const settled = new ProjectBatch(db, new LoopEffects(db), repo, "w", 2, () => true);
+  settled.refreshTurn(new Map(pulls.map((p) => [p.number, p.head.sha])), new Set());
+  expect(settled.mustWait(3)).toBeFalse();
 });

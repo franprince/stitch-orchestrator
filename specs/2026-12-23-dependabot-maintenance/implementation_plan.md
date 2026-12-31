@@ -14,4 +14,4 @@
 
 ## Shared project turns
 
-Use verified imports for discovery. Check the [saved project selection](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time) and shared capacity before executing maintenance and again inside the PC claim transaction.
+Use verified imports for discovery. Collect the exact pending opinion on resumption and revalidate the evidence when the project is available. Check the [live project selection](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time) and shared capacity before executing maintenance and again inside the PC claim transaction.

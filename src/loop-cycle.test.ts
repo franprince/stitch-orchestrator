@@ -8139,76 +8139,41 @@ test("an unconfirmed protected merge keeps the project when a sibling check arri
     original: { run: 43, attempt: 1, checkIds: [88] },
   });
   expect(confirmChecks(s.db, pendingChecks(s.db, [project])[0].id)).toBeTrue();
-  const cycle = new LoopCycle(s.db, { ...s.cycle, writer: undefined, batchSize: () => 1 });
   const seen: number[] = [];
-  const reviews = (cycle as unknown as { review: LoopReview }).review;
-  reviews.inspect = async (_repo, _board, task) => {
-    seen.push(task.pr!);
-    return { action: "hold", note: "Pending", retainTurn: true };
-  };
-  await cycle.advance({
-    repo: project,
-    rows,
-    board: s.board,
-    tasks: s.board.tasks,
-    history: [],
-    claimReview: () => true,
-    current: () => true,
-  });
-  expect(seen).not.toContain(9);
-  // A hold saved before deadlines existed receives one on its next pass.
-  expect(prBlocks(s.db, project).get("8:" + head)?.retainUntil).toBeGreaterThan(Date.now());
-});
+  const poll = async () => {
+    const cycle = new LoopCycle(s.db, { ...s.cycle, writer: undefined, batchSize: () => 1 });
 
-test("an unconfirmed protected merge releases the project once its confirmation window ends", async () => {
-  const { s, project, effects, rows } = bookmarkCodexRotation(ownRepo, 1);
-  const group = new ProjectBatch(s.db, effects, project, "w", 1, () => true);
-  group.individual(8, head);
-  await group.advance(
-    new Map([
-      [8, head],
-      [9, head],
-    ]),
-  );
-  expect(group.mustWait(9)).toBeTrue();
-  savePRBlock(
-    s.db,
-    project,
-    8,
-    head,
-    {
-      reason: "Awaiting merge confirmation",
-      manual: true,
-      retainTurn: true,
-      retainUntil: Date.now() - 1,
-    },
-    Date.now(),
-  );
-  const target = { repo: project, pr: 9, head, base, branch: "stitch/test" };
-  requestChecks(s.db, target, {
-    run: 44,
-    job: 89,
-    original: { run: 43, attempt: 1, checkIds: [88] },
-  });
-  expect(confirmChecks(s.db, pendingChecks(s.db, [project])[0].id)).toBeTrue();
-  const cycle = new LoopCycle(s.db, { ...s.cycle, writer: undefined, batchSize: () => 1 });
-  const seen: number[] = [];
-  const reviews = (cycle as unknown as { review: LoopReview }).review;
-  reviews.inspect = async (_repo, _board, task) => {
-    seen.push(task.pr!);
-    return { action: "hold", note: "Pending", retainTurn: true };
+    const reviews = (cycle as unknown as { review: LoopReview }).review;
+    reviews.inspect = async (_repo, _board, task) => {
+      seen.push(task.pr!);
+      return { action: "hold", note: "Pending", retainTurn: true };
+    };
+    await cycle.advance({
+      repo: project,
+      rows,
+      board: s.board,
+      tasks: s.board.tasks,
+      history: [],
+      claimReview: () => true,
+      current: () => true,
+    });
   };
-  await cycle.advance({
-    repo: project,
-    rows,
-    board: s.board,
-    tasks: s.board.tasks,
-    history: [],
-    claimReview: () => true,
-    current: () => true,
-  });
-  expect(seen).toEqual([9]);
-  expect(batchState(s.db, project, "w")?.separate ?? []).toEqual([]);
+  await poll();
+  expect(seen).not.toContain(9);
+  const block = () => prBlocks(s.db, project).get("8:" + head);
+  const deadline = block()?.retainUntil;
+  expect(deadline).toBeGreaterThan(Date.now());
+  const realNow = Date.now;
+  try {
+    Date.now = () => deadline!;
+    seen.length = 0;
+    await poll();
+    expect(seen).toEqual([9]);
+    expect(block()?.manual).toBeTrue();
+    expect(batchState(s.db, project, "w")?.separate ?? []).toEqual([]);
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 test("a second project merges while the first waits for CI, then its next review sees the merged base", async () => {
@@ -8365,4 +8330,49 @@ test("a reply dispatched before selection can be collected without starting a re
   expect(s.fired).toEqual([8]);
   expect(s.messages).toEqual([]);
   expect(next.admitted(s.board, repo, 8, head)).toBeFalse();
+});
+
+test("PR435 one direct review slot allows the oldest compatible PR to advance", async () => {
+  const s = parallelFixture(2);
+  registeredProject(s.db, repo, "w", false);
+  const rows = new Metrics(s.db).rowsForRepos([repo]);
+  rows.find((r) => r.num === 9)!.sha = "c".repeat(40);
+  const original = s.cycle.client!;
+  const cycle = new LoopCycle(s.db, {
+    ...s.cycle,
+    env: { OPENAI_API_KEY: "test" },
+    batchSize: () => 2,
+    request: fixture().cycle.request,
+    client: (r, n, h) => async (path, method, data) => {
+      const val = await original(r, n, h)(path, method, data);
+      if (path === "pulls/" + n)
+        return { ...val, head: { ...val.head, sha: h, ref: "stitch/" + n } };
+      if (path.includes("files?")) return [{ ...val[0], filename: "src/" + n + ".ts" }];
+      if (path.startsWith("compare/"))
+        return { ...val, files: [{ ...val.files[0], filename: "src/" + n + ".ts" }] };
+      return val;
+    },
+  });
+  expect(cycle.usesQueue(repo)).toBeFalse();
+  s.loops.budget.setLimit(40);
+  const realNow = Date.now,
+    start = realNow();
+  try {
+    for (let round = 0; round < 4; round++) {
+      Date.now = () => start + round * 2 * 60_000;
+      let approved = 0;
+      await cycle.advance({
+        repo,
+        rows,
+        board: s.board,
+        tasks: s.board.tasks,
+        history: [],
+        claimReview: () => ++approved <= 1,
+        current: () => true,
+      });
+    }
+    expect(cycle.admitted(s.board, repo, 8, head, base)).toBeTrue();
+  } finally {
+    Date.now = realNow;
+  }
 });

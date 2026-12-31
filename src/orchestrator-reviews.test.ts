@@ -1495,3 +1495,41 @@ test("a sync request checks ancestry even when GitHub displays today's develop t
   expect(updated).toEqual([[num, sha]]);
   expect(state.writes).toEqual([]);
 });
+
+test("PR435 a new owner request during CI supersedes the carried review", async () => {
+  const { manual, state, ready, hooks } = synchronized();
+  hooks.afterCI = () => {
+    state.comments.push({
+      id: 997,
+      user: { login: "franprince", type: "User" },
+      author_association: "OWNER",
+      body: "@codex review",
+      created_at: new Date().toISOString(),
+    });
+  };
+  const result = await manual.advance(ready, authorized, allowScope);
+  expect(state.comments.length).toBe(2);
+  expect(state.writes, result).toEqual([]);
+});
+
+test("a command answered by the edited summary and ordinary discussion allow carryover", async () => {
+  const { manual, state, ready } = synchronized();
+  state.comments = [
+    { ...summaryFor(reviewed), updated_at: "2026-12-19T12:00:00Z" },
+    {
+      id: 80,
+      user: { login: "owner", type: "User" },
+      author_association: "OWNER",
+      body: "@codex review",
+      created_at: "2026-12-19T11:00:00Z",
+    },
+    {
+      id: 81,
+      user: { login: "owner", type: "User" },
+      author_association: "OWNER",
+      body: "Thanks!",
+      created_at: "2026-12-19T13:00:00Z",
+    },
+  ];
+  expect(await manual.advance(ready, authorized, allowScope)).toBe("merged");
+});

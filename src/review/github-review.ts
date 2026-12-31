@@ -100,6 +100,28 @@ export async function githubFeedback(
     .filter((c) => codexBot(c.user.login, c.user.type))
     .map((c) => ({ id: c.id as number, ...summaryDetails(c.body) }))
     .filter((c) => c.state);
+  // A maintainer can request review directly on GitHub, without a local
+  // receipt. The bot edits its summary in place, so compare activity times.
+  const summary =
+    summaries.length === 1 ? issueComments.find((c) => c.id === summaries[0].id) : undefined;
+  const unanswered =
+    options?.includeEarlier &&
+    summary &&
+    summaries[0].commit !== item.head_sha &&
+    issueComments.find((c) => {
+      if (
+        c.user.type !== "User" ||
+        !["OWNER", "MEMBER", "COLLABORATOR"].includes(c.author_association) ||
+        typeof c.body !== "string" ||
+        c.body.trim() !== codexCommand
+      )
+        return false;
+      const sent = Date.parse(c.created_at);
+      const answered = Date.parse(summary.updated_at ?? summary.created_at);
+      return Number.isFinite(sent) && Number.isFinite(answered)
+        ? sent >= answered
+        : c.id > summary.id;
+    });
   const all = page(rawReviews);
   const requested = all.some((r) => r.state === "CHANGES_REQUESTED");
   // Classify both commits from the same read. A later request filtered to
@@ -107,6 +129,7 @@ export async function githubFeedback(
   const prior =
     options?.includeEarlier &&
     !requested &&
+    !unanswered &&
     summaries.length === 1 &&
     summaries[0].state === "CLEAN" &&
     summaries[0].commit !== item.head_sha &&
@@ -143,12 +166,14 @@ export async function githubFeedback(
           summary && { id: summary.id, state: summary.state },
           reviews.map((r) => [r.id, r.state, r.body, r.submitted_at]),
           notes.map((n) => [n.id, n.path, n.body, n.updated_at]),
+          ...(unanswered ? [unanswered.id] : []),
         ]),
       )
       .digest("hex");
     // COMMENTED is not approval. Forward all inline findings, independently
     // of severity icons or Markdown, to the validator for the same revision.
-    const running = summary?.state === "RUNNING" || reviews.some((r) => r.state === "PENDING");
+    const running =
+      !!unanswered || summary?.state === "RUNNING" || reviews.some((r) => r.state === "PENDING");
     function classify(): "pending" | "block" | "ok" | "uncertain" | undefined {
       if (running) return "pending";
       if (notes.length) return "block";

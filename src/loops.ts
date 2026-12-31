@@ -1397,9 +1397,9 @@ export class Loops {
 
   // Other workers honor a saved selection only while Loop can still finish it.
   // A Stitch backoff is temporary and proves nothing about the project.
-  trackSelections(now = Date.now()) {
+  trackSelections(now = Date.now(), repos = this.repos) {
     if (this.retryAt(now)) return;
-    for (const repo of this.repos) {
+    for (const repo of repos) {
       const snapshot = this.boards.get(repo);
       if (
         snapshot &&
@@ -1423,13 +1423,15 @@ export class Loops {
       await mapWithConcurrency(
         [...this.repos],
         cap,
-        (repo) => this.sync(repo),
+        async (repo) => {
+          await this.sync(repo);
+          if (this.repos.includes(repo)) this.trackSelections(Date.now(), [repo]);
+        },
         () => Boolean(this.retryAt()),
       );
     } finally {
       this.syncing = false;
     }
-    this.trackSelections();
     if (this.retryAt()) return;
     const snap = this.snapshot();
     let active = snap.active;

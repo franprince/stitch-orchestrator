@@ -171,3 +171,11 @@ Local review of [PR #435](https://github.com/franprince/stitch-orchestrator/pull
 Verified locally with Bun 1.4.5 and Git 2.98. Strict Biome, TypeScript, 1,788 Bun tests and 177 offline PC tests passed. The tests used SQLite and simulated GitHub, Stitch and reviewer responses. Production rollout is separate.
 
 Re-review at `1ef30fce` found two gaps. Six regression tests failed on their assertions with the old behaviour restored and pass with the fix. One existing assertion changed: PC pickup makes one more constant table probe. Verified locally with Bun 1.4.5 and Git 2.98: strict Biome, TypeScript, 1,794 Bun tests and 177 offline PC tests. Simulated GitHub and Stitch only. Production rollout is separate.
+
+## Follow-up to the review of 0925b09b
+
+- [x] Verify protected actions, direct GitHub review requests, uncertain receipts and queue reasons (35–36).
+- [x] Verify review capacity and live checks on original sources and split batches (36).
+- [x] Verify slow successful polls and collection after Loop resumes (36).
+
+The ten new regression cases failed on `0925b09b` and passed after the changes. A previously answered GitHub command also allowed a verified approval to carry forward. One restart test now covers both sides of the 15-minute deadline. Local checks passed with Bun 1.4.5, Biome, TypeScript, 1,804 Bun tests and 177 PC tests. External services were simulated. No production rollout.

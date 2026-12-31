@@ -337,10 +337,14 @@ export class LoopEffects {
     prior: string,
     result: string,
   ) {
+    return this.confirmById(fingerprint(repo, kind, subject, revision), prior, result);
+  }
+
+  confirmById(id: string, prior: string, result: string) {
     return (
       this.db.run("UPDATE loop_effects SET result=? WHERE id=? AND state='sent' AND result=?", [
         result,
-        fingerprint(repo, kind, subject, revision),
+        id,
         prior,
       ]).changes === 1
     );

@@ -27,7 +27,7 @@ export function prBlocks(db: Database, repo: string) {
 
 // GitHub settles an unconfirmed write long before this. Afterwards the PR
 // still needs a person, but the rest of the project must not wait for one.
-export const uncertainWriteMs = 15 * 60_000;
+export { uncertainWriteMs } from "./project-evidence";
 
 export function retainsTurn(block: PRBlock | undefined, now: number) {
   return !!block?.retainTurn && (block.retainUntil === undefined || now < block.retainUntil);

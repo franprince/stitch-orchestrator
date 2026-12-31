@@ -1145,12 +1145,29 @@ test("the entire selection must pass review before combined CI and a confirmed m
   expect(s.calls.at(-1)).toBe("POST pulls");
   await s.tick(2, 301002);
   expect(s.boot().mustWait(10)).toBeTrue();
-  expect(await s.boot().select([{ pr: 10, sha: sha(10) }], client, false)).toBeFalse();
+  expect(await s.boot().select([{ pr: 10, sha: sha(10) }], client, false)).toBe("stale");
   s.config.job = "success";
   await s.tick(2, 301003);
   expect(s.calls.at(-1)).toBe("PUT pulls/20/merge");
   expect(s.boot().turnPRs).toEqual([]);
   s.config.base = sha(100);
-  expect(await s.boot().select([{ pr: 10, sha: sha(10) }], client, false)).toBeTrue();
+  expect(await s.boot().select([{ pr: 10, sha: sha(10) }], client, false)).toBe("selected");
   expect(s.boot().turnPRs).toEqual([10]);
+});
+
+test("PR435 a split batch keeps the first individual while its CI is running", async () => {
+  const s = fixture();
+  await s.tick();
+  await s.tick();
+  s.config.job = "failure";
+  await s.tick();
+  const group = s.boot(2);
+  group.refreshTurn(s.heads, new Set());
+  expect(group.solo(8, sha(8))).toBeTrue();
+  expect(await group.select([{ pr: 8, sha: sha(8) }], () => s.api, false)).toBe("selected");
+  group.setPending(8, sha(8), "checking", true);
+  await group.advance(s.heads);
+  const after = s.boot(46 * 60_000);
+  after.refreshTurn(s.heads, new Set());
+  expect(after.mustWait(9)).toBeTrue();
 });

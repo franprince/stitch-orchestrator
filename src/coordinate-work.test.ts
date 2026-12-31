@@ -206,3 +206,42 @@ test("each Loop poll records which projects it can no longer advance", async () 
   expect(selected(repo, later)).toEqual([8]);
   expect(selected(other, later)).toEqual([8]);
 });
+
+test("PR435 a slow successful poll of a second project must not start the first project's idle timer", async () => {
+  const { db } = new Queue();
+  registeredProject(db, repo);
+  registeredProject(db, other, "o");
+  ensureBatchState(db);
+  const realNow = Date.now;
+  let now = Date.now();
+  const turn = [{ pr: 8, sha: "a".repeat(40), since: now }];
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ turn })]);
+  let reads = 0;
+  const loops = new Loops(
+    db,
+    [repo, other],
+    {
+      read: async (workspace) => {
+        if (++reads === 2) now += selectionStaleMs + 1;
+        return { workspace, goals: [], tasks: [], solutions: [] };
+      },
+      check: async () => true,
+      start: async () => {
+        throw Error("Unexpected start");
+      },
+    },
+    () => false,
+    undefined,
+    1,
+    undefined,
+    { repos: [repo, other] },
+  );
+  Date.now = () => now;
+  try {
+    await loops.tick();
+    expect(reads).toBe(2);
+    expect(liveSelection(db, repo, now + selectionStaleMs)).toEqual(turn);
+  } finally {
+    Date.now = realNow;
+  }
+});

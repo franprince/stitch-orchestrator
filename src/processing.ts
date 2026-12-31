@@ -253,6 +253,13 @@ export function processingFor({
     }
     const reviewWait = reviewProgress(row.pendingReview, row.repo);
     if (repo === ownRepo && row.loopPR) return protectedReview(row, reviewWait);
+    if (
+      repo === ownRepo &&
+      typeof row.pendingReview === "object" &&
+      row.pendingReview.queued &&
+      reviewWait
+    )
+      return reviewWait;
     if (repo === ownRepo)
       return manualReview(row, quota.paused || stopped.includes("*") || stopped.includes(repo));
     const project = projects.get(repo);

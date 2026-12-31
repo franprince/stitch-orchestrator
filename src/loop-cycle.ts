@@ -24,7 +24,7 @@ import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
 import { classify, oldestPullFirst, type Row } from "./metrics";
 import { defersPR, prBlocks, retainsTurn, savePRBlock, uncertainWriteMs } from "./pr-blocks";
-import { ProjectBatch } from "./project-batch";
+import { ProjectBatch, reviewWindow } from "./project-batch";
 import { batchState, selectedMembers, selectionAllows } from "./project-evidence";
 import { independentReviews } from "./project-planner";
 import { projectRecovery, recoveryKind, recoveryMessage } from "./project-recovery";
@@ -647,6 +647,9 @@ export class LoopCycle {
     );
     let checked = 0;
     let reviewed = 0;
+    // Reserve direct reviews together so other projects cannot take a peer's
+    // last slot after this project has committed to a fixed selection.
+    const reservedReviews = new Set<number>();
     let finishing = false;
     // Renew at most one approval per repository turn.
     const refreshAvailable = !history.some((b) => {
@@ -833,7 +836,7 @@ export class LoopCycle {
     const checkLimit =
       3 +
       (group
-        ? Math.max(4, this.config.batchSize?.() ?? 1)
+        ? Math.max(reviewWindow, this.config.batchSize?.() ?? 1)
         : subscription
           ? reviewSlots.project
           : 0);
@@ -1109,8 +1112,8 @@ export class LoopCycle {
         }
         const remote = subscription && row?.state === "OPEN";
         if (
-          reviewed >= (group ? Math.max(4, this.config.batchSize?.() ?? 1) : 1) ||
-          !ctx.claimReview(remote)
+          reviewed >= (group ? Math.max(reviewWindow, this.config.batchSize?.() ?? 1) : 1) ||
+          (!(row && reservedReviews.delete(row.num)) && !ctx.claimReview(remote))
         ) {
           // Preserve the last real visit so a skipped PR cannot jump ahead of an unseen one.
           restoreVisit();
@@ -1162,7 +1165,7 @@ export class LoopCycle {
               )
                 continue;
               candidates.push({ pr: r.num, sha: r.sha });
-              if (candidates.length === 4) break;
+              if (candidates.length === reviewWindow) break;
             }
           }
           const collect =
@@ -1176,8 +1179,14 @@ export class LoopCycle {
             this.config.client ?? loopPullAPI,
             collect,
             signal,
+            (pr) => {
+              if (subscription) return true;
+              if (!ctx.claimReview(false)) return false;
+              reservedReviews.add(pr);
+              return true;
+            },
           );
-          if (!picked || !eligible()) return;
+          if (picked === "stale" || !eligible()) return;
           if (picked === "collecting") {
             waiting(t, "Esperando otro PR compatible para el lote.");
             restoreVisit();

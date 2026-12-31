@@ -37,7 +37,13 @@ import { PostMergeChecks } from "./post-merge";
 import { prBlocks, savePRBlock, uncertainWriteMs } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor, projectRetry } from "./processing";
-import { liveSelection, runningBotReview, selectionAllows } from "./project-evidence";
+import {
+  liveSelection,
+  liveSelections,
+  queueReason,
+  runningBotReview,
+  selectionAllows,
+} from "./project-evidence";
 import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
@@ -508,11 +514,8 @@ export class Dashboard {
     const linked = new Map(
       [...new Set(rows.map((r) => r.repo))].map((repo) => [repo, this.loops?.dashboardPRs(repo)]),
     );
-    const selections = new Map(
-      [...linked].flatMap(([repo, project]) =>
-        project ? [[repo, liveSelection(this.worker.q.db, repo)] as const] : [],
-      ),
-    );
+    const selections =
+      this.loops || this.worker.turns.planner ? liveSelections(this.worker.q.db) : undefined;
     const loopBlocks = linked.get(ownRepo)?.linked.size
       ? prBlocks(this.worker.q.db, ownRepo)
       : undefined;
@@ -563,11 +566,14 @@ export class Dashboard {
       const automatic = !!project?.linked.has(row.num);
       // An explicit request and automatic recovery both show "queued". Only
       // the automatic path still needs Loop approval for this revision.
-      const pendingReview =
-        active && automatic && requestMap?.get(reviewRequestKey(row))?.error !== null
+      const members = selections?.get(row.repo) ?? [];
+      const queued = active && !selectionAllows(members, row.num, row.sha);
+      const pendingReview = queued
+        ? { queued: true, reason: queueReason(members) }
+        : active && automatic && requestMap?.get(reviewRequestKey(row))?.error !== null
           ? project?.wait
             ? { reason: project.wait }
-            : this.loops?.pendingReview(row.repo, row.num, row.sha, selections.get(row.repo))
+            : this.loops?.pendingReview(row.repo, row.num, row.sha, members)
           : undefined;
       const loopPR =
         automatic &&
@@ -580,6 +586,7 @@ export class Dashboard {
           : undefined;
       const loopManual = Boolean(commitBlock?.manual);
       const canMerge =
+        !queued &&
         (!loopPR || loopManual) &&
         active &&
         row.repo === ownRepo &&
@@ -668,7 +675,9 @@ export class Dashboard {
             ? undefined
             : resolution,
         reviewAction:
-          updating || (loopPR && !loopManual && reviewAction?.status === "ready")
+          updating ||
+          (((loopPR && !loopManual) || (queued && row.repo === ownRepo)) &&
+            reviewAction?.status === "ready")
             ? undefined
             : reviewAction,
         canMerge,
@@ -756,6 +765,10 @@ export class Dashboard {
       form.get("batch")
     )
       return { result: "invalid" };
+    const current = () =>
+      authorized() &&
+      selectionAllows(liveSelection(this.worker.q.db, ownRepo), target.num, target.sha);
+    if (!current()) return { result: "stale" };
     const owner = this.reviewOwner();
     if (owner !== undefined && owner !== target.num) return { result: "stale" };
     const done = this.worker.turns.claim(ownRepo, "review");
@@ -767,12 +780,12 @@ export class Dashboard {
       );
       if (action === "merge") {
         if (!row?.canMerge) return { result: "stale" };
-        const response = await this.protectedReviews.merge(row.num, sha, authorized);
+        const response = await this.protectedReviews.merge(row.num, sha, current);
         if (response.result === "merged") this.metrics.markMerged(row);
         return response;
       }
       if (row?.reviewAction?.status !== "ready") return { result: "stale" };
-      return await this.protectedReviews.send(row.num, sha, authorized);
+      return await this.protectedReviews.send(row.num, sha, current);
     } finally {
       done();
     }
@@ -789,7 +802,9 @@ export class Dashboard {
         row[feedbackField] === "RUNNING" ||
         (!row[feedbackField] &&
           receipt &&
-          this.worker.controls.elapsed(ownRepo, receipt.requested) < 3600000)
+          (receipt.comment_id === null
+            ? Date.now() - receipt.requested < uncertainWriteMs
+            : this.worker.controls.elapsed(ownRepo, receipt.requested) < 3600000))
       );
     })?.num;
   }

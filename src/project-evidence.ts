@@ -45,6 +45,28 @@ export function importedBatchState(db: Database, repo: string): BatchState | und
   return row ? JSON.parse(row.data) : undefined;
 }
 
+// Source checks precede publication, when there is no batch record yet.
+// Re-read the binding and exact revision under the same write lock.
+export function recordSourceCheck(
+  db: Database,
+  repo: string,
+  pr: number,
+  sha: string,
+  pending: boolean,
+) {
+  db.transaction(() => {
+    const state = importedBatchState(db, repo);
+    const member = state?.turn?.find((m) => m.pr === pr && m.sha === sha);
+    if (!member || state?.active || !!member.sourceCI === pending) return;
+    if (pending) member.sourceCI = true;
+    else delete member.sourceCI;
+    db.run(
+      "UPDATE project_batch_state SET data=? WHERE repo=? AND workspace=(SELECT workspace FROM loop_imports WHERE repo=?)",
+      [JSON.stringify(state), repo, repo],
+    );
+  }).immediate();
+}
+
 export function activeProjectBatch(db: Database, repo: string) {
   return importedBatchState(db, repo)?.active;
 }
@@ -58,6 +80,9 @@ export function selectedMembers(state?: BatchState) {
   if (solo) return [state?.turn?.find((m) => m.pr === solo.pr) ?? solo];
   return state?.turn ?? [];
 }
+
+// A lost protected POST must use wall time, even across pauses.
+export const uncertainWriteMs = 15 * 60_000;
 
 // Only the Loop cycle expires or releases a selection. Once Loop can no
 // longer advance a project, nothing else would return it to the other workers.
@@ -85,9 +110,38 @@ export function selectionAdvancing(db: Database, repo: string) {
     db.run("DELETE FROM project_selection_idle WHERE repo=?", [repo]);
 }
 
-// For every reader other than the Loop cycle. An integrating batch owns its
-// sources regardless of Loop. Any write Loop dispatched has settled by the
-// time the project has been idle this long.
+function idleExpired(since: number | null | undefined, now: number) {
+  return since != null && now - since >= selectionStaleMs;
+}
+
+// Read selections once per dashboard snapshot, including projects without
+// linked rows. Older databases may predate the idle timer or the planner.
+export function liveSelections(db: Database, now = Date.now()) {
+  const selections = new Map<string, ReturnType<typeof selectedMembers>>();
+  const tables = new Set(
+    db
+      .query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('loop_imports','project_batch_state','project_selection_idle')",
+      )
+      .all()
+      .map((t) => t.name),
+  );
+  if (!tables.has("loop_imports") || !tables.has("project_batch_state")) return selections;
+  const idle = tables.has("project_selection_idle");
+  const rows = db
+    .query<{ repo: string; data: string; since: number | null }, []>(
+      `SELECT repo,data,${idle ? "since" : "NULL"} AS since FROM project_batch_state JOIN loop_imports USING(repo,workspace) ${idle ? "LEFT JOIN project_selection_idle USING(repo,workspace)" : ""}`,
+    )
+    .all();
+  for (const row of rows) {
+    const state: BatchState = JSON.parse(row.data);
+    if (state.active || !idleExpired(row.since, now))
+      selections.set(row.repo, selectedMembers(state));
+  }
+  return selections;
+}
+
+// An integrating batch keeps its sources even if Loop cannot advance.
 export function liveSelection(
   db: Database,
   repo: string,
@@ -101,7 +155,7 @@ export function liveSelection(
       "SELECT i.since FROM project_selection_idle i JOIN loop_imports USING(repo,workspace) WHERE repo=?",
     )
     .get(repo);
-  return idle && now - idle.since >= selectionStaleMs ? [] : members;
+  return idleExpired(idle?.since, now) ? [] : members;
 }
 
 // An unlinked PR may use an idle project, but cannot join an existing selection.
@@ -159,13 +213,14 @@ export function runningRoutine(db: Database, repo: string) {
         state: string;
         created: number;
         kind: string;
+        id: string;
         subject: string;
         pr: number | null;
         sha: string | null;
       },
       [string, number]
     >(`
-  SELECT state,created,kind,subject,json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha
+  SELECT id,state,created,kind,subject,json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha
   FROM loop_effects e WHERE repo=? AND created>? AND state IN ('sent','unknown')
   AND (kind IN ('routine-review','routine-opinion','routine-selection','routine-dependency','routine-scope')
     OR (kind IN ('review','dependency-review','dependency-diagnosis') AND json_extract(result,'$.claim') IS NOT NULL))

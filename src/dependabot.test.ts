@@ -15,7 +15,13 @@ import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { declineThermal, managedProjects, requests } from "./pc-queue";
-import { ensureBatchState, selectionIdle, selectionStaleMs } from "./project-evidence";
+import {
+  ensureBatchState,
+  runningRoutine,
+  selectionAdvancing,
+  selectionIdle,
+  selectionStaleMs,
+} from "./project-evidence";
 import { fullName, openDatabase, Queue } from "./queue";
 import { DEPENDABOT_REASON_CODES, formatDependabotReason } from "./reasons";
 import { LoopEffects } from "./review/receipts";
@@ -3513,4 +3519,35 @@ test("Loop PC failures can request a thermal inspection once and require a confi
     expect(confirmChecks(f.db, request.id)).toBeTrue();
     expect(await gate()).toBe("passed");
   }
+});
+
+test("PR435 restoring Loop must still collect the dispatched Dependabot opinion", async () => {
+  const f = fixture();
+  registeredProject(f.db, store);
+  ensureBatchState(f.db);
+  f.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    store,
+    "w",
+    JSON.stringify({ turn: [{ pr: 8, sha: other, since: Date.now() }] }),
+  ]);
+  selectionIdle(f.db, store, Date.now() - selectionStaleMs);
+  f.enableClaude();
+  await f.vote("wait");
+  await f.worker.tick();
+  expect(f.prompts).toHaveLength(1);
+  expect(runningRoutine(f.db, store)).toMatchObject({ kind: "routine-dependency", state: "sent" });
+  f.cloud.answer = choice("approve", "");
+  f.run.status = "queued";
+  selectionAdvancing(f.db, store);
+  const prior = f.cloud.reads;
+  await f.restart().tick();
+  expect(f.writes).toHaveLength(0);
+  expect(f.prompts).toHaveLength(1);
+  expect(f.cloud.reads).toBeGreaterThan(prior);
+  expect(runningRoutine(f.db, store)).toBeFalsy();
+  f.run.status = "completed";
+  f.db.run("DELETE FROM project_batch_state WHERE repo=?", [store]);
+  await f.restart().tick();
+  expect(f.prompts).toHaveLength(1);
+  expect(f.writes).toEqual([["pulls/12/merge", "PUT", { sha: head, merge_method: "merge" }]]);
 });
