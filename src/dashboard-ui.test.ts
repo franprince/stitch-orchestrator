@@ -307,3 +307,173 @@ test("#help renders search, four topic tabs, plain-language default copy, and co
   expect(collapsedDetailsBodies).toContain("<code>repo</code>");
   expect(collapsedDetailsBodies).toContain("<code>page</code>");
 });
+
+// Runs the #tareas block of the panel on a DOM reduced to classes and text.
+async function tasksView(rows: any[], { rollout, loops = [], background = [] }: any = {}) {
+  const source = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const start = source.indexOf("const taskSteps");
+  const end = source.indexOf("const tasksPanel = createTasksPanel();");
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const node = (className = "", ...children: any[]) => ({
+    className,
+    children,
+    dataset: {} as Record<string, string>,
+    attrs: {} as Record<string, unknown>,
+    append(...more: any[]) {
+      this.children.push(...more);
+    },
+    replaceChildren(...next: any[]) {
+      this.children = next;
+    },
+    setAttribute(name: string, value: unknown) {
+      this.attrs[name] = value;
+    },
+  });
+  const view = node("view");
+  const state = { open: true };
+  const requests: string[] = [];
+  const timers: (() => void)[] = [];
+  const now = Date.now();
+  const activity = {
+    worker: { state: "active", updated: new Date(now).toISOString() },
+    usage: { background },
+    loops,
+  };
+  const scope: Record<string, unknown> = {
+    data: {
+      quota: { busySeconds: 30, usedTurns: 1, parallelBatches: 4 },
+      prRepos: ["app", "idle"],
+      rollout,
+    },
+    document: { hidden: false, activeElement: null },
+    tasksView: () => state.open,
+    $: (id: string) => (id === "repo" ? { value: "" } : view),
+    el: (_tag: string, className = "", ...children: any[]) => node(className, ...children),
+    div: node,
+    span: node,
+    svg: () => node(),
+    icon: () => "",
+    link: (_repo: string, _pr: number, ...children: any[]) => node("", ...children),
+    button: (className: string, _label: string, _click: unknown, ...children: any[]) =>
+      node(className, ...children),
+    workerForm: () => node("form"),
+    stopped: () => false,
+    plural: (n: number, one: string, many: string) => (n === 1 ? one : many),
+    timeOfDay: () => "20:00",
+    dependabotStates: {},
+    captureFocusTarget: () => null,
+    restoreFocusIfUnfocused() {},
+    setTimeout: (fn: () => void) => timers.push(fn),
+    fetchDashboard: async (path: string) => {
+      requests.push(path);
+      if (path === "/dashboard/activity") return Response.json(activity);
+      const at = Number(new URL(path, origin).searchParams.get("page"));
+      return Response.json({ items: rows.slice(at * 50, at * 50 + 50), pages: 2 });
+    },
+  };
+  const panel = new Function(
+    ...Object.keys(scope),
+    source.slice(start, end) + "\nreturn createTasksPanel();",
+  )(...Object.values(scope));
+  panel.display();
+  await Bun.sleep(5);
+  const text = (n: any): string =>
+    n && typeof n === "object" ? n.children.map(text).join(" ") : String(n ?? "");
+  const find = (match: (n: any) => boolean, n: any = view): any[] =>
+    n && typeof n === "object"
+      ? [...(match(n) ? [n] : []), ...n.children.flatMap((c: any) => find(match, c))]
+      : [];
+  const clean = (n: any) => text(n).replace(/\s+/g, " ").trim();
+  return {
+    state,
+    requests,
+    timers,
+    text: () => clean(view),
+    lane: (name: string) => clean(find((n) => n.id === "task-lane-" + name)[0]),
+    rows: () => find((n) => n.className.startsWith("task-row")).map(clean),
+    steps: () => find((n) => n.attrs["aria-current"] === "step").map(clean),
+  };
+}
+
+const taskPR = (num: number, status: string, reason: string) => ({
+  repo: "app",
+  num,
+  title: "PR",
+  state: "OPEN",
+  processing: { status, reason },
+});
+const approved = "Aprobado para integrar en lote. Esperando selección y CI.";
+
+test("Tareas says what each PR is doing, what holds it and when it resumes", async () => {
+  const view = await tasksView(
+    [
+      taskPR(1, "blocked", approved),
+      taskPR(2, "eligible", "Espera a que termine la integración de #1."),
+      taskPR(3, "eligible", "Espera a que termine la integración de #1."),
+      taskPR(
+        4,
+        "blocked",
+        "El parche cambia pagos y queda fuera de la aprobación automática. No es un borrador.",
+      ),
+      taskPR(5, "blocked", "Aclaración enviada. Esperando otro commit."),
+      taskPR(6, "blocked", "Motivo nuevo <b>del worker</b>."),
+      taskPR(7, "active", "Stitch está trabajando en la tarea del PR."),
+    ],
+    {
+      loops: [{ repo: "app", title: "Vinculada", state: "ACTIVE", updated: Date.now() - 480_000 }],
+      background: [{ repo: "app", tasks: 1, pr: 7 }],
+    },
+  );
+  expect(view.lane("work")).toContain("Stitch escribe código 8 min desde el último avance");
+  expect(view.lane("work")).toContain("#7");
+  expect(view.lane("work")).not.toContain("Vinculada");
+  expect(view.lane("you")).toContain("Cambia pagos Cuando decidas");
+  expect(view.lane("wait")).toContain("Aprobado, espera turno ~30 s próximo intento");
+  expect(view.lane("change")).toContain("Espera un commit de Stitch Sin hora");
+  // Reasons the view does not know are shown as written.
+  expect(view.lane("change")).toContain("Motivo nuevo <b>del worker</b>.");
+  // PRs of one project with the same blocker share a row.
+  const waiting = view.rows().filter((row) => row.includes("Espera al #1 Después"));
+  expect(waiting).toHaveLength(1);
+  expect(waiting[0]).toContain("#2");
+  expect(waiting[0]).toContain("#3");
+  expect(view.steps()).toContain("CI · Aprobado, espera turno");
+  expect(view.steps()).toContain("Código · Stitch escribe código");
+  expect(view.text()).toContain("Sin tareas: idle.");
+});
+
+test("Tareas reports a closed queue with its latest reopening time", async () => {
+  const update = { sha: "b".repeat(40), projects: ["app"], drain: Date.now() - 1_200_000 };
+  const closed = await tasksView([taskPR(1, "blocked", approved)], {
+    rollout: { ...update, phase: "draining" },
+  });
+  expect(closed.text()).toContain("Hasta 40 min");
+  expect(closed.text()).toContain("Espera que termine app. Si no puede, vuelve a las 20:00.");
+  expect(closed.text()).toContain("Posponer 1 h");
+  expect(closed.lane("wait")).toContain("40 min como máximo · cola cerrada");
+  const deploying = await tasksView([taskPR(1, "blocked", approved)], {
+    rollout: { ...update, phase: "deploying" },
+  });
+  expect(deploying.lane("wait")).toContain("Al actualizarse cola cerrada");
+  expect(deploying.text()).not.toContain("Posponer 1 h");
+});
+
+test("Tareas reads every page and stops polling when it closes", async () => {
+  const pending = "Pendiente de verificación antes de enviarlo a la rutina de Claude.";
+  const view = await tasksView(
+    Array.from({ length: 60 }, (_, i) => taskPR(i + 1, "eligible", pending)),
+  );
+  expect(view.lane("wait")).toContain("Ver 57 más");
+  // The reviewer's name comes from the worker's reason.
+  expect(view.lane("wait")).toContain("se lo manda a Claude, que tiene hasta 1 h.");
+  expect(view.requests).toHaveLength(3);
+  view.timers.shift()?.();
+  await Bun.sleep(5);
+  expect(view.requests).toHaveLength(6);
+  view.state.open = false;
+  view.timers.shift()?.();
+  await Bun.sleep(5);
+  expect(view.requests).toHaveLength(6);
+  expect(view.timers).toHaveLength(0);
+});
