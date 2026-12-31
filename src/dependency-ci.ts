@@ -6,19 +6,12 @@ import {
   runJobsPath,
   unrelatedWorkflow,
 } from "./ci-config";
-import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
 import { managedJobs, managedWorkflow, trustedWorkflow } from "./managed-ci";
-import {
-  definition,
-  nativeRequest,
-  nativeResult,
-  pushOnly,
-  type WorkflowDefinitionCache,
-} from "./native-ci";
+import { nativeRequest, nativeResult, pushOnly } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
 import { projectProfile } from "./project-profiles";
@@ -42,7 +35,6 @@ type Gate =
     }
   | { state: "failed"; failures: FailedJob[]; thermal?: PCRequest["thermal"] };
 const blocked: Gate = { state: "blocked" };
-const ciReadConcurrency = 8;
 
 // A setup failure still blocks CI, but it isn't a failed project assertion.
 export function installationFailure(gate: Gate) {
@@ -129,25 +121,16 @@ export async function dependencyCI(
     )
       return blocked;
     let matched = false;
-    const missingFlows: string[] = [];
     for (const flow of catalog.workflows) {
       if (custom && latest.has(flow.path) && flow.state && flow.state !== "active") return blocked;
       if (latest.has(flow.path)) matched = true;
-      else if (flow.path !== "dynamic/dependabot/dependabot-updates") missingFlows.push(flow.path);
+      else if (
+        flow.path !== "dynamic/dependabot/dependabot-updates" &&
+        !(await unrelatedWorkflow(api, flow.path, base))
+      )
+        return blocked;
     }
     if (!matched) return blocked;
-    const missingResults = await mapWithConcurrency(missingFlows, ciReadConcurrency, (path) =>
-      Promise.resolve()
-        .then(() => unrelatedWorkflow(api, path, base))
-        .then(
-          (value) => ({ ok: true as const, value }),
-          (error) => ({ ok: false as const, error }),
-        ),
-    );
-    for (const settled of missingResults) {
-      if (!settled.ok) throw settled.error;
-      if (!settled.value) return blocked;
-    }
     if (managed) {
       if (
         !catalog.workflows.some(
@@ -162,123 +145,39 @@ export async function dependencyCI(
       required.set(managedWorkflow, managedJobs);
     }
   }
-  const definitions: WorkflowDefinitionCache = new Map();
   if (custom) {
     const current = runs.workflow_runs.filter((r: any) => latest.get(r.path) === r.id);
-    const pc = await nativeRequest(api, x, current, required, previous, definitions);
+    const pc = await nativeRequest(api, x, current, required, previous);
     if (pc) return { state: "waiting", pc };
   }
-  type ScannedRun = {
-    r: any;
-    shared: boolean;
-    store: boolean;
-    retry: boolean;
-    direct: boolean;
-    completed: boolean;
-  };
-  const scannedRuns: ScannedRun[] = [];
-  const jobRuns: ScannedRun[] = [];
   for (const r of runs.workflow_runs) {
     if (latest.get(r.path) !== r.id) continue;
-    const validRun =
-      matchesRunPR(r, pr, base, head) && Number.isSafeInteger(r.run_attempt) && r.run_attempt >= 1;
-    const shared = managed && r.path === managedWorkflow;
-    const store = Boolean(
-      (shared || projectProfile(repo).releaseRunner) &&
-        required.has(r.path) &&
-        r.head_repository.private === true,
-    );
-    const retry = Boolean(
-      store &&
-        previous?.thermal?.run === r.id &&
-        r.run_attempt === 2 &&
-        r.triggering_actor?.login === GITHUB_OWNER &&
-        r.pull_requests?.length === 1,
-    );
-    const direct = Boolean(
-      shared &&
-        store &&
-        workflow?.direct &&
-        branch.startsWith("stitch/") &&
-        (r.run_attempt === 1 || retry) &&
-        r.pull_requests?.length === 1 &&
-        (r.actor?.login === GITHUB_OWNER ||
-          (r.actor?.login === "google-labs-stitch[bot]" && r.actor.id === 315546542)),
-    );
-    const completed =
-      validRun && r.status === "completed" && ["success", "failure"].includes(r.conclusion);
-    const entry: ScannedRun = { r, shared, store, retry, direct, completed };
-    scannedRuns.push(entry);
-    if (!completed) break;
-    jobRuns.push(entry);
-  }
-  const jobResults = await mapWithConcurrency(jobRuns, ciReadConcurrency, ({ r, store }) =>
-    Promise.resolve()
-      .then(() =>
-        api(
-          store && r.conclusion === "failure"
-            ? attemptJobsPath(r.id, r.run_attempt)
-            : runJobsPath(r.id),
-        ),
-      )
-      .then(
-        (value) => ({ ok: true as const, value }),
-        (error) => ({ ok: false as const, error }),
-      ),
-  );
-  if (custom) {
-    const warmPaths = new Set<string>();
-    for (let i = 0; i < jobRuns.length; i++) {
-      const settled = jobResults[i];
-      if (!settled.ok) continue;
-      const result = settled.value;
-      if (
-        !Array.isArray(result?.jobs) ||
-        !result.total_count ||
-        result.total_count !== result.jobs.length
-      )
-        continue;
-      const { r } = jobRuns[i];
-      const saved = previous?.custom?.find((f) => f.workflow === r.path);
-      if (
-        result.jobs.some((j: any) => j?.labels?.some((v: string) => v.startsWith("stitch-pc-"))) &&
-        r.run_attempt === 1 &&
-        r.actor?.login === GITHUB_OWNER &&
-        r.head_repository?.private === true &&
-        (!saved || saved.run < r.id)
-      )
-        warmPaths.add(r.path);
-      if (
-        repo !== ownRepo &&
-        result.jobs.some(
-          (j: any) =>
-            j?.conclusion === "skipped" &&
-            j.status === "completed" &&
-            j.head_sha === head &&
-            j.run_id === r.id &&
-            j.run_attempt === r.run_attempt &&
-            !required.get(r.path)?.includes(j.name),
-        )
-      )
-        warmPaths.add(r.path);
-    }
-    if (warmPaths.size) {
-      await mapWithConcurrency([...warmPaths], ciReadConcurrency, (wf) =>
-        definition(api, x, wf, definitions).then(
-          () => {},
-          () => {},
-        ),
-      );
-    }
-  }
-  for (let i = 0; i < scannedRuns.length; i++) {
-    const { r, shared, store, retry, direct } = scannedRuns[i];
     if (
       !matchesRunPR(r, pr, base, head) ||
       !Number.isSafeInteger(r.run_attempt) ||
       r.run_attempt < 1
     )
       return blocked;
+    const shared = managed && r.path === managedWorkflow;
+    const store =
+      (shared || projectProfile(repo).releaseRunner) &&
+      required.has(r.path) &&
+      r.head_repository.private === true;
+    const retry =
+      store &&
+      previous?.thermal?.run === r.id &&
+      r.run_attempt === 2 &&
+      r.triggering_actor?.login === GITHUB_OWNER &&
+      r.pull_requests?.length === 1;
+    const direct =
+      shared &&
+      store &&
+      workflow?.direct &&
+      branch.startsWith("stitch/") &&
+      (r.run_attempt === 1 || retry) &&
+      r.pull_requests?.length === 1 &&
+      (r.actor?.login === GITHUB_OWNER ||
+        (r.actor?.login === "google-labs-stitch[bot]" && r.actor.id === 315546542));
     // GitHub can report a pending workflow with a queued, unassigned job.
     if (direct && !retry && (r.status === "queued" || r.status === "pending")) {
       const pending = await api(runJobsPath(r.id));
@@ -316,14 +215,15 @@ export async function dependencyCI(
     }
     if (r.status !== "completed") return blocked;
     if (!["success", "failure"].includes(r.conclusion)) return blocked;
-    const settled = jobResults[i];
-    if (!settled.ok) throw settled.error;
-    const result = settled.value;
+    let result: any;
     if (store && r.conclusion === "failure") {
+      result = await api(attemptJobsPath(r.id, r.run_attempt));
       const pc = result
         ? await unstarted(api, repo, head, r, required.get(r.path), result)
         : undefined;
       if (pc) return { state: "waiting", pc };
+    } else {
+      result = await api(runJobsPath(r.id));
     }
     if (
       !Array.isArray(result?.jobs) ||
@@ -333,8 +233,7 @@ export async function dependencyCI(
       return blocked;
     const names: string[] = [];
     let failed = false;
-    if (custom && !(await nativeResult(api, x, r, result.jobs, previous, definitions)))
-      return blocked;
+    if (custom && !(await nativeResult(api, x, r, result.jobs, previous))) return blocked;
     for (const j of result.jobs) {
       if (
         repo === ownRepo &&
@@ -356,7 +255,7 @@ export async function dependencyCI(
         j.run_id === r.id &&
         j.run_attempt === r.run_attempt &&
         !required.get(r.path)?.includes(j.name) &&
-        (await pushOnly(api, x, r.path, j.name, definitions))
+        (await pushOnly(api, x, r.path, j.name))
       )
         continue;
       if (
