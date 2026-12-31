@@ -11994,17 +11994,17 @@ test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility with
   expect(serialized).not.toContain("cse_secret_session_id");
   expect(serialized).not.toContain("src/secret/path.ts");
 
-  const byId = new Map(panel.listBatches().items.map((b) => [b.id, b]));
-  expect(byId.get("timeout")!.recoveryEligibility).toEqual({ eligible: true, timeout: true });
-  expect(byId.get("eligible-hold")!.recoveryEligibility).toEqual({ eligible: true });
-  expect(byId.get("has-pr-hold")!.recoveryEligibility).toEqual({
+  const byId = new Map<string, any>(snap.currentBatches.map((b: any) => [b.id, b]));
+  expect(byId.get("timeout").recoveryEligibility).toEqual({ eligible: true, timeout: true });
+  expect(byId.get("eligible-hold").recoveryEligibility).toEqual({ eligible: true });
+  expect(byId.get("has-pr-hold").recoveryEligibility).toEqual({
     eligible: false,
     code: "has-pr",
     reason: "El lote ya tiene un PR de integración abierto.",
   });
   for (const id of ["done-batch", "disabled-repo-hold"]) {
     expect(byId.has(id)).toBeTrue();
-    expect(byId.get(id)!.recoveryEligibility).toBeUndefined();
+    expect(byId.get(id).recoveryEligibility).toBeUndefined();
   }
 
   const detailRes = await send("/batch?id=eligible-hold");
