@@ -5,7 +5,7 @@ import { collect, type Job, type Pull, type Queue, type Repo, targets } from "./
 import { quota } from "./quota";
 import { defaultRoutine } from "./review/contract";
 import { githubFeedback } from "./review/github-review";
-import { dispatchClaimed, isTriggerId } from "./review/routine";
+import { dispatch } from "./review/routine";
 
 type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
 
@@ -309,28 +309,11 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
     candidates.push(job);
   }
 
-  const reserveDispatch = q.db.transaction(
-    (
-      job: Job,
-      now: number,
-    ):
-      | { status: "reserved" }
-      | { status: "blocked"; reason: "paused" | "quota" }
-      | { status: "busy" } => {
-      const blockedReason = checkDispatchGate(job.repo, now);
-      if (blockedReason) return { status: "blocked", reason: blockedReason };
-      try {
-        q.claim(job.repo, job.num, job.sha, maxConcurrent);
-      } catch (err) {
-        if (err instanceof Error && err.message === "Busy, draft, stale or already dispatched") {
-          return { status: "busy" };
-        }
-        throw err;
-      }
-      recordDispatch(q.db, job.repo, job.num, job.sha, now);
-      return { status: "reserved" };
-    },
-  );
+  class DispatchBlockedError extends Error {
+    constructor(readonly reason: "paused" | "quota") {
+      super(reason);
+    }
+  }
 
   // 5. Dispatch eligible PRs through a barrier-free worker pool up to maxConcurrent across all repositories.
   await mapWithConcurrency(candidates, maxConcurrent, async (job) => {
@@ -352,22 +335,8 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
       });
       return;
     }
-    if (!isTriggerId(creds.id) || !creds.token) {
-      errors.push({
-        repo: job.repo,
-        num: job.num,
-        message: "Missing routine credentials",
-      });
-      return;
-    }
-    const reservation = reserveDispatch.immediate(job, now);
-    if (reservation.status === "blocked") {
-      skipped.push({ repo: job.repo, num: job.num, sha: job.sha, reason: reservation.reason });
-      return;
-    }
-    if (reservation.status === "busy") return;
     try {
-      const session = await dispatchClaimed(
+      const session = await dispatch(
         q,
         job.repo,
         job.num,
@@ -375,10 +344,25 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
         creds.id,
         creds.token,
         request,
-        () => removeDispatch(q.db, job.repo, job.num, job.sha, now),
+        maxConcurrent,
+        {
+          beforeClaim: () => {
+            const reason = checkDispatchGate(job.repo, now);
+            if (reason) throw new DispatchBlockedError(reason);
+          },
+          afterClaim: () => recordDispatch(q.db, job.repo, job.num, job.sha, now),
+          onRejected: () => removeDispatch(q.db, job.repo, job.num, job.sha, now),
+        },
       );
       dispatched.push({ repo: job.repo, num: job.num, sha: job.sha, session });
     } catch (err) {
+      if (err instanceof DispatchBlockedError) {
+        skipped.push({ repo: job.repo, num: job.num, sha: job.sha, reason: err.reason });
+        return;
+      }
+      if (err instanceof Error && err.message === "Busy, draft, stale or already dispatched") {
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       errors.push({ repo: job.repo, num: job.num, message });
     }

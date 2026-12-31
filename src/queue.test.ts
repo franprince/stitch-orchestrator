@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collect, openDatabase, type Pull, Queue, SQLITE_BUSY_TIMEOUT_MS } from "./queue";
 import { loopBudget } from "./review/loop-budget";
-import { dispatch, fireRoutine } from "./review/routine";
+import * as routine from "./review/routine";
+
+const { dispatch, fireRoutine } = routine;
 
 const repo = "nihongo-renshuu";
 const sha = "a".repeat(40);
@@ -735,4 +737,91 @@ test("a routine 429 honors seconds and HTTP dates, with a five minute fallback s
   } finally {
     clock.mockRestore();
   }
+});
+
+test("routine dispatch encapsulates mandatory reservation and credential validation and sends no requests for unclaimed jobs", async () => {
+  expect(Object.keys(routine).filter((name) => name.startsWith("dispatch"))).toEqual(["dispatch"]);
+
+  const q = new Queue();
+  q.replace(repo, [p]);
+  let calls = 0;
+  const request = Object.assign(
+    async () => {
+      calls++;
+      return Response.json({ claude_code_session_id: "session_unclaimed" });
+    },
+    { preconnect: fetch.preconnect },
+  );
+
+  // Unreserved / non-existent job must fail claim without issuing any HTTP request.
+  await expect(dispatch(q, repo, 999, sha, "trig_test", "mock", request)).rejects.toThrow(
+    "Busy, draft, stale or already dispatched",
+  );
+  expect(calls).toBe(0);
+
+  // Invalid credentials must fail before running reservation hooks or sending requests.
+  let beforeClaimRan = false;
+  let afterClaimRan = false;
+  await expect(
+    dispatch(q, repo, 1, sha, "bad_id", "mock", request, 1, {
+      beforeClaim: () => {
+        beforeClaimRan = true;
+      },
+      afterClaim: () => {
+        afterClaimRan = true;
+      },
+    }),
+  ).rejects.toThrow("Missing routine credentials");
+  expect(calls).toBe(0);
+  expect(beforeClaimRan).toBe(false);
+  expect(afterClaimRan).toBe(false);
+  expect(q.list()[0].state).toBe("queued");
+
+  // Aborted beforeClaim gate blocks claim and sends no requests.
+  await expect(
+    dispatch(q, repo, 1, sha, "trig_test", "mock", request, 1, {
+      beforeClaim: () => {
+        throw Error("blocked-by-gate");
+      },
+      afterClaim: () => {
+        afterClaimRan = true;
+      },
+    }),
+  ).rejects.toThrow("blocked-by-gate");
+  expect(calls).toBe(0);
+  expect(afterClaimRan).toBe(false);
+  expect(q.list()[0].state).toBe("queued");
+
+  // Failing afterClaim rolls back the claim atomically and sends no requests.
+  await expect(
+    dispatch(q, repo, 1, sha, "trig_test", "mock", request, 1, {
+      afterClaim: () => {
+        throw Error("record-failed");
+      },
+    }),
+  ).rejects.toThrow("record-failed");
+  expect(calls).toBe(0);
+  expect(q.list()[0].state).toBe("queued");
+
+  // Rejected routine response runs onRejected atomically with returning the job to queued.
+  let rejectedHookRan = false;
+  const rejectedRequest = Object.assign(async () => new Response("{}", { status: 429 }), {
+    preconnect: fetch.preconnect,
+  });
+  await expect(
+    dispatch(q, repo, 1, sha, "trig_test", "mock", rejectedRequest, 1, {
+      onRejected: () => {
+        rejectedHookRan = true;
+      },
+    }),
+  ).rejects.toThrow("Routine HTTP 429");
+  expect(rejectedHookRan).toBe(true);
+  expect(q.list()[0].state).toBe("queued");
+
+  // Already-claimed job (concurrency cap reached) must not send any request.
+  q.claim(repo, 1, sha, 1);
+  await expect(dispatch(q, repo, 1, sha, "trig_test", "mock", request, 1)).rejects.toThrow(
+    "Busy, draft, stale or already dispatched",
+  );
+  expect(calls).toBe(0);
 });
