@@ -27968,9 +27968,9 @@ test("configuration modal syncs #detail-title across tabs, shows affected count 
   tabButton("status").click();
   expect(detailTitle.textContent).toBe("Estado del servicio");
   tabButton("limits").click();
-  expect(detailTitle.textContent).toBe("Estado del servicio");
+  expect(detailTitle.textContent).toBe("Configuración");
   tabButton("pause").click();
-  expect(detailTitle.textContent).toBe("Estado del servicio");
+  expect(detailTitle.textContent).toBe("Configuración");
   tabButton("projects").click();
   expect(detailTitle.textContent).toBe("Configuración");
 

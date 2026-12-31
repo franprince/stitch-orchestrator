@@ -478,3 +478,32 @@ test("Tareas reads every page and stops polling when it closes", async () => {
   expect(view.requests).toHaveLength(6);
   expect(view.timers).toHaveLength(0);
 });
+
+test("settings modal CSS top-aligns settings-grid fields and adds subtle scroll cues", () => {
+  const css = uiText("panel.css");
+  expect(css).toMatch(/\.settings-grid\s*\{[^}]*align-items:\s*start;/s);
+  expect(css).toMatch(/\.settings-grid\s+\.setting\s*\{[^}]*align-content:\s*start;/s);
+  expect(css).toMatch(
+    /\.dialog-body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--border\)\s+transparent;/s,
+  );
+  expect(css).toMatch(
+    /\.service-panel:not\(\[hidden\]\)\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--border\)\s+transparent;/s,
+  );
+  expect(css).toMatch(
+    /\.dialog-body:not\(:has\(\.resolution-panel\s+\.dialog-actions\)\)::after,\s*\.service-panel:not\(\[hidden\]\):not\(:has\(\.review-controls\)\)::after\s*\{[^}]*position:\s*sticky;[^}]*pointer-events:\s*none;/s,
+  );
+  expect(css).toMatch(
+    /@media\s*\(max-height:\s*560px\)\s*\{[\s\S]*dialog\s+\.dialog-body:not\(:has\(\.resolution-panel\s+\.dialog-actions\)\)::after,\s*dialog\s+\.service-panel:not\(\[hidden\]\):not\(:has\(\.review-controls\)\)::after\s*\{\s*display:\s*none;\s*\}/,
+  );
+});
+
+test("service modal titleForTab keeps Configuración on projects, limits, and pause tabs", () => {
+  const js = uiText("panel.js");
+  const match = js.match(/const titleForTab = \(id\) => ([^;]+);/);
+  expect(match).not.toBeNull();
+  const titleForTab = new Function("id", `return (${match?.[1]});`) as (id: string) => string;
+  expect(titleForTab("status")).toBe("Estado del servicio");
+  expect(titleForTab("projects")).toBe("Configuración");
+  expect(titleForTab("limits")).toBe("Configuración");
+  expect(titleForTab("pause")).toBe("Configuración");
+});

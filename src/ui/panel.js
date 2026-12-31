@@ -6009,7 +6009,7 @@ function healthDetail(options = {}) {
   const buttons = [];
   const panels = new Map();
   let currentTab;
-  const titleForTab = (id) => (id === "projects" ? "Configuración" : "Estado del servicio");
+  const titleForTab = (id) => (id === "status" ? "Estado del servicio" : "Configuración");
   const selectTab = (id, moveFocus = false, confirmed = false) => {
     if (currentTab === "projects" && id !== currentTab && !confirmed)
       return projectPanel.beforeTab(() => selectTab(id, true, true));
