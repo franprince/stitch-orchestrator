@@ -416,6 +416,11 @@ test("Claude routine reviews a Loop PR with zero API credit and requires its exa
   await s.loops.tick();
   expect(s.events).toEqual(["https://api.anthropic.com/v1/claude_code/routines/trig_scoped/fire"]);
   const body = s.body();
+  expect(new LoopEffects(s.db).recentReviews(repo)[0]).toMatchObject({
+    sha: head,
+    base,
+    pending: 1,
+  });
   expect(body).toMatchObject({
     mode: "loop-review",
     purpose: "review",
@@ -443,6 +448,30 @@ test("Claude routine reviews a Loop PR with zero API credit and requires its exa
   expect(s.pr.merged).toBeTrue();
   expect(s.events).toHaveLength(2);
   expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("Claude restores a missing review base only on exact replay, including a saved vote", async () => {
+  const s = reviewFixture();
+  const effects = new LoopEffects(s.db);
+  const read = () => effects.recentReviews(repo, true)[0];
+  const legacy = () =>
+    s.db.run(
+      "UPDATE loop_effects SET result=json_remove(result,'$.base') WHERE kind='routine-review'",
+    );
+  await s.loops.tick();
+  legacy();
+  s.sign("verified", "e".repeat(40));
+  await s.boot().tick();
+  expect(read().base).toBeNull();
+  s.sign("verified");
+  s.control.ci = true;
+  await s.boot().tick();
+  expect(read()).toMatchObject({ sha: head, base, approved: 1 });
+  legacy();
+  await s.boot().tick();
+  expect(read()).toMatchObject({ sha: head, base, approved: 1 });
+  expect(s.events).toHaveLength(1);
+  expect(s.pr.merged).toBeFalse();
 });
 
 test("a queued review cannot consume every single credit as the rolling window frees it", async () => {
@@ -8447,6 +8476,28 @@ function selectionRotation(project = "bookmark-save", size = 4) {
   };
   return { ...fixture, row, retain, visited, greenDuringTurn };
 }
+
+test("Claude approvals rank the same way for individual turns and compatible batches", async () => {
+  for (const [role, project, expected] of [
+    ["maintainer", ownRepo, [16]],
+    ["projects", "bookmark-save", [16, 17]],
+  ] as const) {
+    const { s, row, tick, insert, retain, visited } = selectionRotation(project);
+    bindRole(s.db, role, [project]);
+    for (const n of [14, 15, 16, 17])
+      insert(n, "approve", row(n).sha, {
+        provider: undefined,
+        purpose: undefined,
+        claim: undefined,
+        session: "cse_verified",
+        id: "id-" + n,
+        base: n === 14 ? undefined : n === 15 ? "d".repeat(40) : base,
+      });
+    retain();
+    await tick(expected.length);
+    expect(visited).toEqual([...expected]);
+  }
+});
 
 test("a ready selection uses compatible peers at the same stage without collecting new work", async () => {
   for (const expected of [[16], [16, 17]]) {
