@@ -1067,30 +1067,44 @@ test("Tareas keeps the failed source timestamp when the other source keeps succe
 test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and omits it for x-stitch-snapshot: 2", async () => {
   const worker = new Worker(new Queue());
   const now = Date.now();
+  for (let i = 1; i <= 8; i++) {
+    worker.save(
+      {
+        repo: i % 2 === 1 ? "alpha" : "beta",
+        id: `compat-done-${i}`,
+        attempt: 1,
+        base_sha: "c".repeat(40),
+        started: now - (11 - i) * 10_000,
+        state: "done",
+        pr: 20 + i,
+        items: [{ pr: i, head_sha: "d".repeat(40), paths: [`src/b${i}.ts`] }],
+      },
+      "done",
+    );
+  }
   worker.save(
     {
       repo: "alpha",
-      id: "compat-active",
+      id: "compat-active-1",
       attempt: 1,
       base_sha: "a".repeat(40),
-      started: now - 10_000,
-      state: "merging",
-      items: [{ pr: 1, head_sha: "b".repeat(40), paths: ["src/a.ts"] }],
+      started: now - 20_000,
+      state: "checking",
+      items: [{ pr: 11, head_sha: "b".repeat(40), paths: ["src/a1.ts"] }],
     },
-    "merging",
+    "checking",
   );
   worker.save(
     {
       repo: "beta",
-      id: "compat-done",
+      id: "compat-active-2",
       attempt: 1,
-      base_sha: "c".repeat(40),
-      started: now - 20_000,
-      state: "done",
-      pr: 20,
-      items: [{ pr: 2, head_sha: "d".repeat(40), paths: ["src/b.ts"] }],
+      base_sha: "a".repeat(40),
+      started: now - 10_000,
+      state: "merging",
+      items: [{ pr: 12, head_sha: "b".repeat(40), paths: ["src/a2.ts"] }],
     },
-    "done",
+    "merging",
   );
   const panel = new Dashboard(
     worker,
@@ -1103,45 +1117,52 @@ test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and
 
   const spy = spyOn(dashboardQuery, "queryBatches");
   try {
-    // 1. Legacy stitch-ui / open browser tab request (no x-stitch-snapshot header)
-    const legacyRes = await panel.handle(
-      new Request(origin + "/dashboard/data", {
-        headers: { cookie, accept: "application/json" },
-      }),
-    );
-    expect(legacyRes.status).toBe(200);
-    expect(spy).toHaveBeenCalledTimes(1);
-    const legacyEtag = legacyRes.headers.get("etag");
-    expect(legacyEtag).toBeTruthy();
-    const legacyData = (await legacyRes.json()) as Record<string, unknown>;
-    expect(Array.isArray(legacyData.currentBatches)).toBeTrue();
-    expect((legacyData.currentBatches as Array<{ id: string }>).map((b) => b.id)).toEqual([
-      "compat-active",
-      "compat-done",
-    ]);
-    expect(legacyData.currentBatchesTotal).toBe(2);
-
-    // 2. Updated stitch-ui / panel.js request (x-stitch-snapshot: 2) omits currentBatches
-    //    and must not receive a cross-version 304 when sending the legacy ETag.
+    // 1. Updated stitch-ui / panel.js request (x-stitch-snapshot: 2) runs only the single
+    //    overview query and omits currentBatches.
     const v2Res = await panel.handle(
       new Request(origin + "/dashboard/data", {
         headers: {
           cookie,
           accept: "application/json",
           "x-stitch-snapshot": "2",
-          "if-none-match": legacyEtag!,
         },
       }),
     );
     expect(v2Res.status).toBe(200);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]?.[2]?.toString()).toBe("latest=1&map=overview");
     const v2Etag = v2Res.headers.get("etag");
     expect(v2Etag).toBeTruthy();
-    expect(v2Etag).not.toBe(legacyEtag);
     const v2Data = (await v2Res.json()) as Record<string, unknown>;
     expect("currentBatches" in v2Data).toBeFalse();
     expect("currentBatchesTotal" in v2Data).toBeFalse();
 
-    // 3. Matching v2 ETag returns 304 Not Modified.
+    // 2. Legacy stitch-ui / open browser tab request (no x-stitch-snapshot header) preserves
+    //    the original latest=1 query: first page of 6 batches and total of 10 (2 active + 8 done),
+    //    and must not receive a cross-version 304 when sending the v2 ETag.
+    const legacyRes = await panel.handle(
+      new Request(origin + "/dashboard/data", {
+        headers: { cookie, accept: "application/json", "if-none-match": v2Etag! },
+      }),
+    );
+    expect(legacyRes.status).toBe(200);
+    const legacyEtag = legacyRes.headers.get("etag");
+    expect(legacyEtag).toBeTruthy();
+    expect(legacyEtag).not.toBe(v2Etag);
+    const legacyData = (await legacyRes.json()) as Record<string, unknown>;
+    expect(Array.isArray(legacyData.currentBatches)).toBeTrue();
+    expect(legacyData.currentBatches as Array<{ id: string }>).toHaveLength(6);
+    expect((legacyData.currentBatches as Array<{ id: string }>).map((b) => b.id)).toEqual([
+      "compat-active-2",
+      "compat-active-1",
+      "compat-done-8",
+      "compat-done-7",
+      "compat-done-6",
+      "compat-done-5",
+    ]);
+    expect(legacyData.currentBatchesTotal).toBe(10);
+
+    // 3. Matching v2 ETag returns 304 Not Modified, and sending legacy ETag with v2 header returns 200.
     const v2NotModified = await panel.handle(
       new Request(origin + "/dashboard/data", {
         headers: {
@@ -1153,6 +1174,18 @@ test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and
       }),
     );
     expect(v2NotModified.status).toBe(304);
+
+    const v2WithLegacyEtag = await panel.handle(
+      new Request(origin + "/dashboard/data", {
+        headers: {
+          cookie,
+          accept: "application/json",
+          "x-stitch-snapshot": "2",
+          "if-none-match": legacyEtag!,
+        },
+      }),
+    );
+    expect(v2WithLegacyEtag.status).toBe(200);
 
     // 4. Updated dashboardUI works against both legacy worker snapshots (with currentBatches)
     //    and v2 worker snapshots (without currentBatches).

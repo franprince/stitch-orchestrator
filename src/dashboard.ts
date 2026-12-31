@@ -1763,13 +1763,20 @@ export class Dashboard {
         return conditionalJson(etag, () => {
           const snap = this.snapshot(session.csrf, state);
           if (compact) return snap;
-          // Retain currentBatches on legacy /dashboard/data requests so pre-migration
-          // stitch-ui images and open browser tabs keep working during worker-first rollouts.
-          const compatBatches = [...snap.projectMap.items, ...snap.batchResults.items];
+          // Retain the original latest=1 currentBatches query on legacy /dashboard/data requests
+          // so pre-migration stitch-ui images and open browser tabs keep working during worker-first rollouts.
+          const { rows, batches, stopped, byPR, latest } = this.loadState(state.version);
+          const currentBatches = queryBatches(
+            batches,
+            rows,
+            new URLSearchParams({ latest: "1" }),
+            stopped,
+            { byPR, latest },
+          );
           return {
             ...snap,
-            currentBatches: compatBatches,
-            currentBatchesTotal: Math.max(snap.batchResults.total, compatBatches.length),
+            currentBatches: currentBatches.items,
+            currentBatchesTotal: currentBatches.total,
           };
         });
       }
