@@ -519,13 +519,16 @@ export class ProjectBatch {
   private get missingReviews() {
     return this.state.turn?.some((m) => !this.reviewed(m));
   }
+  private canStartIndividual(m: Member) {
+    return !this.state.waiting || this.inTurn(m.pr);
+  }
   get readyToSelect() {
     if (this.integrating || this.missingReviews) return false;
     const chosen = this.candidates(() => true);
     if (chosen.length > 1) return true;
     if (this.state.separate?.length) return false;
     if (chosen.length) return this.collected(chosen[0]);
-    return this.individualChecks.some((m) => !this.state.waiting || this.inTurn(m.pr));
+    return this.individualChecks.some((m) => this.canStartIndividual(m));
   }
   reviewed(selected: Member) {
     return (
@@ -645,8 +648,10 @@ export class ProjectBatch {
       )
         delete state.waiting;
       if (!chosen.length) {
-        const individual = this.individualChecks.find(valid);
-        if (individual && (!state.waiting || this.inTurn(individual.pr))) {
+        const individual = this.individualChecks.find(
+          (m) => valid(m) && this.canStartIndividual(m),
+        );
+        if (individual) {
           state.separate = [individual];
           state.since = this.now;
           this.lockTurn([individual]);

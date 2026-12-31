@@ -217,3 +217,7 @@ The first three scheduling regressions failed on `e19e4a52`. All four new regres
 - [x] Run the local checks against the updated planner and review its diff against develop.
 
 The five reported regressions reproduced on `1c390710`. Also checked that a saved deadline does not block individual CI. Strict Biome, TypeScript, 1,823 Bun tests and 177 PC CI tests passed locally with simulated external services. No deployment.
+
+- [x] Verify identical priority and individual turns on both workers, plus passive rotation when a remote result is absent.
+
+The missing-result regression failed on `7a142076`. Local verification passed with strict Biome, TypeScript, 1,825 Bun tests and 177 PC CI tests. Split-worker tests use separate in-memory databases. No deployment.

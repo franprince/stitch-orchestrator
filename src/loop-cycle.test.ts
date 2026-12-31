@@ -38,6 +38,7 @@ import { claimCodex, completeCodex } from "./review/workstation";
 import { fromGitHub } from "./review-patch";
 import { stitchBackoffUntil } from "./stitch";
 import { type Batch, Worker } from "./worker";
+import { bindRole } from "./worker-role";
 
 const repo = "sample-app",
   base = "b".repeat(40),
@@ -8379,9 +8380,14 @@ test("PR435 one direct review slot allows the oldest compatible PR to advance", 
   }
 });
 
-test("next turn prefers both checks, then green CI, then approval before ordinary rotation", async () => {
-  for (const project of [ownRepo, "spoty-stats", "new-import"]) {
-    const { rows, insert, tick } = bookmarkCodexRotation(project);
+test("all worker roles prioritize CI plus approval, CI alone, then approval and age", async () => {
+  for (const [role, project] of [
+    ["maintainer", ownRepo],
+    ["projects", "spoty-stats"],
+    ["combined", "new-import"],
+  ] as const) {
+    const { s, rows, insert, tick } = bookmarkCodexRotation(project);
+    bindRole(s.db, role, [project]);
     for (const row of rows) {
       row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
       row.developOid = base;
@@ -8418,8 +8424,8 @@ test("only current evidence raises a PR above other approvals", async () => {
   expect(await tick()).toEqual([15, 17, 8, 9]);
 });
 
-function selectionRotation() {
-  const fixture = bookmarkCodexRotation("bookmark-save", 4, (n) => "src/" + n + ".ts");
+function selectionRotation(project = "bookmark-save", size = 4) {
+  const fixture = bookmarkCodexRotation(project, size, (n) => "src/" + n + ".ts");
   for (const row of fixture.rows) {
     row.createdAt = "2026-12-15T00:00:00Z";
     row.developOid = base;
@@ -8598,4 +8604,49 @@ test("a preserved collection cannot block individual CI for the selected PR", as
   const state = batchState(s.db, project, "w");
   expect(state?.separate?.[0]?.pr).toBe(16);
   expect(state?.waiting).toEqual(original);
+});
+
+test("green PRs waiting for remote review results rotate after the ref check", async () => {
+  const { rows, insert, tick, review } = bookmarkCodexRotation();
+  const checked: number[] = [];
+  review.reviews.ready = async (row) => {
+    checked.push(row.num);
+    return false;
+  };
+  for (const row of rows) {
+    row.createdAt = "2026-12-15T00:00:00Z";
+    if (row.num < 14) continue;
+    row.ciHead = head;
+    insert(row.num, undefined, head, {
+      provider: "claude",
+      claim: undefined,
+      id: "job-" + row.num,
+    });
+  }
+  expect(await tick()).toEqual([]);
+  expect(checked).toEqual([14, 15, 16, 17]);
+  expect(await tick()).toEqual([8, 9, 10, 11]);
+});
+
+test("both split workers keep the same individual turn when another PR turns green", async () => {
+  for (const [role, project] of [
+    ["maintainer", ownRepo],
+    ["projects", "spoty-stats"],
+  ] as const) {
+    const { s, row, tick, insert, retain, visited } = selectionRotation(project, 1);
+    bindRole(s.db, role, [project]);
+    insert(16, "approve", row(16).sha);
+    insert(17, "approve", row(17).sha);
+    retain();
+    await tick(1);
+    expect(visited, role).toEqual([16]);
+    row(8).ciHead = row(8).sha;
+    visited.length = 0;
+    await tick(1);
+    expect(visited, role).toEqual([16]);
+    expect(
+      batchState(s.db, project, "w")?.turn?.map((m) => m.pr),
+      role,
+    ).toEqual([16]);
+  }
 });

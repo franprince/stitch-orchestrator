@@ -103,6 +103,7 @@ const goalError = "No se pudo confirmar el estado del objetivo. Se volverá a co
 const GOAL_CONCURRENCY = 4;
 const admissionLifetime = 15 * 60_000;
 const progressRank = 1.9;
+const stages = { ordinary: 0, approved: 1, green: 2, both: 3 } as const;
 type ProgressVisit = {
   receipt?: string;
   expired: boolean;
@@ -260,6 +261,19 @@ export class LoopCycle {
   }
   private deleteApproved(key: string) {
     this.approvals.clear.run(key);
+  }
+  private recordInspection(visit: string, visitProgress?: ProgressVisit) {
+    const last = this.inspectedProgress.get(visit);
+    if (visitProgress) {
+      // Renewing an offer or observing other progress cannot reset a
+      // lease reason already handled on this revision and develop tip.
+      if (last && (!visitProgress.tip || visitProgress.tip === last.tip)) {
+        visitProgress.expired ||= last.expired;
+        visitProgress.superseded ||= last.superseded;
+        visitProgress.tip ??= last.tip;
+      }
+      this.inspectedProgress.set(visit, visitProgress);
+    } else if (last && !last.expired && !last.superseded) this.inspectedProgress.delete(visit);
   }
   private admittedBase(board: Board, repo: string, num: number, sha: string) {
     const value = this.getApproved(repo + "/" + num + "/" + sha);
@@ -527,7 +541,8 @@ export class LoopCycle {
     // confirmations. A source check never replaces the batch's own CI.
     const stage = (t: LoopTask) => {
       const visit = progress.get(t.id);
-      return (visit?.green ? 2 : 0) + (visit?.approved ? 1 : 0);
+      if (visit?.green) return visit.approved ? stages.both : stages.green;
+      return visit?.approved ? stages.approved : stages.ordinary;
     };
     // Leave room for pending results and repairs on pre-sync snapshots.
     let undatedApprovals = 0;
@@ -1189,6 +1204,8 @@ export class LoopCycle {
           }
           if (!eligible()) return;
           if (!hasRef) {
+            // This passive check consumed an inspection even without a result.
+            this.recordInspection(visit, progress.get(t.id));
             waiting(t, waitingForResult);
             continue;
           }
@@ -1222,7 +1239,7 @@ export class LoopCycle {
           }
           const collect =
             batch &&
-            !stage(t) &&
+            stage(t) === stages.ordinary &&
             !prior.has(row.num) &&
             !isRequested(row) &&
             !this.effects.resumableReview(repo, row.num, row.sha);
@@ -1307,17 +1324,7 @@ export class LoopCycle {
           waiting(t, group!.waitingReason());
           continue;
         }
-        const last = this.inspectedProgress.get(visit);
-        if (visitProgress) {
-          // Renewing an offer or observing other progress cannot reset a
-          // lease reason already handled on this revision and develop tip.
-          if (last && (!visitProgress.tip || visitProgress.tip === last.tip)) {
-            visitProgress.expired ||= last.expired;
-            visitProgress.superseded ||= last.superseded;
-            visitProgress.tip ??= last.tip;
-          }
-          this.inspectedProgress.set(visit, visitProgress);
-        } else if (last && !last.expired && !last.superseded) this.inspectedProgress.delete(visit);
+        this.recordInspection(visit, visitProgress);
         // Waiting for quota keeps a turn already taken. Only a recorded
         // offer can take a new one.
         const offered =

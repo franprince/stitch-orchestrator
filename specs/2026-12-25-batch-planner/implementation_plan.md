@@ -129,3 +129,5 @@ Use the existing GitHub rollup, review receipts and Loop admission for the curre
 ## Priority follow-up for #436
 
 Keep the pending collection in ProjectBatch across unrelated inspections. In LoopCycle separate observed progress, verified review receipts and PC offer expiry. Apply the same evidence checks before grouping older snapshots. Exercise criteria 17, 20, 29 and 32 with simulated polls, including a renewal and a CI transition outside the inspection budget. Share the approval predicate between scheduling and the dashboard.
+
+Bind the same priority test to the projects, maintainer and combined roles. Exercise the same fixed individual turn on both split workers. Record a passive remote result check just like other inspections, then verify that the next cycle reaches the remaining PRs.
