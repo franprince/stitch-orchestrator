@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { checkRun, rollup } from "./fixtures/ci-rollup";
+import { checkRun, commitsWithRollup, rollup } from "./fixtures/ci-rollup";
 import { registeredProject } from "./fixtures/project";
 import { Metrics, summarize } from "./metrics";
 import type { Repo } from "./queue";
@@ -2316,7 +2316,7 @@ test("a successful rollup needs actual CI, including every configured job", () =
     summarize(
       {
         ...pr,
-        commits: { totalCount: 1, nodes: [{ commit: { oid: pr.headRefOid, statusCheckRollup } }] },
+        commits: commitsWithRollup(pr.headRefOid, statusCheckRollup),
       },
       project,
     ).ciPassedHead;
@@ -2377,10 +2377,7 @@ test("full inventory honors managed and explicitly configured jobs together", as
       const p = makePR(20 + i);
       return {
         ...p,
-        commits: {
-          totalCount: 1,
-          nodes: [{ commit: { oid: p.headRefOid, statusCheckRollup: rollup("SUCCESS", jobs) } }],
-        },
+        commits: commitsWithRollup(p.headRefOid, rollup("SUCCESS", jobs)),
       };
     },
   );
@@ -2408,7 +2405,7 @@ test("a green rollup only hints at readiness on the exact latest head", () => {
     const row = summarize(
       {
         ...pr,
-        commits: { totalCount: 1, nodes: [{ commit: { oid, statusCheckRollup: rollup(state) } }] },
+        commits: commitsWithRollup(oid, rollup(state)),
       },
       repo,
     );
@@ -2420,7 +2417,7 @@ test("a green rollup only hints at readiness on the exact latest head", () => {
 });
 
 test("a denied optional CI rollup retries the same page without partial data, only in that project", async () => {
-  const metrics = new Metrics(new Database(":memory:"));
+  const metrics = new Metrics(new Database(":memory:"), {});
   const calls: unknown[] = [];
   const denied = {
     type: "FORBIDDEN",
@@ -2465,7 +2462,7 @@ test("a denied optional CI rollup retries the same page without partial data, on
     ["state"],
     ["contexts", "nodes", 0, "checkSuite", "workflowRun", "file", "path"],
   ]) {
-    const fallback = new Metrics(new Database(":memory:"));
+    const fallback = new Metrics(new Database(":memory:"), {});
     const queries: boolean[] = [];
     await fallback.sync(repo, (async (_url: unknown, init: RequestInit) => {
       const hint = JSON.parse(String(init.body)).query.includes("statusCheckRollup");
@@ -2490,7 +2487,7 @@ test("a denied optional CI rollup retries the same page without partial data, on
     [{ type: "FORBIDDEN", path: ["repository", "statusCheckRollup"] }],
     [denied],
   ]) {
-    const other = new Metrics(new Database(":memory:"));
+    const other = new Metrics(new Database(":memory:"), {});
     let tries = 0;
     await expect(
       other.sync(repo, (async () => {
@@ -2598,10 +2595,7 @@ test("lightweight open-PR scan refreshes CI rollup signal from SUCCESS to FAILUR
       baseRefOid: "base-dev-21",
       mergeable: "MERGEABLE",
     }),
-    commits: {
-      totalCount: 1,
-      nodes: [{ commit: { oid: headSha, statusCheckRollup: rollup(state) } }],
-    },
+    commits: commitsWithRollup(headSha, rollup(state)),
   });
 
   // Initial sync caches PR #21 with a green CI rollup (ciPassedHead = headSha).

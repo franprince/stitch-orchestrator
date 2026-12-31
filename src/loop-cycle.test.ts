@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { inspectSource } from "./candidate";
 import { sensitivePatch } from "./eligibility";
-import { checkRun, rollup } from "./fixtures/ci-rollup";
+import { checkRun, commitsWithRollup, rollup } from "./fixtures/ci-rollup";
 import { registeredProject } from "./fixtures/project";
 import { type API, GitHubError, selectionAPI } from "./github";
 import {
@@ -21,7 +21,7 @@ import { type CycleConfig, LoopCycle } from "./loop-cycle";
 import { LoopReview } from "./loop-review";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
-import { Metrics, summarize } from "./metrics";
+import { Metrics } from "./metrics";
 import { prBlocks, savePRBlock } from "./pr-blocks";
 import { ProjectBatch } from "./project-batch";
 import { batchState } from "./project-evidence";
@@ -8492,33 +8492,41 @@ test("skipped checks cannot displace approved work on either worker", async () =
       const candidate = row(16);
       const nodes =
         role === "projects"
-          ? [checkRun("verify", conclusion, "deployment-persistence.yml")]
+          ? [
+              checkRun("verify", conclusion, "deployment-persistence.yml"),
+              checkRun("Stitch verify", "SUCCESS", "stitch-ci.yml"),
+            ]
           : [
               checkRun("Verify", conclusion),
               checkRun("Build and smoke test container", "SUCCESS", "container-release.yml"),
             ];
-      const statusCheckRollup = rollup("SUCCESS", nodes);
-      candidate.ciPassedHead = summarize(
-        {
-          number: 16,
-          headRefOid: candidate.sha,
-          baseRefOid: base,
-          baseRefName: "develop",
-          headRefName: "stitch/task-16",
-          state: "OPEN",
-          title: "Change",
-          additions: 1,
-          deletions: 0,
-          files: { totalCount: 1, nodes: [{ path: "src/16.ts", changeType: "MODIFIED" }] },
-          labels: { nodes: [] },
-          reviews: { totalCount: 0, nodes: [] },
-          commits: {
-            totalCount: 1,
-            nodes: [{ commit: { oid: candidate.sha, statusCheckRollup } }],
+      const metrics = new Metrics(s.db, {});
+      const pull = {
+        updatedAt: "2026-12-15T00:00:00Z",
+        isDraft: false,
+        isCrossRepository: false,
+        number: 16,
+        headRefOid: candidate.sha,
+        baseRefOid: base,
+        baseRefName: "develop",
+        headRefName: "stitch/task-16",
+        state: "OPEN",
+        title: "Change",
+        additions: 1,
+        deletions: 0,
+        files: { totalCount: 1, nodes: [{ path: "src/16.ts", changeType: "MODIFIED" }] },
+        labels: { nodes: [] },
+        reviews: { totalCount: 0, nodes: [] },
+        commits: commitsWithRollup(candidate.sha, rollup("SUCCESS", nodes)),
+      };
+      await metrics.sync(project, (async () =>
+        Response.json({
+          data: {
+            repository: { pullRequests: { nodes: [pull], pageInfo: { hasNextPage: false } } },
           },
-        },
-        project,
-      ).ciPassedHead;
+        })) as unknown as typeof fetch);
+      candidate.ciPassedHead = metrics.pullRows(project, 16)[0].ciPassedHead;
+      expect(candidate.ciPassedHead).toBe(conclusion === "SUCCESS" ? candidate.sha : undefined);
       retain();
       await tick(1);
       expect(visited).toEqual([conclusion === "SUCCESS" ? 16 : 8]);

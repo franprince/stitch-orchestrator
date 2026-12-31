@@ -13,3 +13,7 @@ export function checkRun(name = "Verify", conclusion = "SUCCESS", file = "ci.yml
 export function rollup(state = "SUCCESS", nodes: unknown[] = [checkRun()]) {
   return { state, contexts: { totalCount: nodes.length, nodes } };
 }
+
+export function commitsWithRollup(oid: string, statusCheckRollup: unknown) {
+  return { totalCount: 1, nodes: [{ commit: { oid, statusCheckRollup } }] };
+}
