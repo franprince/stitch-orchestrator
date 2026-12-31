@@ -3551,3 +3551,270 @@ test("PR435 restoring Loop must still collect the dispatched Dependabot opinion"
   expect(f.prompts).toHaveLength(1);
   expect(f.writes).toEqual([["pulls/12/merge", "PUT", { sha: head, merge_method: "merge" }]]);
 });
+
+test("dependencyCI batches missing workflow checks, completed run job fetches, and cached pushOnly definitions concurrently", async () => {
+  const repo = "parallel-ci-app";
+  const ownerRepo = fullName(repo);
+  const branch = "dependabot/bun/parallel";
+  const x = { repo, pr: 21, base, head, branch };
+  const releaseYaml =
+    "name: Release\non:\n  push:\n    branches: [develop]\njobs:\n  rel:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+  const prYaml = [
+    "name: Checks",
+    "on:",
+    "  pull_request:",
+    "    types: [opened, synchronize, labeled]",
+    "jobs:",
+    "  test:",
+    "    name: Test",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - run: echo test",
+    "  publish_a:",
+    "    name: Publish A",
+    "    if: github.event_name == 'push'",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - run: echo a",
+    "  publish_b:",
+    "    name: Publish B",
+    "    if: github.event_name == 'push'",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - run: echo b",
+    "",
+  ].join("\n");
+  const encodeFile = (text: string, sha = other) => ({
+    type: "file",
+    encoding: "base64",
+    sha,
+    content: Buffer.from(text).toString("base64"),
+  });
+  const missingBarrier = createBarrier(3, "dependencyCI missing workflow checks");
+  const jobsBarrier = createBarrier(2, "dependencyCI completed run job fetches");
+  const defBarrier = createBarrier(4, "dependencyCI base/head workflow definitions");
+  const defFetches = new Map<string, number>();
+
+  const makeRun = (id: number, path: string) => ({
+    id,
+    run_attempt: 1,
+    path,
+    event: "pull_request",
+    head_sha: head,
+    head_branch: branch,
+    head_repository: { full_name: ownerRepo, private: true },
+    actor: { login: "franprince" },
+    status: "completed",
+    conclusion: "success",
+    pull_requests: [{ number: x.pr, base: { ref: "develop", sha: base }, head: { sha: head } }],
+  });
+
+  const api: API = async (path) => {
+    if (path.startsWith("actions/runs?")) {
+      return {
+        total_count: 2,
+        workflow_runs: [
+          makeRun(501, ".github/workflows/ci-a.yml"),
+          makeRun(502, ".github/workflows/ci-b.yml"),
+        ],
+      };
+    }
+    if (path === "actions/workflows?per_page=100") {
+      return {
+        total_count: 5,
+        workflows: [
+          { path: ".github/workflows/ci-a.yml", state: "active" },
+          { path: ".github/workflows/ci-b.yml", state: "active" },
+          { path: ".github/workflows/release-1.yml", state: "active" },
+          { path: ".github/workflows/release-2.yml", state: "active" },
+          { path: ".github/workflows/release-3.yml", state: "active" },
+        ],
+      };
+    }
+    if (path.startsWith("contents/.github/workflows/release-")) {
+      await missingBarrier();
+      return encodeFile(releaseYaml);
+    }
+    if (
+      path === "actions/runs/501/jobs?per_page=100" ||
+      path === "actions/runs/502/jobs?per_page=100"
+    ) {
+      await jobsBarrier();
+      const runId = path.includes("/501/") ? 501 : 502;
+      return {
+        total_count: 3,
+        jobs: [
+          {
+            id: runId * 10 + 1,
+            name: "Test",
+            run_id: runId,
+            run_attempt: 1,
+            head_sha: head,
+            status: "completed",
+            conclusion: "success",
+            runner_id: 1,
+            runner_name: "hosted",
+            steps: [{ name: "Test", conclusion: "success" }],
+            labels: ["ubuntu-latest"],
+          },
+          {
+            id: runId * 10 + 2,
+            name: "Publish A",
+            run_id: runId,
+            run_attempt: 1,
+            head_sha: head,
+            status: "completed",
+            conclusion: "skipped",
+            runner_id: 0,
+            runner_name: "",
+            steps: [],
+            labels: ["ubuntu-latest"],
+          },
+          {
+            id: runId * 10 + 3,
+            name: "Publish B",
+            run_id: runId,
+            run_attempt: 1,
+            head_sha: head,
+            status: "completed",
+            conclusion: "skipped",
+            runner_id: 0,
+            runner_name: "",
+            steps: [],
+            labels: ["ubuntu-latest"],
+          },
+        ],
+      };
+    }
+    if (path.startsWith("contents/.github/workflows/ci-")) {
+      defFetches.set(path, (defFetches.get(path) ?? 0) + 1);
+      await defBarrier();
+      return encodeFile(prYaml);
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+
+  expect(await dependencyCI(api, x, undefined, [], undefined)).toEqual({ state: "passed" });
+  // Each workflow's base and head file should be fetched once and reused across both skipped jobs.
+  expect(defFetches.get(`contents/.github/workflows/ci-a.yml?ref=${base}`)).toBe(1);
+  expect(defFetches.get(`contents/.github/workflows/ci-a.yml?ref=${head}`)).toBe(1);
+  expect(defFetches.get(`contents/.github/workflows/ci-b.yml?ref=${base}`)).toBe(1);
+  expect(defFetches.get(`contents/.github/workflows/ci-b.yml?ref=${head}`)).toBe(1);
+});
+
+test("Dependencies.scan reconciles stale PRs concurrently, respects shouldStop, and avoids redundant row lookups", async () => {
+  const f = fixture();
+  registeredProject(f.db, store);
+  const now = Date.now();
+  // Seed 4 stale PRs (not in open list) and 3 open PRs (recently blocked so they skip advance).
+  for (const prNum of [101, 102, 103, 104]) {
+    f.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      prNum,
+      `dependabot/bun/stale-${prNum}`,
+      base,
+      head,
+      "blocked",
+      now - 60_000,
+      now - 60_000,
+      null,
+    ]);
+  }
+  const openPrs = [201, 202, 203].map((num) => ({
+    ...structuredClone(f.pr),
+    number: num,
+    head: { ...structuredClone(f.pr.head), ref: `dependabot/bun/open-${num}` },
+  }));
+  for (const prNum of [201, 202, 203]) {
+    f.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      prNum,
+      `dependabot/bun/open-${prNum}`,
+      base,
+      head,
+      "blocked",
+      now - 30_000,
+      now - 30_000,
+      null,
+    ]);
+  }
+
+  const reconcileBarrier = createBarrier(4, "Dependencies.scan parallel reconcile");
+  let rowQueries = 0;
+  const origQuery = f.db.query.bind(f.db);
+  f.db.query = ((sql: string) => {
+    if (sql === "SELECT * FROM dependency_prs WHERE repo=? AND pr=?") rowQueries++;
+    return origQuery(sql);
+  }) as typeof f.db.query;
+
+  const api: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return openPrs;
+    if (path === "branches/develop") return { commit: { sha: base } };
+    const match = path.match(/^pulls\/(\d+)$/);
+    if (match) {
+      const prNum = Number(match[1]);
+      await reconcileBarrier();
+      return { number: prNum, state: "closed", merged: false, head: { sha: head } };
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+
+  const deps = new Dependencies(f.db, [store], () => api);
+  await deps.tick();
+
+  // All 4 stale PRs should be reconciled to closed.
+  const statuses = f.db
+    .query<{ pr: number; status: string }, [string]>(
+      "SELECT pr, status FROM dependency_prs WHERE repo=? AND pr IN (101,102,103,104) ORDER BY pr",
+    )
+    .all(store);
+  expect(statuses).toEqual([
+    { pr: 101, status: "closed" },
+    { pr: 102, status: "closed" },
+    { pr: 103, status: "closed" },
+    { pr: 104, status: "closed" },
+  ]);
+  // Only the 4 save() calls inside reconcile should query this.row; 0 lookups for the 3 open PRs.
+  expect(rowQueries).toBe(4);
+
+  // Verify shouldStop halts scheduling additional reconcile calls and exits scan when busy becomes true.
+  const f2 = fixture();
+  registeredProject(f2.db, store);
+  for (let prNum = 301; prNum <= 312; prNum++) {
+    f2.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+      store,
+      prNum,
+      `dependabot/bun/stop-${prNum}`,
+      base,
+      head,
+      "blocked",
+      now - 60_000,
+      now - 60_000,
+      null,
+    ]);
+  }
+  let becomeBusy = false;
+  let developChecked = false;
+  const reconciled: number[] = [];
+  const stopApi: API = async (path) => {
+    if (path.startsWith("pulls?state=open")) return [f2.pr];
+    if (path === "branches/develop") {
+      developChecked = true;
+      return { commit: { sha: base } };
+    }
+    const match = path.match(/^pulls\/(\d+)$/);
+    if (match) {
+      const prNum = Number(match[1]);
+      reconciled.push(prNum);
+      becomeBusy = true;
+      await new Promise((r) => setTimeout(r, 10));
+      return { number: prNum, state: "closed", merged: false, head: { sha: head } };
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  const deps2 = new Dependencies(f2.db, [store], () => stopApi);
+  await deps2.tick(() => becomeBusy);
+  // Concurrency is 8, so at most the initial 8 in-flight calls start before shouldStop halts scheduling.
+  expect(reconciled.length).toBeLessThanOrEqual(8);
+  expect(developChecked).toBe(false);
+});

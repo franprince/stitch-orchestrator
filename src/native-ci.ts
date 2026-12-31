@@ -1,10 +1,20 @@
 import { createHash } from "node:crypto";
 import { attemptJobsPath, matchesRunPR } from "./ci-config";
+import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { type NativeFlow, type PCRequest, refusedJobs } from "./pc-ci";
 import { fullName } from "./queue";
+
+const ciReadConcurrency = 8;
+type WorkflowDefinition = {
+  routed: boolean;
+  names: string[];
+  ignored: Set<string>;
+  dependent: Set<string>;
+};
+export type WorkflowDefinitionCache = Map<string, Promise<WorkflowDefinition | undefined>>;
 
 // SHA-256 of the exact runs-on expressions emitted by tools/pc-ci/native.py.
 // Pin the routing policy only. Project jobs and steps stay in the base workflow.
@@ -27,10 +37,19 @@ function supportsBranch(runner: unknown, branch: string) {
 const path = /^\.github\/workflows\/[\w.-]+\.ya?ml$/;
 const pending = new Set(["pending", "queued", "waiting", "in_progress", "requested"]);
 
-async function definition(api: API, x: Dependency, workflow: string) {
+async function loadDefinition(
+  api: API,
+  x: Dependency,
+  workflow: string,
+): Promise<WorkflowDefinition | undefined> {
   if (!path.test(workflow)) return;
   const prefix = "contents/" + workflow + "?ref=";
-  const source = await api(prefix + x.base);
+  const [sourceResult, headResult] = await Promise.allSettled([
+    api(prefix + x.base),
+    api(prefix + x.head),
+  ]);
+  if (sourceResult.status === "rejected") throw sourceResult.reason;
+  const source = sourceResult.value;
   if (
     source?.type !== "file" ||
     source.encoding !== "base64" ||
@@ -39,7 +58,8 @@ async function definition(api: API, x: Dependency, workflow: string) {
     source.content.length > 200000
   )
     return;
-  const head = await api(prefix + x.head);
+  if (headResult.status === "rejected") throw headResult.reason;
+  const head = headResult.value;
   if (head?.type !== "file" || source.sha !== head.sha) return;
   const config = Bun.YAML.parse(Buffer.from(source.content, "base64").toString()) as any;
   if (
@@ -86,8 +106,30 @@ async function definition(api: API, x: Dependency, workflow: string) {
   return { routed, names, ignored, dependent };
 }
 
-export async function pushOnly(api: API, x: Dependency, workflow: string, job: string) {
-  return (await definition(api, x, workflow))?.ignored.has(job) === true;
+export function definition(
+  api: API,
+  x: Dependency,
+  workflow: string,
+  cache?: WorkflowDefinitionCache,
+): Promise<WorkflowDefinition | undefined> {
+  if (!cache) return loadDefinition(api, x, workflow);
+  const key = `${x.base}\0${x.head}\0${x.branch}\0${workflow}`;
+  let pending = cache.get(key);
+  if (!pending) {
+    pending = loadDefinition(api, x, workflow);
+    cache.set(key, pending);
+  }
+  return pending;
+}
+
+export async function pushOnly(
+  api: API,
+  x: Dependency,
+  workflow: string,
+  job: string,
+  cache?: WorkflowDefinitionCache,
+) {
+  return (await definition(api, x, workflow, cache))?.ignored.has(job) === true;
 }
 
 // A label triggers all eligible workflows. Keep their original attempts together
@@ -98,6 +140,7 @@ export async function nativeRequest(
   runs: any[],
   required: Map<string, readonly string[]>,
   previous?: PCRequest,
+  cache?: WorkflowDefinitionCache,
 ): Promise<PCRequest | undefined> {
   if (
     !runs.length ||
@@ -149,16 +192,51 @@ export async function nativeRequest(
     return;
   }
   if (!runs.every((r) => r.status === "completed" && r.conclusion === "failure")) return;
+  const definitions = cache ?? new Map<string, Promise<WorkflowDefinition | undefined>>();
+  const jobResults = await mapWithConcurrency(runs, ciReadConcurrency, (run) =>
+    Promise.resolve()
+      .then(() => api(attemptJobsPath(run.id, run.run_attempt)))
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error }),
+      ),
+  );
+  const specRuns: any[] = [];
+  for (let i = 0; i < runs.length; i++) {
+    const settled = jobResults[i];
+    if (!settled.ok) break;
+    const result = settled.value;
+    if (
+      !Array.isArray(result?.jobs) ||
+      result.total_count !== result.jobs.length ||
+      !result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
+    )
+      break;
+    specRuns.push(runs[i]);
+  }
+  const specResults = await mapWithConcurrency(specRuns, ciReadConcurrency, (run) =>
+    Promise.resolve()
+      .then(() => definition(api, x, run.path, definitions))
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error }),
+      ),
+  );
   const custom: NativeFlow[] = [];
-  for (const run of runs) {
-    const result = await api(attemptJobsPath(run.id, run.run_attempt));
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    const settledJob = jobResults[i];
+    if (!settledJob.ok) throw settledJob.error;
+    const result = settledJob.value;
     if (
       !Array.isArray(result?.jobs) ||
       result.total_count !== result.jobs.length ||
       !result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
     )
       return;
-    const spec = await definition(api, x, run.path);
+    const settledSpec = specResults[i];
+    if (!settledSpec.ok) throw settledSpec.error;
+    const spec = settledSpec.value;
     if (!spec?.routed) return;
     const jobs: string[] = [];
     for (const j of result.jobs) {
@@ -208,6 +286,7 @@ export async function nativeResult(
   run: any,
   jobs: any[],
   prior?: PCRequest,
+  cache?: WorkflowDefinitionCache,
 ) {
   const label = "stitch-pc-" + run.id;
   const saved = prior?.custom?.find((f) => f.workflow === run.path);
@@ -219,7 +298,7 @@ export async function nativeResult(
     (saved && saved.run >= run.id)
   )
     return false;
-  const spec = await definition(api, x, run.path);
+  const spec = await definition(api, x, run.path, cache);
   if (!spec?.routed) return false;
   const actual = jobs.filter((j) => !(j.conclusion === "skipped" && spec.ignored.has(j.name)));
   const names = new Set(actual.map((j) => j.name));

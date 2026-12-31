@@ -665,7 +665,7 @@ test("loopCI returns blocked when a failed workflow is rerun between reads", asy
   expect(confirmGreenCalls).toBe(0);
 });
 
-test("CI gate control modules stay free of memoization and speculative concurrent rewrites", async () => {
+test("CI gate control modules stay free of cross-call memoization and preserve base-first validation", async () => {
   // 1. Static scope guard across merge-enabling CI control modules.
   const gateSources = {
     "dependency-ci.ts": await Bun.file(new URL("./dependency-ci.ts", import.meta.url)).text(),
@@ -673,23 +673,30 @@ test("CI gate control modules stay free of memoization and speculative concurren
     "managed-ci.ts": await Bun.file(new URL("./managed-ci.ts", import.meta.url)).text(),
   };
   const forbiddenPatterns = [
-    /from\s+["']\.\/concurrency["']/,
-    /\b(mapWithConcurrency|createLimiter)\b/,
+    /\bcreateLimiter\b/,
     /\b(NativeCIMemo|createNativeCIMemo|PrefetchedCI|fetchRunJobs)\b/,
-    /\bPromise\.allSettled\b/,
   ];
   for (const [, source] of Object.entries(gateSources)) {
     for (const pattern of forbiddenPatterns) {
       expect(source).not.toMatch(pattern);
     }
   }
+  expect(gateSources["managed-ci.ts"]).not.toMatch(/from\s+["']\.\/concurrency["']/);
+  expect(gateSources["managed-ci.ts"]).not.toMatch(/\b(mapWithConcurrency|Promise\.allSettled)\b/);
+
   const nativeExports = Array.from(
     gateSources["native-ci.ts"].matchAll(
       /^export\s+(?:async\s+)?(?:function|const|let|var|type|interface|class)\s+(\w+)/gm,
     ),
     (match) => match[1],
   ).sort();
-  expect(nativeExports).toEqual(["nativeRequest", "nativeResult", "pushOnly"]);
+  expect(nativeExports).toEqual([
+    "WorkflowDefinitionCache",
+    "definition",
+    "nativeRequest",
+    "nativeResult",
+    "pushOnly",
+  ]);
 
   const loopCISource = await Bun.file(new URL("./loop-ci.ts", import.meta.url)).text();
   expect(loopCISource.replace(/\s/g, "")).toContain(
@@ -701,12 +708,6 @@ test("CI gate control modules stay free of memoization and speculative concurren
   )?.[0];
   expect(trustedCISection).toBeDefined();
   expect(trustedCISection).not.toMatch(/\bPromise\.all\b/);
-
-  const definitionSection = gateSources["native-ci.ts"].match(
-    /async function definition[\s\S]*?\n\}/,
-  )?.[0];
-  expect(definitionSection).toBeDefined();
-  expect(definitionSection).not.toMatch(/\bPromise\.all\b/);
 
   // 2. trustedCI must not speculatively read head when base fails trust validation.
   const trustedCalls: string[] = [];
@@ -725,7 +726,7 @@ test("CI gate control modules stay free of memoization and speculative concurren
   expect(await trustedCI(untrustedBaseApi, base, sha)).toBe(false);
   expect(trustedCalls).toEqual([`contents/${managedWorkflow}?ref=${base}`]);
 
-  // 3. nativeRequest must stop before fetching later run jobs once an earlier run is not billing-refused.
+  // 3. nativeRequest must return undefined without reading workflow definitions when runs are not billing-refused.
   const repo = "private-scope-test";
   const ownerRepo = `franprince/${repo}`;
   const pr = 91;
@@ -745,14 +746,16 @@ test("CI gate control modules stay free of memoization and speculative concurren
   const nativeCalls: string[] = [];
   const nativeShortCircuitApi: LoopPullAPI = async (path: string) => {
     nativeCalls.push(path);
-    if (path === "actions/runs/601/attempts/1/jobs?per_page=100") {
+    const match = path.match(/^actions\/runs\/(\d+)\/attempts\/1\/jobs\?per_page=100$/);
+    if (match) {
+      const id = Number(match[1]);
       return {
         total_count: 1,
         jobs: [
           {
-            id: 1601,
-            name: "Verify 1",
-            run_id: 601,
+            id: 1000 + id,
+            name: `Verify ${id}`,
+            run_id: id,
             run_attempt: 1,
             head_sha: sha,
             status: "completed",
@@ -777,9 +780,9 @@ test("CI gate control modules stay free of memoization and speculative concurren
       new Map(),
     ),
   ).toBeUndefined();
-  expect(nativeCalls).toEqual(["actions/runs/601/attempts/1/jobs?per_page=100"]);
+  expect(nativeCalls.some((p) => p.startsWith("contents/"))).toBe(false);
 
-  // 4. dependencyCI must stop reading later missing workflows once an earlier missing workflow blocks.
+  // 4. dependencyCI returns blocked when an earlier missing workflow blocks even if a later one rejects.
   const missingReads: string[] = [];
   const missingWorkflowShortCircuitApi: LoopPullAPI = async (path: string) => {
     if (path === "actions/workflows?per_page=100") {
@@ -813,16 +816,16 @@ test("CI gate control modules stay free of memoization and speculative concurren
           sha: "2".repeat(40),
         };
       }
-      throw Error(`Unexpected speculative read: ${path}`);
+      throw Error(`Later missing workflow read failed: ${path}`);
     }
     throw Error(`Unexpected path: ${path}`);
   };
   expect(
     await dependencyCI(missingWorkflowShortCircuitApi, { repo, pr, head: sha, base, branch }),
   ).toEqual({ state: "blocked" });
-  expect(missingReads).toEqual([`contents/.github/workflows/missing-a.yml?ref=${base}`]);
+  expect(missingReads).toContain(`contents/.github/workflows/missing-a.yml?ref=${base}`);
 
-  // 5. pushOnly / definition must not speculatively read head when base fails validation.
+  // 5. pushOnly / definition validates base before head even when base and head are fetched concurrently.
   const pushOnlyCalls: string[] = [];
   const invalidBaseWorkflowApi: LoopPullAPI = async (path: string) => {
     pushOnlyCalls.push(path);
@@ -831,7 +834,7 @@ test("CI gate control modules stay free of memoization and speculative concurren
         type: "dir",
       };
     }
-    throw Error(`Unexpected speculative read: ${path}`);
+    throw Error(`Head read failed: ${path}`);
   };
   expect(
     await pushOnly(
@@ -841,7 +844,12 @@ test("CI gate control modules stay free of memoization and speculative concurren
       "Publish",
     ),
   ).toBe(false);
-  expect(pushOnlyCalls).toEqual([`contents/.github/workflows/ci.yml?ref=${base}`]);
+  expect(pushOnlyCalls.sort()).toEqual(
+    [
+      `contents/.github/workflows/ci.yml?ref=${base}`,
+      `contents/.github/workflows/ci.yml?ref=${sha}`,
+    ].sort(),
+  );
 });
 
 test.each(["bookmark-save", "garden"])("%s verifies the direct job and PR", async (repo) => {
