@@ -152,3 +152,76 @@ Verified locally on 3499e58a with Bun 1.4.5. Both regression cases returned 300 
 - [x] Verify the full local suite separately from the rollout.
 
 Verified locally on 2fa32971 with Bun 1.4.5. The completed case retained the selection before the fix. All five cases passed after the fix. Biome checks, TypeScript, 1,609 Bun tests and 112 PC tests passed. Production verification is separate.
+
+## One PR or batch at a time
+
+- [x] Verify that GitHub approval carries over only after a real sync with an identical change. Cover changed files, modes, shared files, incomplete trees, pending reviews, new feedback at the final check and CI (35).
+- [x] Specify selection before review and independent progress across projects.
+- [x] Verify that the worker and PC review only the selected members, including after restart or a queued recheck.
+- [x] Verify that the external writer queues unrelated manual requests, preserves the selected heads and waits for all members. Confirm that a pending human approval can release the project while live reviews remain protected.
+- [x] Verify that a clean GitHub review lets an unclaimed PC offer expire and that a running check still holds the project. Cover Dependabot dispatch and pickup while another PR is selected.
+- [x] Trace one PR and a multi-PR batch through approval, required CI and confirmed merge. Check that the next selection uses the new base while a second project advances independently.
+- [x] Verify that direct, routine and background reviews wait for an outdated orchestrator branch to sync without granting admission (37).
+- [x] Verify that a project Loop cannot advance for 15 minutes frees the batch writer and Dependabot, and that Loop's selection counts again once it can advance. A missing record, a recent one and an integrating batch keep the selection (36).
+- [x] Verify through a full Loop poll that only projects Loop cannot advance start the count and that a Stitch backoff changes nothing (36).
+- [x] Verify that an unconfirmed protected write releases the project after 15 minutes and stays manual, including a hold saved without a deadline (36).
+
+Local review of [PR #435](https://github.com/franprince/stitch-orchestrator/pull/435) at `5a5ab734` reproduced 13 failures. All 13 regression cases now pass. A restarted worker retained a PR through 46 minutes of pending CI while another project merged. The next review used the new base. The batch tests verified that a withdrawn member forces a new selection and that a complete batch holds its turn through combined CI and confirmed merge.
+
+Verified locally with Bun 1.4.5 and Git 2.98. Strict Biome, TypeScript, 1,788 Bun tests and 177 offline PC tests passed. The tests used SQLite and simulated GitHub, Stitch and reviewer responses. Production rollout is separate.
+
+Re-review at `1ef30fce` found two gaps. Six regression tests failed on their assertions with the old behaviour restored and pass with the fix. One existing assertion changed: PC pickup makes one more constant table probe. Verified locally with Bun 1.4.5 and Git 2.98: strict Biome, TypeScript, 1,794 Bun tests and 177 offline PC tests. Simulated GitHub and Stitch only. Production rollout is separate.
+
+## Follow-up to the review of 0925b09b
+
+- [x] Verify protected actions, direct GitHub review requests, uncertain receipts and queue reasons (35–36).
+- [x] Verify review capacity and live checks on original sources and split batches (36).
+- [x] Verify slow successful polls and collection after Loop resumes (36).
+
+The ten new regression cases failed on `0925b09b` and passed after the changes. A previously answered GitHub command also allowed a verified approval to carry forward. One restart test now covers both sides of the 15-minute deadline. Local checks passed with Bun 1.4.5, Biome, TypeScript, 1,804 Bun tests and 177 PC tests. External services were simulated. No production rollout.
+
+- [x] Verify that withdrawal leaves an outstanding source check reserved, even after its approval expires, and never publishes a subset.
+- [x] Verify that the dashboard explains a selected head change, an external command alone does not report a running bot, and the exact local command remains eligible for a second opinion.
+
+The follow-up passed strict Biome, TypeScript, 1,807 Bun tests and 177 PC tests locally with simulated services.
+
+## Follow-up to the review of 5026b3c2
+
+- [x] Verify direct command timeout, independent commands and receipt races.
+- [x] Verify expiry and renewal of each pending operation across polls and restarts.
+- [x] Check the manual merge explanation, specs and local CI.
+
+The command timeout and two marker expiry tests reproduced the stalls on `5026b3c2`. They passed after the changes. The receipt race and manual merge dialog tests passed. Local verification passed with Bun 1.4.5, Git 2.98.0, strict Biome, TypeScript, 1,811 Bun tests and 177 PC CI tests. External services were simulated. No production rollout.
+
+- [x] Verify that a fresh command before the first summary or during preflight prevents a duplicate POST, then permits one request after expiry.
+
+The duplicate POST regression failed on `966194c7` and passed after the fix. Strict Biome, TypeScript, 1,812 Bun tests and 177 PC CI tests passed locally.
+
+- [x] Verify that an answered review request no longer waits when both an older and a current summary exist.
+
+The multiple-summary regression failed on `8626df67` and passed after the fix. Strict Biome, TypeScript, 1,813 Bun tests and 177 PC CI tests passed locally.
+
+## Prefer finished checks and approvals
+
+- [x] Verify next-turn ranking, ties, changed commits and bases, passive rotation, and existing selections.
+- [x] Verify compatible batch membership and immediate selection of one ready PR.
+- [x] Align the operator guide and panel with the selection rule and run the repository checks.
+
+The first three scheduling regressions failed on `e19e4a52`. All four new regressions and the dashboard wording test passed after implementation. Local verification passed with Bun 1.4.5, Git 2.98.0, strict Biome, TypeScript, 1,817 Bun tests and 177 PC CI tests. External services were simulated. No production rollout.
+
+## Priority follow-up for #436
+
+- [x] Preserve collection deadlines across interruptions and verify head/base changes.
+- [x] Test stale votes, legacy snapshots, renewed offers and CI recovery between inspections.
+- [x] Cover failed non-PC reviews, share approval logic and align operator guidance.
+- [x] Run the local checks against the updated planner and review its diff against develop.
+
+The five reported regressions reproduced on `1c390710`. Also checked that a saved deadline does not block individual CI. Strict Biome, TypeScript, 1,823 Bun tests and 177 PC CI tests passed locally with simulated external services. No deployment.
+
+- [x] Verify identical priority and individual turns on both workers, plus passive rotation when a remote result is absent.
+
+The missing-result regression failed on `7a142076`. Local verification passed with strict Biome, TypeScript, 1,825 Bun tests and 177 PC CI tests. Split-worker tests use separate in-memory databases. No deployment.
+
+- [x] Order undated approvals by PR number before applying the pre-sync limit. Check the grouping exception in the rendered dashboard help.
+
+The reverse receipt order regression failed on `b0648067`. Strict Biome, TypeScript, 1,826 Bun tests and 177 PC CI tests passed locally.

@@ -144,14 +144,12 @@ export async function claimCodex(
           const role = loopRole(row.kind);
           const settings = controls.read();
           if (
-            pcReviewBlocked(
-              db,
-              repo,
-              candidate.pr,
-              row.created,
-              settings.projects?.[repo]?.reviewer === "codex" ? identity : undefined,
-              row.kind,
-            ) ||
+            pcReviewBlocked(db, repo, candidate.pr, {
+              offered: row.created,
+              identity: settings.projects?.[repo]?.reviewer === "codex" ? identity : undefined,
+              kind: row.kind,
+              sha: candidate.sha,
+            }) ||
             !ready(repo, row.kind, settings) ||
             !role ||
             (row.kind !== "routine-review" &&

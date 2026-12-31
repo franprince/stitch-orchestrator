@@ -35,6 +35,7 @@ type ReviewResult = {
   queued?: boolean;
   progress?: boolean;
   retainTurn?: boolean;
+  synchronize?: boolean;
   revision?: string;
   base?: string;
   regression?: Regression;
@@ -77,6 +78,7 @@ export class LoopReview {
       recovery,
       priorRegression,
       reviewOnly,
+      collectOnly,
       claimRefresh,
       group,
       access = publicationAccess(repo, this.config.writer),
@@ -86,6 +88,7 @@ export class LoopReview {
       recovery?: string;
       priorRegression?: Regression;
       reviewOnly?: boolean;
+      collectOnly?: boolean;
       group?: ProjectBatch;
       access?: ReturnType<typeof publicationAccess>;
       claimRefresh: (base: string, item: ReviewInput, isolated: boolean) => boolean;
@@ -122,6 +125,7 @@ export class LoopReview {
     const { protectedPR } = access;
     const handoff = access.handoff && !group?.integrating;
     const routine = row?.state === "OPEN" && reviewer.queued;
+    if (collectOnly && !routine) return hold("Esperando el resultado de la revisión.");
     if (reviewOnly && (!reviewer.background || !routine || admissionOnly || recovery || inactive))
       return hold("Esperando el turno del proyecto.");
     if (!routine && !reviewer.background) {
@@ -391,8 +395,9 @@ export class LoopReview {
         changedWorkflow = additions[0].sha;
       return earlierBase(ancestry, target);
     };
-    if (feedback.summary?.state === "RUNNING" || reviewStatus(row).pending)
-      return retain("Esperando la revisión de GitHub.");
+    const reviewing = !!feedback.running || reviewStatus(row).pending;
+    group?.setPending(num, sha, "reviewing", reviewing);
+    if (reviewing) return retain("Esperando la revisión de GitHub.");
     if (feedback.summary?.state === "UNKNOWN")
       return feedback.summary.completedWithoutVerdict
         ? hold("La revisión de GitHub terminó sin un veredicto verificable. Falta nueva evidencia.")
@@ -474,6 +479,23 @@ export class LoopReview {
       finding ||
       reviewStatus(row).blocked ||
       feedback.requested;
+    // A review of an outdated branch would have to run again after its sync.
+    // Ask the protected writer to update an unblocked PR first. This grants
+    // neither approval nor any other write.
+    if (
+      protectedPR &&
+      !collectOnly &&
+      (target !== base || proposal.behind) &&
+      !blocked &&
+      !inactive &&
+      !admissionOnly &&
+      !repairOnly &&
+      row.scope?.status === "ok"
+    )
+      return {
+        ...retain("Se actualizará la rama con develop antes de revisarla."),
+        synchronize: !reviewOnly,
+      };
     const assessment = {
       task,
       regression,
@@ -514,6 +536,7 @@ export class LoopReview {
         createdAt: row.createdAt,
         identity: reviewIdentity(board, t),
         pcOnly: reviewOnly,
+        collectOnly,
         repo,
         item,
         base,
@@ -547,7 +570,7 @@ export class LoopReview {
       });
       // A parallel review can only produce an offer or collect a receipt.
       // The exclusive pass must independently verify it before any effect.
-      if (reviewOnly)
+      if (reviewOnly || collectOnly)
         return { ...hold(result.note), queued: result.queued, pending: result.pending };
       if (!result.vote) {
         if (!result.verifiedWait || !priorRegression || !group)
@@ -898,10 +921,10 @@ export class LoopReview {
       },
       billing || (revisit && !!resume),
       this.config.env,
-    ).catch(() => {
-      activeCI = true;
-      return "blocked";
-    });
+    ).catch(() => undefined);
+    // A failed read neither clears a live check nor renews it indefinitely.
+    if (!ci) return retain("CI pendiente, omitido o sin verificar.");
+    group?.setPending(num, sha, "checking", activeCI && ci === "blocked");
     if (ci === "blocked")
       return (activeCI ? retain : hold)(
         billing
@@ -940,6 +963,13 @@ export class LoopReview {
       return String(response.sha);
     });
     if (receipt.state === "deferred") return hold(receipt.note);
+    group?.setPending(
+      num,
+      sha,
+      "merging",
+      receipt.state === "unknown",
+      receipt.state === "unknown" ? receipt.created : undefined,
+    );
     return receipt.state === "sent"
       ? { action: "merged", note: "Merge confirmado. Sincronizando con Stitch." }
       : retain("Merge por confirmar.");

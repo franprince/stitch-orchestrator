@@ -2,6 +2,7 @@ import { includesRevision } from "../candidate";
 import type { Processing, ProcessingPull as Pull } from "../processing";
 import { formatBatchReason, formatKnownBatchReason } from "../reasons";
 import type { Batch } from "../worker";
+import { reviewStatus } from "./github-review";
 import { type Provider, providerFor } from "./providers";
 import { blockedReview, manualReasonCodes, mismatchedSession } from "./review-report";
 export type PendingReview =
@@ -117,7 +118,7 @@ export function protectedReview(row: Pull, reviewWait?: Processing): Processing 
     return blocked("GitHub requiere una revisión para integrar.");
   if (reviewWait && row.codexReview !== "RUNNING" && row.reviewAction?.status !== "sent")
     return reviewWait;
-  if (row.codexReview === "CLEAN" || row.codexReview === "APPROVED")
+  if (reviewStatus(row).approved)
     return {
       status: "active",
       reason: "Revisión aprobada. Se verifican ambos controles de CI antes de integrar en develop.",
@@ -129,7 +130,9 @@ export function protectedReview(row: Pull, reviewWait?: Processing): Processing 
     };
   if (row.reviewAction?.status === "sent" || row.codexReview === "RUNNING")
     return { status: "active", reason: "Esperando la revisión de Codex para este commit." };
-  return eligible("El worker pedirá la revisión de Codex antes de integrar en develop.");
+  return eligible(
+    "El worker pedirá una revisión de Codex o verificará si sigue vigente la anterior tras actualizar la rama con develop.",
+  );
 }
 export function scopeBlock(row: Pull) {
   if (row.eligibility?.status === "excluded") {

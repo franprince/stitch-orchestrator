@@ -325,7 +325,7 @@ export async function claimDependency(db: Database, enabled: string[], client = 
             () =>
               ready() &&
               row.created > pcOfferCutoff() &&
-              !pcReviewBlocked(db, x.repo, undefined, row.created) &&
+              !pcReviewBlocked(db, x.repo, x.pr, { offered: row.created, sha: x.head }) &&
               db.run(
                 "UPDATE loop_effects SET state='sent',result=? WHERE id=? AND state='retry' AND result=? AND created=?",
                 [result, row.id, row.result, row.created],

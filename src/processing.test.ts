@@ -1,13 +1,15 @@
 import { expect, spyOn, test } from "bun:test";
+import { coordinateWork } from "./coordinate-work";
 import { Dashboard } from "./dashboard";
 import type { ClassifiedRow } from "./dashboard-query";
+import { Dependencies } from "./dependabot";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { registeredProject } from "./fixtures/project";
 import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
-import { prBlocks, savePRBlock } from "./pr-blocks";
+import { defersPR, prBlocks, retainsTurn, savePRBlock, uncertainWriteMs } from "./pr-blocks";
 import { batchState, ensureBatchState } from "./project-evidence";
 import { projectUsage, reserveProject } from "./project-planner";
 import { fullName, Queue } from "./queue";
@@ -2289,10 +2291,35 @@ test("the final writer yields on CI failure but keeps running checks and uncerta
     ]);
     panel.protectedReviews.advance = async () => outcome;
     await panel.advanceLoopPRs(now);
-    expect(batchState(db, ownRepo, "w")?.separate).toEqual(
+    expect(batchState(db, ownRepo, "w")?.separate, outcome).toEqual(
       outcome === "ci_failed" || outcome === "review_pending" ? [] : [first],
     );
   }
+});
+
+test("an uncertain protected write keeps the project for a bounded time", async () => {
+  const { panel, worker } = await linkedPRs([24]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  const now = Date.now();
+  const first = { pr: 24, sha: sha(24) };
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    ownRepo,
+    "w",
+    JSON.stringify({ separate: [first], since: now }),
+  ]);
+  panel.protectedReviews.advance = async () => "unknown";
+  await panel.advanceLoopPRs(now);
+  const block = prBlocks(db, ownRepo).get("24:" + sha(24));
+  expect(block).toMatchObject({
+    manual: true,
+    retainTurn: true,
+    retainUntil: now + uncertainWriteMs,
+  });
+  expect(batchState(db, ownRepo, "w")?.separate).toEqual([first]);
+  expect(retainsTurn(block, now + uncertainWriteMs - 1)).toBeTrue();
+  expect(retainsTurn(block, now + uncertainWriteMs)).toBeFalse();
+  expect(defersPR(block, now + uncertainWriteMs)).toBeTrue();
 });
 
 test("a required GitHub review can complete on the same commit", async () => {
@@ -2332,7 +2359,7 @@ test("a temporary wait on a new head preserves the previous manual decision acro
   expect([...prBlocks(db, ownRepo).keys()]).toEqual(["32:" + sha(2)]);
 });
 
-test("a synchronization cooldown yields until its real deadline while an accepted update keeps ownership", async () => {
+test("a synchronization cooldown and an accepted update both keep the project's turn", async () => {
   for (const result of ["refreshing", "updated"] as const) {
     const { panel, worker } = await linkedPRs([319]);
     const db = worker.q.db;
@@ -2359,7 +2386,7 @@ test("a synchronization cooldown yields until its real deadline while an accepte
     await panel.advanceLoopPRs(now);
     const state = batchState(db, ownRepo, "w");
     expect(state?.waiting).toEqual(waiting);
-    expect(state?.separate).toEqual(result === "updated" ? [selected] : []);
+    expect(state?.separate).toEqual([selected]);
     const block = prBlocks(db, ownRepo).get("319:" + sha(319));
     expect(block?.retryAt).toBe(now + (result === "updated" ? 30000 : 240000));
     expect(seen).toEqual([319]);
@@ -2435,4 +2462,230 @@ test("live REST feedback owns the exact review and global turn despite stale cle
   );
   expect(panel.reviewOwner()).toBeUndefined();
   expect(projectUsage(db).active).toBeEmpty();
+});
+
+test("a requested sync reaches the protected writer without a scope check or an admission", async () => {
+  const { panel, worker } = await linkedPRs([24, 25]);
+  registeredProject(worker.q.db, ownRepo);
+  const loops = panel.loops!;
+  loops.automaticPRs = () => new Set();
+  let requested = true;
+  loops.synchronizing = (_repo, num, head) => requested && num === 25 && head === sha(25);
+  const calls: unknown[] = [];
+  panel.protectedReviews.advance = async (row, current, scope) => {
+    calls.push([row.num, current(sha(1)), scope]);
+    requested = false;
+    calls.push(current());
+    return "updated";
+  };
+  const now = Date.now();
+  await panel.advanceLoopPRs(now);
+  expect(calls).toEqual([[25, true, undefined], false]);
+  expect(prBlocks(worker.q.db, ownRepo).get("25:" + sha(25))?.retainTurn).toBeTrue();
+  await panel.advanceLoopPRs(now + 60000);
+  expect(calls).toHaveLength(2);
+});
+
+test("an idle sync scan keeps admission lookups bounded as closed PRs accumulate", async () => {
+  const { panel, worker } = await linkedPRs([24]);
+  registeredProject(worker.q.db, ownRepo);
+  const db = worker.q.db;
+  for (let n = 100; n < 400; n++) {
+    db.run(
+      "INSERT INTO metrics SELECT repo,?,json_set(data,'$.state','CLOSED','$.num',?) FROM metrics WHERE num=24 AND repo=?",
+      [n, n, ownRepo],
+    );
+  }
+  const loops = panel.loops!;
+  let reads = 0;
+  loops.automaticPRs = () => {
+    reads++;
+    return new Set();
+  };
+  await panel.advanceLoopPRs();
+  expect(reads).toBeLessThanOrEqual(2);
+});
+
+test("the PR view names the saved selection even before a sibling receives a visit", async () => {
+  const { panel, worker } = await linkedPRs([24, 25, 26]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  ensureBatchState(db);
+  const turn = [24, 25].map((pr) => ({ pr, sha: sha(pr), since: Date.now() }));
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [ownRepo, "w", JSON.stringify({ turn })]);
+  const waiting = panel.prDetail(ownRepo, 26)?.pr;
+  expect(waiting?.processing?.reason).toContain("#24, #25");
+  expect(waiting?.processing?.status).toBe("eligible");
+});
+
+for (const action of ["review", "merge"] as const)
+  test("PR435 manual " + action + " for an unlinked PR waits for the saved selection", async () => {
+    const { panel, worker, sync, pr } = await linkedPRs([24]);
+    const db = worker.q.db;
+    registeredProject(db, ownRepo);
+    ensureBatchState(db);
+    coordinateWork(worker, panel.releases, new Dependencies(db, [ownRepo]), panel.loops, () =>
+      panel.reviewOwner(),
+    );
+    worker.turns.planner = { db, limit: () => 4 };
+    const approval = {
+      reviewDecision: "APPROVED",
+      reviews: {
+        totalCount: 1,
+        nodes: [
+          {
+            state: "APPROVED",
+            author: { login: "chatgpt-codex-connector", __typename: "Bot" },
+            commit: { oid: sha(25) },
+          },
+        ],
+      },
+    };
+    await sync([pr(24), pr(25, undefined, action === "merge" ? approval : {})], ownRepo);
+    const selected = { pr: 24, sha: sha(24), since: Date.now() };
+    db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+      ownRepo,
+      "w",
+      JSON.stringify({ turn: [selected], selectedCount: 1 }),
+    ]);
+    savePRBlock(
+      db,
+      ownRepo,
+      24,
+      sha(24),
+      { reason: "Checking CI", manual: false, retainTurn: true, retryAt: Date.now() + 60000 },
+      Date.now(),
+    );
+    const writes: string[] = [];
+    panel.protectedReviews.client =
+      (num) =>
+      async (path, method = "GET") => {
+        if (method === "POST") {
+          writes.push(path);
+          return { id: 555, body: "@codex review" };
+        }
+        if (path === "pulls/25")
+          return {
+            number: num,
+            state: "open",
+            draft: false,
+            merged: false,
+            mergeable: true,
+            mergeable_state: "clean",
+            labels: [],
+            head: { sha: sha(num), ref: "stitch/25", repo: { full_name: fullName(ownRepo) } },
+            base: { ref: "develop", sha: sha(1) },
+          };
+        if (action === "merge" && path.includes("reviews?"))
+          return [
+            {
+              id: 1,
+              state: "APPROVED",
+              user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+              commit_id: sha(num),
+            },
+          ];
+        if (path.includes("comments?") || path.includes("reviews?")) return [];
+        throw Error("unexpected request " + path);
+      };
+    panel.protectedReviews.mergePull = async (num) => {
+      writes.push("pulls/" + num + "/merge");
+      return { merged: true, sha: sha(77) };
+    };
+    const response = await panel.orchestratorAction(
+      action,
+      new URLSearchParams({ repo: ownRepo, pr: "25", sha: sha(25), confirm: "develop" }),
+      () => true,
+    );
+    if (action === "merge")
+      expect(response).toEqual({
+        result: "turn_busy",
+        reason: "En cola. El proyecto termina primero #24.",
+      });
+    expect(batchState(db, ownRepo, "w")?.turn).toEqual([selected]);
+    expect(writes, JSON.stringify(response)).toEqual([]);
+  });
+
+test("PR435 an unconfirmed Codex post stops owning the project after fifteen minutes", async () => {
+  const { panel, worker } = await linkedPRs([24, 25]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  ensureBatchState(db);
+  coordinateWork(worker, panel.releases, new Dependencies(db, [ownRepo]), panel.loops, () =>
+    panel.reviewOwner(),
+  );
+  worker.turns.planner = { db, limit: () => 4 };
+  const now = Date.now();
+  const first = { pr: 24, sha: sha(24) };
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    ownRepo,
+    "w",
+    JSON.stringify({ separate: [first], since: now }),
+  ]);
+  let posts = 0;
+  panel.protectedReviews.client =
+    (num) =>
+    async (path, method = "GET") => {
+      if (method === "POST" && path === "issues/24/comments") {
+        posts++;
+        throw Error("Connection lost");
+      }
+      if (path === "branches/develop") return { commit: { sha: sha(1) } };
+      if (path === "pulls/24")
+        return {
+          number: num,
+          state: "open",
+          draft: false,
+          merged: false,
+          labels: [],
+          head: { sha: sha(num), ref: "stitch/24", repo: { full_name: fullName(ownRepo) } },
+          base: { ref: "develop", sha: sha(1) },
+          changed_files: 1,
+          additions: 1,
+          deletions: 0,
+        };
+      if (path.includes("/files?")) return [{ filename: "src/demo.ts", status: "modified" }];
+      return [];
+    };
+  await panel.advanceLoopPRs(now);
+  expect(posts).toBe(1);
+  const block = prBlocks(db, ownRepo).get("24:" + sha(24));
+  expect(block).toMatchObject({ manual: true, retainUntil: now + uncertainWriteMs });
+  expect(panel.reviewOwner()).toBe(24);
+  const realNow = Date.now;
+  Date.now = () => now + uncertainWriteMs + 60000;
+  try {
+    expect(defersPR(block, Date.now())).toBeTrue();
+    expect({
+      owner: panel.reviewOwner(),
+      blocked: worker.turns.blocked(ownRepo, "loop"),
+      reserved: projectUsage(db).reserved,
+    }).toEqual({ owner: undefined, blocked: false, reserved: [] });
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("PR435 an unlinked PR names the PR that holds the selection", async () => {
+  const { panel, worker, pr, sync } = await linkedPRs([24]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  ensureBatchState(db);
+  await sync([pr(24), pr(25)], ownRepo);
+  const turn = [{ pr: 24, sha: sha(24), since: Date.now() }];
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [ownRepo, "w", JSON.stringify({ turn })]);
+  const waiting = panel.prDetail(ownRepo, 25)?.pr;
+  expect(waiting?.processing?.reason).toContain("#24");
+});
+
+test("a changed selected head waits for revalidation without naming itself as a blocker", async () => {
+  const { panel, worker } = await linkedPRs([24]);
+  const db = worker.q.db;
+  registeredProject(db, ownRepo);
+  ensureBatchState(db);
+  const turn = [{ pr: 24, sha: sha(23), since: Date.now() }];
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [ownRepo, "w", JSON.stringify({ turn })]);
+  const waiting = panel.prDetail(ownRepo, 24)?.pr;
+  expect(waiting?.processing?.reason).toContain("revalide el nuevo commit");
+  expect(waiting?.canMerge).toBeFalse();
 });

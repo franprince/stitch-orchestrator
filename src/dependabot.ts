@@ -20,13 +20,15 @@ import type { PCRequest } from "./pc-ci";
 import {
   activeDependencySql,
   dependencyCutoff,
+  liveSelection,
   runningDependency as running,
   runningDependencySql,
+  runningRoutine,
 } from "./project-evidence";
 import { ReviewControls } from "./quota";
 import { DEPENDABOT_REASON_CODES, type DependabotReasonCode } from "./reasons";
 import { RepoTurns } from "./repo-turns";
-import { dependencyDecision } from "./review/dependency-opinion";
+import { collectDependencyOpinion, dependencyDecision } from "./review/dependency-opinion";
 import { fingerprint, LoopEffects } from "./review/receipts";
 import { oid } from "./review-patch";
 import { hasTable } from "./schema";
@@ -240,13 +242,21 @@ export class Dependencies {
       .query(`SELECT 1 FROM dependency_prs WHERE repo=? AND ${activeDependencySql}`)
       .get(repo, dependencyCutoff(Date.now()));
   }
-  async tick(busy: (repo: string) => boolean = () => false) {
+  async tick(occupied: (repo: string) => boolean = () => false) {
+    // Loop may have a selected PR waiting for PC pickup without a live worker.
+    const busy = (repo: string) => occupied(repo) || liveSelection(this.db, repo).length > 0;
     await mapWithConcurrency([...projects(this.db, this.enabled)], 3, async (repo) => {
-      if (!active(this.controls, repo) || busy(repo)) return;
+      if (!active(this.controls, repo)) return;
+      const collecting = busy(repo);
+      const routine = collecting ? runningRoutine(this.db, repo) : undefined;
+      if (collecting && (routine?.kind !== "routine-dependency" || routine.state !== "sent"))
+        return;
       const done = this.turns.claim(repo, "dependency");
       if (!done) return;
       try {
-        await this.scan(repo, this.controls.guard(repo, this.client(repo)), busy);
+        const api = this.controls.guard(repo, this.client(repo));
+        if (routine) await collectDependencyOpinion(this.db, this.effects, api, repo, routine.id);
+        else await this.scan(repo, api, busy);
       } catch (e) {
         console.warn(
           "Dependabot deferred",

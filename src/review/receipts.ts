@@ -195,11 +195,14 @@ export class LoopEffects {
       .get(repo, Date.now() - delay(1), base);
   }
   recentReviews(repo: string, includePCResults = false) {
+    const approved =
+      "json_extract(result,'$.vote.verdict')='approve' AND json_extract(result,'$.failed') IS NULL";
     return this.db
       .query<
         {
           pr: number;
           sha: string;
+          base: string | null;
           receipt: string;
           id: string | null;
           created: number;
@@ -210,14 +213,13 @@ export class LoopEffects {
         [string, number, number]
       >(
         `SELECT json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha,
-          e.id receipt, json_extract(result,'$.id') id, created,
+          json_extract(result,'$.base') base, e.id receipt, json_extract(result,'$.id') id, created,
           json_extract(result,'$.provider') IS 'codex' pcResult,
-          json_extract(result,'$.vote.verdict')='approve' approved,
+          ${approved} approved,
           (json_extract(result,'$.provider') IS NOT 'codex' AND json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending
         FROM loop_effects e
         WHERE repo=? AND kind='routine-review' AND state='sent'
-          AND (created>? OR (?3=1 AND json_extract(result,'$.vote.verdict')='approve'
-            AND json_extract(result,'$.failed') IS NULL))
+          AND (created>? OR (?3=1 AND ${approved}))
           AND (json_extract(result,'$.provider') IS NOT 'codex' OR
             (?3=1 AND json_extract(result,'$.purpose')='review'
             AND json_extract(result,'$.autonomous')=1 AND json_extract(result,'$.claim') IS NOT NULL
@@ -337,10 +339,14 @@ export class LoopEffects {
     prior: string,
     result: string,
   ) {
+    return this.confirmById(fingerprint(repo, kind, subject, revision), prior, result);
+  }
+
+  confirmById(id: string, prior: string, result: string) {
     return (
       this.db.run("UPDATE loop_effects SET result=? WHERE id=? AND state='sent' AND result=?", [
         result,
-        fingerprint(repo, kind, subject, revision),
+        id,
         prior,
       ]).changes === 1
     );
@@ -463,7 +469,7 @@ export class LoopEffects {
             })
             .immediate()
         : dispatch();
-      if ("note" in claimed)
+      if (!("changes" in claimed))
         return { state: "deferred" as const, result: null, note: claimed.note };
       const isRoutine = Boolean(routine && kind !== "review");
       if (claimed.changes) {
