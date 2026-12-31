@@ -200,3 +200,28 @@ The duplicate POST regression failed on `966194c7` and passed after the fix. Str
 - [x] Verify that an answered review request no longer waits when both an older and a current summary exist.
 
 The multiple-summary regression failed on `8626df67` and passed after the fix. Strict Biome, TypeScript, 1,813 Bun tests and 177 PC CI tests passed locally.
+
+## Prefer finished checks and approvals
+
+- [x] Verify next-turn ranking, ties, changed commits and bases, passive rotation, and existing selections.
+- [x] Verify compatible batch membership and immediate selection of one ready PR.
+- [x] Align the operator guide and panel with the selection rule and run the repository checks.
+
+The first three scheduling regressions failed on `e19e4a52`. All four new regressions and the dashboard wording test passed after implementation. Local verification passed with Bun 1.4.5, Git 2.98.0, strict Biome, TypeScript, 1,817 Bun tests and 177 PC CI tests. External services were simulated. No production rollout.
+
+## Priority follow-up for #436
+
+- [x] Preserve collection deadlines across interruptions and verify head/base changes.
+- [x] Test stale votes, legacy snapshots, renewed offers and CI recovery between inspections.
+- [x] Cover failed non-PC reviews, share approval logic and align operator guidance.
+- [x] Run the local checks against the updated planner and review its diff against develop.
+
+The five reported regressions reproduced on `1c390710`. Also checked that a saved deadline does not block individual CI. Strict Biome, TypeScript, 1,823 Bun tests and 177 PC CI tests passed locally with simulated external services. No deployment.
+
+- [x] Verify identical priority and individual turns on both workers, plus passive rotation when a remote result is absent.
+
+The missing-result regression failed on `7a142076`. Local verification passed with strict Biome, TypeScript, 1,825 Bun tests and 177 PC CI tests. Split-worker tests use separate in-memory databases. No deployment.
+
+- [x] Order undated approvals by PR number before applying the pre-sync limit. Check the grouping exception in the rendered dashboard help.
+
+The reverse receipt order regression failed on `b0648067`. Strict Biome, TypeScript, 1,826 Bun tests and 177 PC CI tests passed locally.

@@ -267,6 +267,7 @@ export function reviewStatus(row: Row) {
   const finding = row.codexReview === "FINDINGS";
   return {
     pending: row.codexReview === "RUNNING",
+    approved: row.codexReview === "CLEAN" || row.codexReview === "APPROVED",
     finding,
     blocked:
       finding ||

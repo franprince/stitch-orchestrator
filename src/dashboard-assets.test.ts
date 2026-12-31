@@ -1056,6 +1056,7 @@ test("live activity uses keyed in-place updates, announces only state transition
   expect(Buffer.byteLength(html, "utf8")).toBeLessThan(60 * 1024);
   const helpDialog = html.match(/<dialog id="help"[\s\S]*?<\/dialog>/)?.[0];
   expect(helpDialog).toBeDefined();
+  expect(helpDialog).toContain("PRs compatibles en la misma etapa");
   expect(helpDialog).not.toMatch(/\n[ \t]+/);
 
   const pageSource = readFileSync(join(import.meta.dir, "page.ts"), "utf8");
