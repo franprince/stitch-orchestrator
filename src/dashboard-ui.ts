@@ -70,7 +70,7 @@ export function dashboardUI(
           typeof data?.csrf === "string" &&
           /^[a-f0-9]{64}$/.test(data.csrf) &&
           Array.isArray(data.prRepos) &&
-          Array.isArray(data.currentBatches) &&
+          Array.isArray(data.batchResults?.items) &&
           Array.isArray(data.rows) &&
           data.quota &&
           data.worker

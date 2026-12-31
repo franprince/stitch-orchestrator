@@ -99,7 +99,8 @@
       const turn = turns.get(b.repo);
       const known =
         inventory.turnBatches?.[turn?.batchId] ??
-        inventory.currentBatches?.find((item) => item.id === turn?.batchId);
+        inventory.projectMap?.items?.find((item) => item.id === turn?.batchId) ??
+        inventory.batchResults?.items?.find((item) => item.id === turn?.batchId);
       // The project map is updated less often. Never carry a title, reviewer
       // or integration number across a batch handoff.
       const match =

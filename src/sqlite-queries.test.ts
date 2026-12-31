@@ -494,10 +494,10 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
         ? worker.recoveryEligibility(baselineHistory[i])
         : undefined,
   }));
-  const baselineCurrentBatches = queryBatches(
+  const baselineOverview = queryBatches(
     baselineBatches,
     baselineRows,
-    new URLSearchParams({ latest: "1" }),
+    new URLSearchParams("latest=1&map=overview"),
   );
   const baselineInitialPRs = queryPRs(
     baselineRows,
@@ -506,7 +506,10 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     new Set<string>(enabledRepos),
   );
   const baselineTurns = turns(baselineRows);
-  const baselineIncludedBatchIds = new Set(baselineCurrentBatches.items.map((b) => b.id));
+  const baselineIncludedBatchIds = new Set([
+    ...baselineOverview.items.map((b) => b.id),
+    ...(baselineOverview.running ?? []).map((b) => b.id),
+  ]);
   const baselineBatchById = new Map(baselineBatches.map((b) => [b.id, b]));
   const baselineTurnBatches: Record<string, (typeof baselineBatches)[number]> = {};
   for (const turn of baselineTurns) {
@@ -548,8 +551,6 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
         blocked: true,
       },
     ],
-    currentBatches: baselineCurrentBatches.items,
-    currentBatchesTotal: baselineCurrentBatches.total,
     // This inventory has completed attempts and a hold, with no ongoing batch.
     projectMap: {
       items: [],
@@ -561,13 +562,13 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
       unblockTargets: [],
     },
     batchResults: {
-      items: baselineCurrentBatches.items.filter((b) => b.state === "done"),
-      total: baselineBatches.filter((b) => b.state === "done").length,
-      failedCount: 1,
-      waitingCount: 0,
+      items: baselineOverview.items,
+      total: baselineOverview.total,
+      failedCount: baselineOverview.failedCount,
+      waitingCount: baselineOverview.waitingCount,
     },
-    unblockTargets: baselineCurrentBatches.unblockTargets,
-    unblockCount: baselineCurrentBatches.unblockCount,
+    unblockTargets: baselineInitialPRs.unblockTargets,
+    unblockCount: baselineInitialPRs.unblockCount,
     summary: computeSummary(prRepos, baselineRows, baselineBatches),
     processingCounts: computeProcessingCounts(prRepos, baselineRows, baselineBatches),
     charts: computeCharts(prRepos, baselineRows),

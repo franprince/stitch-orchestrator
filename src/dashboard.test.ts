@@ -685,7 +685,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
   expect(snapshot.batchesTotal).toBeUndefined();
   const allBatches = (await (await send("/batches")).json()).items;
   expect(allBatches.map((b: { id: string }) => b.id)).toEqual(["second", "first"]);
-  expect(snapshot.currentBatches.map((b: { id: string }) => b.id)).toEqual(["second"]);
+  expect(snapshot.projectMap.items.map((b: any) => b.id)).toEqual(["second"]);
   expect(allBatches[0]).toMatchObject({
     previous_pr: 44,
     attempt: 2,
@@ -760,7 +760,7 @@ test("a hold is not a PR rejection and releases are capped per project", async (
     integrated: false,
     rejected: false,
   });
-  expect(data.currentBatches[0].message).toBe("No result after 1h");
+  expect(panel.listBatches().items[0].message).toBe("No result after 1h");
   expect(data.releases).toHaveLength(13);
   expect(data.releases.at(-1)?.repo).toBe("spoty-stats");
 });
@@ -2226,9 +2226,9 @@ test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs 
     const parsedData = JSON.parse(dataText);
     expect(parsedData.batches).toBeUndefined();
     expect(parsedData.batchesTotal).toBeUndefined();
-    expect(parsedData.currentBatches).toHaveLength(6);
+    expect(parsedData.batchResults.items).toHaveLength(6);
     expect(parsedData.rows).toHaveLength(10);
-    expect(parsedData.currentBatchesTotal).toBe(count);
+    expect(parsedData.batchResults.total).toBe(count * 0.8);
     expect(parsedData.unmergedTotal + parsedData.integratedTotal).toBe(count);
     expect(parsedData.rowsTotal).toBe(parsedData.unmergedTotal);
   }
@@ -2265,7 +2265,7 @@ test("batch recovery route enforces auth/origin/CSRF, respects pauses, and repor
   await login();
   const state = async () => await (await send("/data")).json();
   const first = await state();
-  expect(first.currentBatches[0]).toMatchObject({
+  expect(panel.listBatches().items[0]).toMatchObject({
     id: "held1",
     inspected: sha,
     ciUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/99",
@@ -2329,7 +2329,7 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
     errorCode: classifyOnboardingError(Error("GET branches/main HTTP 404")),
   };
   const data = panel.snapshot("token");
-  expect(data.currentBatches[0].reason).toEqual({ code: "result_timeout" });
+  expect(panel.listBatches().items[0].reason).toEqual({ code: "result_timeout" });
   expect(data.releases[0].reason).toEqual({
     code: "timeout",
     params: { state: "checking" },
@@ -4144,7 +4144,7 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   const other = "spoty-stats";
   const h = createPanelHarness({
     ...sample,
-    currentBatches: [],
+    batches: [],
     oldestPR: {
       [repo]: {
         num: 156,
@@ -4340,7 +4340,7 @@ test("project activity preserves Loop metrics, paused batches, and N/A labels", 
     {
       ...sample,
       stopped: [repo],
-      currentBatches: [],
+      batches: [],
       turnBatches: { "batch-1": sample._allBatches[0] },
       turns: [
         {
@@ -4378,7 +4378,7 @@ test("project activity preserves Loop metrics, paused batches, and N/A labels", 
     {
       ...sample,
       stopped: ["*"],
-      currentBatches: [],
+      batches: [],
       turnBatches: {
         "batch-2": {
           ...sample._allBatches[0],
@@ -11713,9 +11713,12 @@ test("GET /dashboard/data, /dashboard/batches, and /dashboard/prs support weak E
 });
 
 test("panel.js canUseSnapshotList(true) works without data.batches and refresh() sends If-None-Match and handles 304", async () => {
-  const initial = sampleSnapshot();
-  Reflect.deleteProperty(initial, "batches");
-  Reflect.deleteProperty(initial, "batchesTotal");
+  const initial = sampleSnapshot({
+    batches: undefined,
+    batchesTotal: undefined,
+    batchResults: { items: [], total: 0 },
+    projectMap: { items: [] },
+  });
 
   const seenHeaders: Array<{ url: string; ifNoneMatch: string | null }> = [];
   let dataVersion = 'W/"data-v1"';
@@ -11776,7 +11779,7 @@ test("panel.js canUseSnapshotList(true) works without data.batches and refresh()
     },
   });
 
-  // Initial load must use snapshot currentBatches without fetching /dashboard/batches.
+  // Initial load uses snapshot batchResults without /dashboard/batches.
   expect(h.listRebuilds).toBe(1);
   expect(seenHeaders).toHaveLength(0);
   h.resetListRebuilds();
@@ -11991,16 +11994,16 @@ test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility with
   expect(serialized).not.toContain("cse_secret_session_id");
   expect(serialized).not.toContain("src/secret/path.ts");
 
-  const byId = new Map<string, any>(snap.currentBatches.map((b: any) => [b.id, b]));
-  expect(byId.get("timeout").recoveryEligibility).toEqual({ eligible: true, timeout: true });
-  expect(byId.get("eligible-hold").recoveryEligibility).toEqual({ eligible: true });
-  expect(byId.get("has-pr-hold").recoveryEligibility).toEqual({
+  const byId = new Map(panel.listBatches().items.map((b) => [b.id, b]));
+  expect(byId.get("timeout")?.recoveryEligibility).toEqual({ eligible: true, timeout: true });
+  expect(byId.get("eligible-hold")?.recoveryEligibility).toEqual({ eligible: true });
+  expect(byId.get("has-pr-hold")?.recoveryEligibility).toEqual({
     eligible: false,
     code: "has-pr",
     reason: "El lote ya tiene un PR de integración abierto.",
   });
-  expect(byId.get("done-batch").recoveryEligibility).toBeUndefined();
-  expect(byId.get("disabled-repo-hold").recoveryEligibility).toBeUndefined();
+  expect(byId.get("done-batch")?.recoveryEligibility).toBeUndefined();
+  expect(byId.get("disabled-repo-hold")?.recoveryEligibility).toBeUndefined();
 
   const detailRes = await send("/batch?id=eligible-hold");
   expect(detailRes.status).toBe(200);

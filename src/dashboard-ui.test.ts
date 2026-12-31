@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Dashboard } from "./dashboard";
+import * as dashboardQuery from "./dashboard-query";
 import { dashboardUI } from "./dashboard-ui";
 import { GitHubLogin } from "./oauth";
 import { Queue } from "./queue";
@@ -138,7 +139,7 @@ test("invalid origins, missing snapshots and unsafe form values fail closed", as
         csrf: '"><script>private detail</script>',
         prRepos: [],
         rows: [],
-        currentBatches: [],
+        batchResults: { items: [], total: 0, failedCount: 0, waitingCount: 0 },
         worker: {},
         quota: {},
       }),
@@ -476,4 +477,128 @@ test("Tareas reads every page and stops polling when it closes", async () => {
   await Bun.sleep(5);
   expect(view.requests).toHaveLength(6);
   expect(view.timers).toHaveLength(0);
+});
+
+test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and deduplicates turnBatches across projectMap and batchResults", async () => {
+  const worker = new Worker(new Queue());
+  const repos = ["alpha", "beta", "gamma"];
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    repos,
+    [],
+    new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
+  );
+  const now = Date.now();
+  worker.save(
+    {
+      repo: "alpha",
+      id: "active-merging",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 10_000,
+      state: "merging",
+      pr: 201,
+      items: [{ pr: 11, head_sha: "a".repeat(40), paths: ["src/a.ts"] }],
+    },
+    "merging",
+  );
+  worker.save(
+    {
+      repo: "beta",
+      id: "active-closing",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 20_000,
+      state: "closing",
+      pr: 202,
+      items: [{ pr: 12, head_sha: "c".repeat(40), paths: ["src/b.ts"] }],
+    },
+    "closing",
+  );
+  worker.save(
+    {
+      repo: "gamma",
+      id: "completed-done",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 30_000,
+      state: "done",
+      pr: 203,
+      items: [{ pr: 13, head_sha: "d".repeat(40), paths: ["src/c.ts"] }],
+    },
+    "done",
+  );
+  worker.q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    "alpha",
+    11,
+    JSON.stringify({
+      repo: "alpha",
+      num: 11,
+      sha: "a".repeat(40),
+      state: "OPEN",
+      base: "develop",
+      updated: new Date(now).toISOString(),
+    }),
+  ]);
+  worker.q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    "beta",
+    12,
+    JSON.stringify({
+      repo: "beta",
+      num: 12,
+      sha: "c".repeat(40),
+      state: "OPEN",
+      base: "develop",
+      updated: new Date(now).toISOString(),
+    }),
+  ]);
+
+  const spy = spyOn(dashboardQuery, "queryBatches");
+  try {
+    const snap = panel.snapshot(token) as Record<string, unknown>;
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]?.[2]?.toString()).toBe("latest=1&map=overview");
+    expect("currentBatches" in snap).toBeFalse();
+    expect("currentBatchesTotal" in snap).toBeFalse();
+
+    const projectMap = snap.projectMap as {
+      items: Array<{ id: string; state: string }>;
+      total: number;
+      pageSize: number;
+    };
+    const batchResults = snap.batchResults as {
+      items: Array<{ id: string; state: string }>;
+      total: number;
+    };
+    expect(projectMap.items.map((b) => b.id)).toEqual(["active-closing", "active-merging"]);
+    expect(projectMap.total).toBe(2);
+    expect(projectMap.pageSize).toBe(4);
+    expect(batchResults.items.map((b) => b.id)).toEqual(["completed-done"]);
+    expect(batchResults.total).toBe(1);
+
+    const turnBatches = snap.turnBatches as Record<string, unknown>;
+    expect(turnBatches["active-merging"]).toBeUndefined();
+    expect(turnBatches["active-closing"]).toBeUndefined();
+    expect(turnBatches["completed-done"]).toBeUndefined();
+
+    // dashboardUI accepts the deduplicated snapshot and rejects one without batchResults.items.
+    panel.sessions.set(session, { csrf: token, expires: Date.now() + 60_000 });
+    const ok = await dashboardUI(origin, async (url, options) =>
+      panel.handle(new Request(url, options)),
+    )(request());
+    expect(ok.status).toBe(200);
+    const missingBatchResults = await dashboardUI(origin, async () =>
+      Response.json({
+        csrf: token,
+        prRepos: [],
+        rows: [],
+        worker: {},
+        quota: {},
+      }),
+    )(request());
+    expect(missingBatchResults.status).toBe(503);
+  } finally {
+    spy.mockRestore();
+  }
 });

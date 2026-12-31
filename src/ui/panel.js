@@ -1784,7 +1784,13 @@ function renderProjectBoard(repos) {
   const previousRows = activityBoard.rows;
   activityBoard.rows = new Map();
   const turns = new Map(data.turns?.map((t) => [t.repo, t]));
-  const batches = new Map(data.currentBatches?.map((b) => [b.id, b]));
+  const batches = new Map(
+    [
+      ...(data.projectMap?.items ?? []),
+      ...(data.batchResults?.items ?? []),
+      ...(data.batches ?? []),
+    ].map((b) => [b.id, b]),
+  );
   const releases = new Map();
   for (const release of data.releases)
     if (!releases.has(release.repo)) releases.set(release.repo, release);
@@ -1932,7 +1938,7 @@ function canUseSnapshotList(groups) {
     !category &&
     !$("search").value.trim() &&
     filterKeys.every((id) => !$(id).value) &&
-    Array.isArray(groups ? (data.currentBatches ?? data.batches) : data.rows) &&
+    Array.isArray(groups ? (data.batchResults?.items ?? data.batches) : data.rows) &&
     (overview() ||
       groups ||
       !data.rows.some(
@@ -1946,16 +1952,16 @@ function snapshotListPage(groups) {
     const current = data.projectMap;
     return {
       ...data.batchResults,
-      running: current.items,
-      work: current.work,
-      unblockTargets: current.unblockTargets,
-      unblockCount: current.unblockCount,
+      running: current?.items ?? [],
+      work: current?.work,
+      unblockTargets: current?.unblockTargets ?? [],
+      unblockCount: current?.unblockCount ?? 0,
     };
   }
   const pageSize = groups ? 6 : 10;
-  const items = groups ? (data.currentBatches ?? data.batches) : data.rows;
+  const items = groups ? (data.batchResults?.items ?? data.batches) : data.rows;
   const total = groups
-    ? (data.currentBatchesTotal ?? data.batchesTotal ?? items.length)
+    ? (data.batchResults?.total ?? data.batchesTotal ?? items.length)
     : (data.rowsTotal ?? items.length);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   return {

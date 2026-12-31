@@ -169,10 +169,13 @@ test("an approved PC retry stays active on the exact head until the fallback end
     status: "active",
     reason: expect.stringContaining("PC"),
   });
-  expect(panel.snapshot("csrf").currentBatches[0].waitingOnPC).toBeTrue();
+  expect(panel.snapshot("csrf").projectMap.items[0].waitingOnPC).toBeTrue();
   save(344, "waiting", { ...fields, message: "CI timeout" });
   expect(status(344)?.status).toBe("blocked");
-  expect(panel.snapshot("csrf").currentBatches[0].waitingOnPC).toBeUndefined();
+  expect(panel.snapshot("csrf").projectMap.items).toEqual([]);
+  expect(
+    panel.listBatches(new URLSearchParams({ latest: "1" })).items[0].waitingOnPC,
+  ).toBeUndefined();
 });
 
 test("an integration on backup CI queues its siblings without consuming a review slot", async () => {
@@ -287,9 +290,9 @@ test("current map selects four working projects before pagination, even under a 
   save(3, "merging", { started, repo: coffee });
   save(4, "closing", { started, repo: video });
   const snapshot = panel.snapshot("csrf");
-  expect(snapshot.currentBatches).toHaveLength(4);
-  expect(snapshot.currentBatches.some((b) => b.repo === app)).toBeFalse();
-  expect(snapshot.currentBatchesTotal).toBe(4);
+  expect(snapshot.projectMap.items).toHaveLength(4);
+  expect(snapshot.projectMap.items.some((b) => b.repo === app)).toBeFalse();
+  expect(snapshot.projectMap.total).toBe(4);
   expect(panel.listBatches(new URLSearchParams("latest=1&stage=active")).total).toBe(4);
   expect(new Set(map().map((b) => b.repo))).toEqual(new Set([repo, other, coffee, video]));
   expect(map()).toHaveLength(4);

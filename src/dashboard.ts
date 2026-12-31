@@ -1286,21 +1286,17 @@ export class Dashboard {
       .listRecentPerRepo(this.repos, 12)
       .sort((a, b) => b.start - a.start)
       .map(dashboardRelease);
-    const currentBatches = queryBatches(
-      batches,
-      rows,
-      new URLSearchParams({ latest: "1" }),
-      stopped,
-      { byPR, latest },
-    );
-    // The snapshot already carries the planner rows and their actions in projectMap.
-    const { items, total, failedCount, waitingCount } = queryBatches(
+    // Compute overview batch results and active project map in one queryBatches pass.
+    const overview = queryBatches(
       batches,
       rows,
       new URLSearchParams("latest=1&map=overview"),
       stopped,
       { byPR, latest, projectMap, work },
     );
+    const running = overview.running ?? [];
+    const activeTotal = running.length + (overview.work?.length ?? 0);
+    const activePageSize = Math.max(4, (projectMap?.length ?? 0) + (work?.length ?? 0));
     const initialPRs = queryPRs(
       rows,
       batches,
@@ -1335,7 +1331,10 @@ export class Dashboard {
           }
         : undefined,
     }));
-    const includedBatchIds = new Set(currentBatches.items.map((b) => b.id));
+    const includedBatchIds = new Set([
+      ...overview.items.map((b) => b.id),
+      ...running.map((b) => b.id),
+    ]);
     const turnBatches: Record<string, BaseBatchSummary> = {};
     for (const turn of turns) {
       if (turn.batchId && !includedBatchIds.has(turn.batchId)) {
@@ -1385,16 +1384,24 @@ export class Dashboard {
       turnBatches,
       batchProgress,
       loopIntegrations: loopIntegrations.length ? loopIntegrations : undefined,
-      currentBatches: currentBatches.items,
-      currentBatchesTotal: currentBatches.total,
-      projectMap: queryBatches(batches, rows, new URLSearchParams("map=current"), stopped, {
-        byPR,
-        projectMap,
-        work,
-      }),
-      batchResults: { items, total, failedCount, waitingCount },
-      unblockTargets: currentBatches.unblockTargets,
-      unblockCount: currentBatches.unblockCount,
+      projectMap: {
+        ...(overview.work && { work: overview.work }),
+        items: running,
+        total: activeTotal,
+        page: 0,
+        pageSize: activePageSize,
+        pages: Math.max(1, Math.ceil(activeTotal / activePageSize)),
+        unblockCount: overview.unblockCount,
+        unblockTargets: overview.unblockTargets,
+      },
+      batchResults: {
+        items: overview.items,
+        total: overview.total,
+        failedCount: overview.failedCount,
+        waitingCount: overview.waitingCount,
+      },
+      unblockTargets: initialPRs.unblockTargets,
+      unblockCount: initialPRs.unblockCount,
       summary: computeSummary(prRepos, rows, batches, latest),
       processingCounts: computeProcessingCounts(prRepos, rows, batches),
       charts: computeCharts(prRepos, rows),
@@ -1464,7 +1471,7 @@ export class Dashboard {
       csrf,
     };
   }
-  listBatches(params: URLSearchParams) {
+  listBatches(params = new URLSearchParams()) {
     const { rows, batches, stopped, byPR, latest, projectMap, work } = this.loadState();
     return queryBatches(batches, rows, params, stopped, { byPR, latest, projectMap, work });
   }
