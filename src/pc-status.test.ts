@@ -1645,10 +1645,13 @@ async function createHealthDetailHarness(
 
   let fakeNow = initialNow ?? Date.now();
   let nextTimerId = 1;
+  const maxBrowserTimeoutMs = 2_147_483_647;
   const timers = new Map<number, { due: number; fn: () => void }>();
   const fakeSetTimeout = (fn: () => void, ms = 0) => {
     const id = nextTimerId++;
-    timers.set(id, { due: fakeNow + Math.max(0, ms), fn });
+    const normalized = Number.isFinite(ms) ? Math.trunc(ms) : 0;
+    const effectiveMs = normalized > maxBrowserTimeoutMs || normalized < 0 ? 1 : normalized;
+    timers.set(id, { due: fakeNow + effectiveMs, fn });
     return id;
   };
   const fakeClearTimeout = (id: number) => {
@@ -1785,6 +1788,26 @@ async function createHealthDetailHarness(
     fieldValue,
     advanceNow(ms: number) {
       fakeNow += ms;
+    },
+    runTimersUntil(targetNow: number, maxTicks = 50) {
+      let ticks = 0;
+      while (ticks < maxTicks) {
+        let nextId: number | null = null;
+        let nextEntry: { due: number; fn: () => void } | null = null;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.due <= targetNow && (!nextEntry || entry.due < nextEntry.due)) {
+            nextId = id;
+            nextEntry = entry;
+          }
+        }
+        if (nextId === null || !nextEntry) break;
+        timers.delete(nextId);
+        fakeNow = Math.max(fakeNow, nextEntry.due);
+        ticks++;
+        nextEntry.fn();
+      }
+      fakeNow = Math.max(fakeNow, targetNow);
+      return ticks;
     },
   };
 }
@@ -2386,4 +2409,61 @@ test("403 permission refusal on STITCH_PC_BILLING is distinguished from 404 non-
   expect(
     dialog404.fieldValue(dialog404.elements.get("detail-content"), "Ruta por facturación"),
   ).toBe("Sin ventana activa");
+});
+
+test("healthDetail does not spin in a continuous refresh loop when STITCH_PC_BILLING expires more than 24.8 days away", async () => {
+  const now = Date.UTC(2026, 11, 30, 16, 0, 0);
+  const thirtyDaysSec = 30 * 24 * 60 * 60;
+  const untilSec = Math.floor(now / 1000) + thirtyDaysSec;
+  const billing = parseBillingVariable(`pc:9002:${untilSec}`, now);
+  expect(billing).toEqual({
+    repo: "bookmark-save",
+    runId: 9002,
+    until: untilSec * 1000,
+  });
+
+  // Timestamps beyond the valid JS Date range must be rejected by parseBillingVariable
+  expect(parseBillingVariable("pc:9002:9007199254740991", now)).toBeNull();
+  expect(parseBillingVariable("pc:9002:8640000000001", now)).toBeNull();
+
+  const h = await createHealthDetailHarness(
+    {
+      billing,
+      queue: { count: 0, oldestSince: null, items: [] },
+      bookmarkGroup: null,
+    },
+    now,
+  );
+
+  h.api.healthDetail();
+  const detailContent = h.elements.get("detail-content");
+  expect(h.fieldValue(detailContent, "Ruta por facturación")).toContain(
+    "bookmark-save · Directo en PC hasta",
+  );
+  expect(h.timers.size).toBeGreaterThan(0);
+
+  // Over the first 10 seconds, a 32-bit setTimeout overflow would fire continuously (~1ms loop).
+  // With bounded timer delays, zero refreshes occur while the far-future window is still active.
+  const ticksInTenSeconds = h.runTimersUntil(now + 10_000, 50);
+  expect(ticksInTenSeconds).toBe(0);
+  expect(h.fieldValue(detailContent, "Ruta por facturación")).toContain(
+    "bookmark-save · Directo en PC hasta",
+  );
+
+  // Jump past the first 2^31 - 1 ms hop: billing is still active and reschedules cleanly without spinning.
+  const firstHopAt = now + 2_147_483_647;
+  h.advanceNow(firstHopAt - (now + 10_000));
+  const ticksAtFirstHop = h.runTimersUntil(firstHopAt + 10_000, 50);
+  expect(ticksAtFirstHop).toBeLessThanOrEqual(2);
+  expect(h.fieldValue(detailContent, "Ruta por facturación")).toContain(
+    "bookmark-save · Directo en PC hasta",
+  );
+
+  // Jump past the 30-day expiry: the remaining bounded timer fires and clears the active window.
+  const afterExpiry = untilSec * 1000 + 1_000;
+  h.advanceNow(afterExpiry - (firstHopAt + 10_000));
+  const ticksAfterExpiry = h.runTimersUntil(afterExpiry + 10_000, 50);
+  expect(ticksAfterExpiry).toBeLessThanOrEqual(2);
+  expect(h.fieldValue(detailContent, "Ruta por facturación")).toBe("Sin ventana activa");
+  expect(h.timers.size).toBe(0);
 });

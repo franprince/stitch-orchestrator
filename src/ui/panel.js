@@ -5686,7 +5686,7 @@ function projectControls(initialRepo) {
         const remainingMin = Math.max(1, Math.ceil(remainingMs / 60000));
         const nextBoundaryMs = remainingMs - (remainingMin - 1) * 60000;
         billingTimerOwner = form;
-        billingTimer = setTimeout(scheduleBillingTick, Math.max(1, nextBoundaryMs) + 250);
+        billingTimer = setTimeout(scheduleBillingTick, boundedTimerDelay(nextBoundaryMs));
       };
       scheduleBillingTick();
     }
@@ -5780,6 +5780,10 @@ function projectControls(initialRepo) {
   };
 }
 
+const maxTimerDelayMs = 2147483647;
+function boundedTimerDelay(delay) {
+  return Math.min(maxTimerDelayMs, Math.max(1, delay) + 250);
+}
 let pcStatusTimer = 0;
 function clearPcStatusTimer() {
   if (pcStatusTimer) {
@@ -5883,17 +5887,19 @@ function nextPcStatusTickMs(now = Date.now()) {
   return Number.isFinite(next) ? next : 0;
 }
 function schedulePcStatusRefresh(container) {
+  const scheduleNext = (now) => {
+    const delay = nextPcStatusTickMs(now);
+    if (delay > 0) pcStatusTimer = setTimeout(tick, boundedTimerDelay(delay));
+  };
   const tick = () => {
     clearPcStatusTimer();
     if (!$("detail")?.open || container.isConnected === false) return;
     const now = Date.now();
     container.replaceChildren(...pcStatusSection(now));
-    const delay = nextPcStatusTickMs(now);
-    if (delay > 0) pcStatusTimer = setTimeout(tick, Math.max(1, delay) + 250);
+    scheduleNext(now);
   };
   clearPcStatusTimer();
-  const delay = nextPcStatusTickMs(Date.now());
-  if (delay > 0) pcStatusTimer = setTimeout(tick, Math.max(1, delay) + 250);
+  scheduleNext(Date.now());
 }
 function pcStatusSection(now = Date.now()) {
   const billing = activeBillingRoute(undefined, now);

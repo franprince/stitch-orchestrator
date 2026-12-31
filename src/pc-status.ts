@@ -6,6 +6,7 @@ import { hasTable } from "./schema";
 
 export const billingRepo = deploymentProjects.find((repo) => repo !== controlProject) ?? "";
 const activeLoopPCWindowMs = 180_000;
+const maxDateMs = 8_640_000_000_000_000;
 
 type BillingRoute = {
   repo: typeof billingRepo;
@@ -62,7 +63,7 @@ export function parseBillingVariable(value: unknown, now = Date.now()): BillingR
   const untilSec = Number(match[2]);
   if (!Number.isSafeInteger(runId) || !Number.isSafeInteger(untilSec)) return null;
   const until = untilSec * 1000;
-  if (until <= now) return null;
+  if (!Number.isSafeInteger(until) || until > maxDateMs || until <= now) return null;
   return { repo: billingRepo, runId, until };
 }
 
