@@ -94,6 +94,23 @@ test("maintainer priority needs both required jobs even when publish is skipped"
   expect(await check([build, verify])).toBeFalse();
 });
 
+test("optional skipped jobs in a different workflow preserve CI priority", async () => {
+  const runs = [run(), run(43, "preview.yml")];
+  const optional = { ...job(43, "Stitch verify"), conclusion: "skipped" };
+  const check = (jobs: ReturnType<typeof job>[]) =>
+    successfulActions(actions(runs, jobs), target, true, {});
+  expect(await check([job(), job(43, "Preview"), optional])).toBeTrue();
+  expect(await check([job(), optional])).toBeTrue();
+  expect(await check([{ ...job(), conclusion: "skipped" }, job(43)])).toBeFalse();
+  expect(await check([job(), { ...optional, conclusion: "failure" }])).toBeFalse();
+  expect(await check([job(), { ...optional, status: "queued" }])).toBeFalse();
+  runs[1].conclusion = "skipped";
+  expect(await check([job(), optional])).toBeTrue();
+  expect(await check([job(), job(43, "Preview")])).toBeFalse();
+  runs[0].conclusion = "skipped";
+  expect(await check([job(), optional])).toBeFalse();
+});
+
 test("an import without a CI policy cannot earn priority from the runs it happens to have", async () => {
   const repo = "unconfigured-import";
   const x = { ...target, repo };
