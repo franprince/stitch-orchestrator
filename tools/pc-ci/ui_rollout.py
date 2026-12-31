@@ -52,21 +52,30 @@ class UnhealthyWorker(ValueError):
 
 
 def public_health():
-    for path, status in (("/dashboard", 200), ("/dashboard/data", 401), ("/health", 200)):
-        connection = http.client.HTTPSConnection("stitch.franprince.dev", timeout=6)
-        try:
-            connection.request("GET", path)
-            response = connection.getresponse()
+    connection = http.client.HTTPSConnection("stitch.franprince.dev", timeout=6)
+    try:
+        for index, (path, status) in enumerate((("/dashboard", 200), ("/dashboard/data", 401), ("/health", 200))):
+            try:
+                connection.request("GET", path)
+                response = connection.getresponse()
+            except (http.client.HTTPException, ConnectionError):
+                if index == 0:
+                    raise
+                connection.close()
+                connection = http.client.HTTPSConnection("stitch.franprince.dev", timeout=6)
+                connection.request("GET", path)
+                response = connection.getresponse()
+            body = response.read()
             if path == "/health" and response.status in (200, 503):
-                healthy = json.loads(response.read())["healthy"]
+                healthy = json.loads(body)["healthy"]
                 if healthy is False:
                     raise UnhealthyWorker("Unhealthy worker")
                 require(healthy is True, "Unknown worker health")
             require(response.status == status, "Unexpected response on " + path)
             if path == "/dashboard":
                 require(response.getheader("X-Stitch-UI") == "standalone", "Worker fallback")
-        finally:
-            connection.close()
+    finally:
+        connection.close()
 
 
 class Production:

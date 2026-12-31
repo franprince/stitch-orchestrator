@@ -1,11 +1,13 @@
 """Installed on the operator's PC. Hold the worker idle across a verified replacement."""
 import argparse
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
 import runpy
 import secrets
+import subprocess
 import sys
 import time
 from typing import NamedTuple
@@ -48,14 +50,28 @@ def backend_input(path):
 
 def candidate(history, live, tip):
     """Every intervening change is accounted for, even across a PC outage."""
-    chain = history.git("rev-list", "--first-parent", tip).splitlines()
-    require(live in chain, "Worker outside develop history")
+    if live == tip:
+        return None
+    try:
+        raw = history.git("log", "--first-parent", "-m", "--no-renames", "--name-only", "-z",
+                          "--format=%x1e%H%x1f%P%x1f", f"{live}..{tip}")
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("Worker outside develop history") from exc
+    records = [record for record in raw.split("\x1e") if record]
+    require(records, "Worker outside develop history")
+    chain = []
+    commits = []
+    for record in records:
+        sha, raw_parents, rest = record.split("\x1f", 2)
+        parents = raw_parents.split()
+        paths = [p for p in rest.lstrip("\0").lstrip("\n").rstrip("\0").split("\0") if p]
+        chain.append(sha)
+        commits.append((sha, parents, paths))
+    require(commits[-1][1] and commits[-1][1][0] == live, "Worker outside develop history")
     count = 0
     builds = ()
-    for index, sha in enumerate(chain[:chain.index(live)]):
-        parents = history.git("show", "-s", "--format=%P", sha).split()
+    for index, (sha, parents, paths) in enumerate(commits):
         require(source.merged(sha, parents), "Unverified develop merge " + sha)
-        paths = history.git("diff", "--no-renames", "--name-only", "-z", sha + "^1", sha).split("\0")
         ui = any(map(source.ui_input, paths))
         backend = any(backend_input(p) for p in paths)
         if (ui and backend) or "src/dashboard-http.ts" in paths or source.RELEASE in paths:
@@ -286,8 +302,27 @@ def rollout(site, path, state, fresh):
     recover(site, path, state)
 
 
+def cleared_receipt(path):
+    if not path.exists():
+        return None
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if isinstance(state, dict):
+        return state.get("container"), state.get("live")
+    return None
+
+
+def write_cleared(path, container, live):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps({"container": container, "live": live}))
+    temp.replace(path)
+
+
 def run(site, root, apply):
     path = root / "worker-attempt.json"
+    cleared = root / "worker-cleared.json"
     last = load_attempt(path)
     panel = load_ui_attempt(root / "attempt.json")
     if last and last["phase"] not in WORKER_IDLE:
@@ -297,17 +332,21 @@ def run(site, root, apply):
         print("Waiting for UI recovery")
         return
     old = site.config()
-    latest = site.history()[0]
-    require(latest["status"] == "done", "Worker deployment not settled")
-    previous = latest["deploymentId"]
-    site.check(old, previous)
+    rows = site.history()
+    require(rows and rows[0]["status"] == "done" and all(r["status"] in TERMINAL for r in rows),
+            "Worker deployment not settled")
+    previous = rows[0]["deploymentId"]
     container, live = site.inspect(old)
     tip = source.tip()
     change = None if tip == live else candidate(source.History(root / "history.git"), live, tip)
     if not change:
         print("Worker current" if tip == live else "Manual or no worker change", tip)
-        if apply and source.tip() == tip:
-            site.control(container, "clear", live)
+        if apply and (tip == live or source.tip() == tip):
+            needs_clear = (last is not None and last["phase"] in {"waiting", "aborted"}) \
+                or cleared_receipt(cleared) != (container, live)
+            if needs_clear:
+                site.control(container, "clear", live)
+                write_cleared(cleared, container, live)
         return
     target = change.builds[0]
     if last and last["phase"] == "reverted" and last["live"] == live and last["candidate"] == target:
@@ -347,6 +386,7 @@ def run(site, root, apply):
         return False
 
     require(fresh(), "Superseded during download")
+    cleared.unlink(missing_ok=True)
     staged = site.control(container, "stage", sha, live, str(change.count))
     if staged in {"done", "reverted"}:
         return

@@ -115,6 +115,13 @@ export class WorkerRollout {
   command(args: string[]) {
     const command = parseCommand(args);
     const { action, revision } = command;
+    if (action === "clear") {
+      const c = readCandidate(this.db);
+      if (c?.token) throw Error("Deployment active");
+      if (!c || (c.result !== null && !(c.result === "reverted" && c.live !== revision))) {
+        return "cleared";
+      }
+    }
     return this.db
       .transaction(() => {
         const now = this.now();
