@@ -158,9 +158,10 @@ Verified locally on 2fa32971 with Bun 1.4.5. The completed case retained the sel
 - [x] Verify that GitHub approval carries over only after a real sync with an identical change. Cover changed files, modes, shared files, incomplete trees, pending reviews, new feedback at the final check and CI (35).
 - [x] Specify selection before review and independent progress across projects.
 - [x] Verify that the worker and PC review only the selected members, including after restart or a queued recheck.
+- [x] Verify that the external writer queues unrelated manual requests, preserves the selected heads and waits for all members. Confirm that a pending human approval can release the project while live reviews remain protected.
 - [x] Trace one PR and a multi-PR batch through approval, required CI and confirmed merge. Check that the next selection uses the new base while a second project advances independently.
 - [x] Verify that direct, routine and background reviews wait for an outdated orchestrator branch to sync without granting admission (37).
 
 Local review of [PR #435](https://github.com/franprince/stitch-orchestrator/pull/435) at `5a5ab734` reproduced 13 failures. All 13 regression cases now pass. A restarted worker retained a PR through 46 minutes of pending CI while another project merged. The next review used the new base. The batch tests verified that a withdrawn member forces a new selection and that a complete batch holds its turn through combined CI and confirmed merge.
 
-Verified locally with Bun 1.4.5 and Git 2.98. Strict Biome, TypeScript, 1,784 Bun tests and 177 offline PC tests passed. The tests used SQLite and simulated GitHub, Stitch and reviewer responses. Production rollout is separate.
+Verified locally with Bun 1.4.5 and Git 2.98. Strict Biome, TypeScript, 1,786 Bun tests and 177 offline PC tests passed. The tests used SQLite and simulated GitHub, Stitch and reviewer responses. Production rollout is separate.

@@ -29,7 +29,12 @@ import { LoopCycle } from "./loop-cycle";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { hasIndividualTurn } from "./project-batch";
-import { importedBatchState, queueReason, selectedMembers } from "./project-evidence";
+import {
+  importedBatchState,
+  queueReason,
+  selectedMembers,
+  selectionAllows,
+} from "./project-evidence";
 import {
   clearIndependentReviews,
   dispatched,
@@ -428,7 +433,8 @@ export class Loops {
     if (!this.cycle || !this.repos.includes(repo)) return true;
     const snap = this.boards.get(repo);
     if (!snap || snap.error || !recentSync(snap.at, Date.now())) return false;
-    if (!snap.board.tasks.some((t) => linksPR(t, num))) return true;
+    if (!snap.board.tasks.some((t) => linksPR(t, num)))
+      return selectionAllows(selectedMembers(importedBatchState(this.db, repo)), num, sha);
     const project = this.loopPRs(repo);
     return (
       !!project &&

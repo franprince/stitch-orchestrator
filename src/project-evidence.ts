@@ -58,6 +58,33 @@ export function selectedMembers(state?: BatchState) {
   return state?.turn ?? [];
 }
 
+// An unlinked PR may use an idle project, but cannot join an existing selection.
+export function selectionAllows(
+  members: ReturnType<typeof selectedMembers>,
+  num: number,
+  sha: string,
+) {
+  return !members.length || members.some((m) => m.pr === num && m.sha === sha);
+}
+
+// External writers must receive the entire reviewed selection. A filtered
+// queue can temporarily omit a member whose own checks are still pending.
+export function completeSelection(
+  db: Database,
+  repo: string,
+  items: { pr: number; head_sha: string }[],
+) {
+  const state = importedBatchState(db, repo);
+  if (state?.active) return false;
+  const members = selectedMembers(state);
+  return (
+    !members.length ||
+    (items.length === (state?.selectedCount ?? members.length) &&
+      items.length === members.length &&
+      members.every((m) => items.some((i) => i.pr === m.pr && i.head_sha === m.sha)))
+  );
+}
+
 export function queueReason(members: { pr: number }[]) {
   return "En cola. El proyecto termina primero " + members.map((m) => "#" + m.pr).join(", ") + ".";
 }

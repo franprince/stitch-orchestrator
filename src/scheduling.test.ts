@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { reviewable } from "./candidate";
+import { workflows } from "./ci-config";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { registeredProject } from "./fixtures/project";
+import { ensureBatchState } from "./project-evidence";
 import { projectUsage } from "./project-planner";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
@@ -273,6 +275,65 @@ function batchQueue(count: number, repo = repos[0]) {
   }
   return { worker, repo, pulls, calls, configure };
 }
+test("a saved Loop selection blocks unrelated manual and automatic reviews until release", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(6);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  ensureBatchState(db);
+  const turn = [{ pr: 1, sha: pulls[0].head.sha, since: now }];
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ turn })]);
+  worker.loopAdmission = (_r, num) => num !== 1;
+  worker.requests.enqueue({ repo, num: 2, sha: pulls[1].head.sha });
+  await worker.tick([repo]);
+  expect(calls).toEqual([]);
+  expect(worker.requests.pending(repo).map((r) => r.num)).toEqual([2]);
+  expect(await worker.plan(repo)).toBeUndefined();
+  db.run("DELETE FROM project_batch_state WHERE repo=?", [repo]);
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].items[0].pr).toBe(2);
+});
+
+test("the external writer rechecks all selected members and heads before launching", async () => {
+  const { worker, repo, pulls } = batchQueue(2);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  ensureBatchState(db);
+  const turn = pulls.map((p) => ({ pr: p.number, sha: p.head.sha, since: now }));
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ turn })]);
+  worker.loopSelected = () => true;
+  const client = worker.client;
+  worker.client = (r) => async (path, method, data) => {
+    const second = pulls[1].head;
+    if (path.startsWith("actions/runs?") && path.includes(second.sha))
+      return {
+        workflow_runs: [
+          {
+            id: 17,
+            status: "in_progress",
+            event: "pull_request",
+            head_sha: second.sha,
+            head_branch: second.ref,
+            path: ".github/workflows/" + workflows[r],
+          },
+        ],
+      };
+    return client(r)(path, method, data);
+  };
+  expect(await worker.plan(repo)).toBeUndefined();
+  worker.client = client;
+  const plan = await worker.plan(repo);
+  expect(plan?.items.map((i) => i.pr)).toEqual([1, 2]);
+  if (!plan) throw Error("Missing selected pair");
+  await worker.launch({ ...plan, items: plan.items.slice(0, 1) });
+  expect(worker.all()).toHaveLength(0);
+  await worker.launch({
+    ...plan,
+    items: plan.items.map((i) => ({ ...i, head_sha: "a".repeat(40) })),
+  });
+  expect(worker.all()).toHaveLength(0);
+});
+
 test("a single session covers five compatible PRs and leaves the rest queued", async () => {
   const { worker, repo, pulls, calls } = batchQueue(8);
   pulls[2].paths = pulls[1].paths;

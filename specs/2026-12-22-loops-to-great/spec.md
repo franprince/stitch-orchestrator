@@ -115,7 +115,7 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 
 ## Batch progress with a waiting Loop review
 
-32. A confirmed CI failure on an original PR keeps its retry reserved. Recheck Loop admission for that PR. Other PRs in the project wait for the [current selection](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time) to finish or be safely released. Other projects remain eligible.
+32. A confirmed CI failure on an original PR keeps its retry reserved. A retry waiting only for scope or Loop approval may yield the project if no CI, PC check or write is outstanding. Recheck admission before retrying. Other PRs in the project wait for the [current selection](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time) to finish or be safely released. Other projects remain eligible.
 33. An automatic recovery queued for an exact PR head may obtain Loop admission on current develop. Only the worker may replace that attempt. A verified file-specific repair can return to the original task once per head, without closure or merge. Reserve one Stitch slot per request, at most one per project per poll. Operator holds stay reserved. For new automatic tasks, the shared planner applies [criterion 19](../2026-12-25-batch-planner/spec.md#automatic-task-starts) independently of integration group size. Only a legacy batch writer without the shared planner caps starts at one batch. Each distinct linked open PR to `develop` and each unfinished task without such a PR uses one place in that batch.
 34. A newer attempt for one sibling in a split recovery must not invalidate a different queued PR. Recheck the full parent snapshot and reject newer attempts or manual requests on the PR under review.
 

@@ -25,7 +25,7 @@ import { LoopReview, type ReviewConfig } from "./loop-review";
 import { classify, oldestPullFirst, type Row } from "./metrics";
 import { defersPR, prBlocks } from "./pr-blocks";
 import { ProjectBatch } from "./project-batch";
-import { batchState, selectedMembers } from "./project-evidence";
+import { batchState, selectedMembers, selectionAllows } from "./project-evidence";
 import { independentReviews } from "./project-planner";
 import { projectRecovery, recoveryKind, recoveryMessage } from "./project-recovery";
 import { currentProject, projectMap } from "./project-registry";
@@ -271,8 +271,9 @@ export class LoopCycle {
   admitted(board: Board, repo: string, num: number, sha: string, base?: string) {
     const approved = this.admittedBase(board, repo, num, sha);
     if (!approved || (base !== undefined && base !== approved)) return false;
-    const selected = selectedMembers(batchState(this.db, repo, board.workspace));
-    return !selected.length || selected.some((m) => m.pr === num && m.sha === sha);
+    const state = batchState(this.db, repo, board.workspace);
+    const selected = selectedMembers(state);
+    return !state || (selected.length > 0 && selectionAllows(selected, num, sha));
   }
 
   // Called inside the effect, so reusing a receipt never takes another turn.

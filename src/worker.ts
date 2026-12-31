@@ -66,6 +66,12 @@ import {
 import { type PCRequest, pcWait, selectionProof, waitingOnPC } from "./pc-ci";
 import { type PlanNote, PlanningNotes } from "./planning-notes";
 import {
+  completeSelection,
+  importedBatchState,
+  selectedMembers,
+  selectionAllows,
+} from "./project-evidence";
+import {
   absentSelection,
   publishSelection,
   refreshSelection,
@@ -1151,8 +1157,10 @@ export class Worker {
     // batches while its prior batch is being recovered or awaiting a guard.
     const reserved = reservations(this.findHeld([r]), r);
     const retrySources = this.retrySources(r);
+    const selected = selectedMembers(importedBatchState(this.q.db, r));
     const jobs = this.q.list().filter((j) => {
       if (j.repo !== r || j.state !== "queued" || j.draft || excluded.has(j.num)) return false;
+      if (!selectionAllows(selected, j.num, j.sha)) return false;
       if (!reserved.has(j.num) && !retrySources.has(j.num)) return true;
       this.recordEligibility(
         r,
@@ -1317,8 +1325,9 @@ export class Worker {
       },
     );
     if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
-    if (earlyReturn) return earlyReturn;
-    if (!items.length) return;
+    if (earlyReturn)
+      return completeSelection(this.q.db, r, earlyReturn.items) ? earlyReturn : undefined;
+    if (!items.length || !completeSelection(this.q.db, r, items)) return;
     if (
       items.length === 1 &&
       !priority &&
@@ -1537,11 +1546,15 @@ export class Worker {
     const reserved = reservations(held, r);
     const owner = projectOwner(reserved);
     const retrySources = this.retrySources(r);
-    const allowed = (pr: number) => !retrySources.has(pr) && (!owner || reserved.get(pr) === owner);
-    const requests = this.requests.pending(r).filter((x) => allowed(x.num));
+    const selected = selectedMembers(importedBatchState(this.q.db, r));
+    const allowed = (pr: number, sha: string) =>
+      selectionAllows(selected, pr, sha) &&
+      !retrySources.has(pr) &&
+      (!owner || reserved.get(pr) === owner);
+    const requests = this.requests.pending(r).filter((x) => allowed(x.num, x.sha));
     if (!owner && !requests.length) {
       const queued = this.store.queuedRepair(r);
-      if (queued && allowed(queued.num)) {
+      if (queued && allowed(queued.num, queued.sha)) {
         const api = this.client(r);
         const { rows, integrating } = await this.openPRs(r, api);
         this.q.replace(r, rows);
@@ -1562,8 +1575,9 @@ export class Worker {
     // These candidates are derived from fresh Loop evidence. Do not persist
     // them as owner requests that would survive disabling automation.
     const automatic =
-      this.loopTargets?.(r).filter((target) => target[assessmentTarget] && allowed(target.num)) ??
-      [];
+      this.loopTargets?.(r).filter(
+        (target) => target[assessmentTarget] && allowed(target.num, target.sha),
+      ) ?? [];
     const automaticSet = new Set(automatic);
     const candidates: {
       request: ReviewRequest;
@@ -1609,7 +1623,7 @@ export class Worker {
       )
       .sort((a, b) => Number(a.changed) - Number(b.changed));
     for (const { b, row } of queue) {
-      if (!row.sha || retrySources.has(row.pr) || requests.some((x) => x.num === row.pr)) continue;
+      if (!row.sha || !allowed(row.pr, row.sha) || requests.some((x) => x.num === row.pr)) continue;
       candidates.push({
         request: { repo: r, num: row.pr, sha: row.sha },
         parent: b,
@@ -2548,6 +2562,7 @@ export class Worker {
     const { [assessmentTarget]: targetId, resumeRepair, automaticReview, expired, ...plan } = input;
     const failedPR = typeof failed === "number" ? failed : failed?.pr;
     if (this.draining() || this.controls.stopped(plan.repo)) return;
+    if (!completeSelection(this.q.db, plan.repo, plan.items)) return;
     if (
       !plan.manual &&
       plan.items.some(
@@ -3286,6 +3301,7 @@ export class Worker {
       this.store.snapshot(b.id) === snapshot &&
       !this.controls.stopped(b.repo) &&
       !this.controls.read().paused &&
+      completeSelection(this.q.db, b.repo, b.items) &&
       b.items.every((i) => this.loopSelected?.(b.repo, i.pr, i.head_sha, b.base_sha));
     const defer = (reason: string) => {
       if (this.replanSelection(b, reason)) {

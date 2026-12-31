@@ -2286,7 +2286,9 @@ test("the final writer yields on CI failure but keeps running checks and uncerta
     ]);
     panel.protectedReviews.advance = async () => outcome;
     await panel.advanceLoopPRs(now);
-    expect(batchState(db, ownRepo, "w")?.separate).toEqual(outcome === "ci_failed" ? [] : [first]);
+    expect(batchState(db, ownRepo, "w")?.separate, outcome).toEqual(
+      outcome === "ci_failed" || outcome === "review_pending" ? [] : [first],
+    );
   }
 });
 
@@ -2480,11 +2482,7 @@ test("the PR view names the saved selection even before a sibling receives a vis
   registeredProject(db, ownRepo);
   ensureBatchState(db);
   const turn = [24, 25].map((pr) => ({ pr, sha: sha(pr), since: Date.now() }));
-  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
-    ownRepo,
-    "w",
-    JSON.stringify({ turn, locked: true }),
-  ]);
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [ownRepo, "w", JSON.stringify({ turn })]);
   const waiting = panel.prDetail(ownRepo, 26)?.pr;
   expect(waiting?.processing?.reason).toContain("#24, #25");
   expect(waiting?.processing?.status).toBe("eligible");

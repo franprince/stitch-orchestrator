@@ -284,7 +284,7 @@ export class ProjectBatch {
   yielded(pr: number) {
     return this.expired.has(pr);
   }
-  // A restart must resume a live CI check or an unconfirmed write even
+  // A restart must resume live reviews, CI or an unconfirmed write even
   // when the original review has already used its idle time allowance.
   reconcile(pr: number, sha: string) {
     const selected = this.state.turn?.find((m) => m.pr === pr && m.sha === sha);

@@ -6715,7 +6715,14 @@ test("an unrelated repair cannot discard a ready single source or verified indiv
 });
 
 test("a compatible group reaches selection before an unrelated repair can take the turn", async () => {
-  for (const mode of ["ready", "changed", "overlap", "missing", "reserved"]) {
+  const scenarios = [
+    { mode: "ready", claims: 4, expected: [8, 9, 11, 12] },
+    { mode: "changed", claims: 3, expected: [8, 9] },
+    { mode: "overlap", claims: 1, expected: [8] },
+    { mode: "missing", claims: 4, expected: [8, 11, 12] },
+    { mode: "reserved", claims: 1, expected: [9] },
+  ];
+  for (const { mode, claims, expected } of scenarios) {
     const { s, effects, insert, tick, rows, review } = bookmarkCodexRotation(
       "bookmark-save",
       4,
@@ -6763,26 +6770,8 @@ test("a compatible group reaches selection before an unrelated repair can take t
       };
       return { action: "hold", note: t.title };
     };
-    await tick(
-      mode === "ready"
-        ? 4
-        : mode === "reserved" || mode === "overlap"
-          ? 1
-          : mode === "changed"
-            ? 3
-            : 4,
-    );
-    expect(selected, mode).toEqual(
-      mode === "ready"
-        ? [8, 9, 11, 12]
-        : mode === "changed"
-          ? [8, 9]
-          : mode === "reserved"
-            ? [9]
-            : mode === "overlap"
-              ? [8]
-              : [8, 11, 12],
-    );
+    await tick(claims);
+    expect(selected, mode).toEqual(expected);
     expect(s.messages, mode).toHaveLength(selected.length ? 0 : 1);
     if (mode === "ready") {
       // The repair waits until the selected batch leaves the queue.
@@ -7123,6 +7112,10 @@ test("the batch collection window runs before review and survives restart", asyn
   await selected.tick();
   expect(selected.allowsReview(repo, 8, head, base)).toBeTrue();
   expect(selected.allowsReview(repo, 8, head, "c".repeat(40))).toBeFalse();
+  expect(selected.allowsReview(repo, 9, head, base)).toBeFalse();
+  // Losing the selection invalidates the handoff, even with a fresh approval.
+  s.db.run("UPDATE project_batch_state SET data='{}' WHERE repo=?", [repo]);
+  expect(selected.allowsReview(repo, 8, head, base)).toBeFalse();
   expect(s.events).toHaveLength(1);
 });
 

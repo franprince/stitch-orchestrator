@@ -37,7 +37,12 @@ import { PostMergeChecks } from "./post-merge";
 import { prBlocks, savePRBlock } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
 import { displayReservation, processingFor, projectRetry } from "./processing";
-import { importedBatchState, runningBotReview, selectedMembers } from "./project-evidence";
+import {
+  importedBatchState,
+  runningBotReview,
+  selectedMembers,
+  selectionAllows,
+} from "./project-evidence";
 import { projectUsage } from "./project-planner";
 import { releaseRunner } from "./project-profiles";
 import type { Repo } from "./queue";
@@ -815,7 +820,7 @@ export class Dashboard {
       .filter(
         (r) =>
           loopCandidate(r) &&
-          (!selected.length || selected.some((m) => m.pr === r.num && m.sha === r.sha)) &&
+          selectionAllows(selected, r.num, r.sha) &&
           (linked.has(r.num) || this.loops?.synchronizing(ownRepo, r.num, r.sha)),
       );
     if (!rows.length) return;
@@ -848,7 +853,7 @@ export class Dashboard {
         const current = (base?: string) => {
           if (!this.configured) return false;
           const live = selectedMembers(importedBatchState(this.worker.q.db, ownRepo));
-          if (live.length && !live.some((m) => m.pr === row.num && m.sha === row.sha)) return false;
+          if (!selectionAllows(live, row.num, row.sha)) return false;
           const admitted = this.loops?.automaticPRs(ownRepo).has(row.num);
           if (
             syncOnly ? admitted || !this.loops?.synchronizing(ownRepo, row.num, row.sha) : !admitted
@@ -931,9 +936,9 @@ export class Dashboard {
             });
           if (result === "review_pending")
             blocks.set(key, {
+              // A required approval can be passive. A running review has its own live receipt.
               reason: "Esperando la revisión requerida en GitHub.",
               manual: false,
-              retainTurn: true,
               retryAt: now + 60_000,
             });
           if (result === "checking")

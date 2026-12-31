@@ -512,10 +512,11 @@ export class OrchestratorReviews {
     const allowed = scope(api, ownRepo, source.item, base, current);
     if (allowed !== "allow") return allowed === "manual" ? "sensitive" : allowed;
     if (pr.base.sha !== base) return this.refresh(api, row, base, pr.base.sha, current);
-    if (pr.requested_reviewers?.length || pr.requested_teams?.length) return "review_pending";
-    const feedback = await this.evidence(api, num, sha, base, !row.codexReview);
+    const requested = pr.requested_reviewers?.length || pr.requested_teams?.length;
+    const feedback = await this.evidence(api, num, sha, base, !row.codexReview && !requested);
     const wait = feedbackWait(feedback);
     if (wait) return wait;
+    if (requested) return "review_pending";
     if (action?.status === "ready" && !feedback.carried)
       return (await this.send(num, sha, current)).result;
     const existing = this.opinion(num, sha, base);

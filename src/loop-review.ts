@@ -395,8 +395,10 @@ export class LoopReview {
         changedWorkflow = additions[0].sha;
       return earlierBase(ancestry, target);
     };
-    if (feedback.running || reviewStatus(row).pending)
+    if (feedback.running || reviewStatus(row).pending) {
+      group?.reconcile(num, sha);
       return retain("Esperando la revisión de GitHub.");
+    }
     if (feedback.summary?.state === "UNKNOWN")
       return feedback.summary.completedWithoutVerdict
         ? hold("La revisión de GitHub terminó sin un veredicto verificable. Falta nueva evidencia.")
