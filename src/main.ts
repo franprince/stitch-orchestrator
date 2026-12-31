@@ -88,7 +88,14 @@ export async function runMain(argv = Bun.argv.slice(2), deps: MainDeps = {}) {
   if (action === "sync") {
     if (!(await refresh())) process.exitCode = 1;
   } else if (action === "cycle") {
-    const result = await runCycle({ q, repos, maxConcurrent, timeoutMs, syncConcurrency, env });
+    const result = await runCycle({
+      q,
+      repos,
+      maxConcurrent,
+      timeoutMs,
+      syncConcurrency,
+      ...(deps.env !== undefined ? { env: deps.env } : {}),
+    });
     for (const err of result.errors) console.error(err.repo, err.num ?? "", err.message);
     if (!result.ok) process.exitCode = 1;
   } else if (action === "serve") {

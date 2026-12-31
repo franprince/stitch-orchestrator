@@ -1433,3 +1433,70 @@ test("injected manual dispatchReview requires explicit credentials and never rec
     else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
   }
 });
+
+test("injected runCycle does not receive implicit process.env secrets when env is omitted", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const prevRoutineToken = process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+  const prevGithubToken = process.env.GITHUB_TOKEN;
+  const prevUnrelated = process.env.UNRELATED_PROC_VALUE;
+  const prevExitCode = process.exitCode;
+
+  const received: Array<Parameters<typeof runBatchReviewCycle>[0]> = [];
+  const stubCycle: typeof runBatchReviewCycle = async (opts) => {
+    received.push(opts);
+    return {
+      ok: true,
+      syncedRepos: [],
+      failedRepos: [],
+      completed: [],
+      dispatched: [],
+      skipped: [],
+      errors: [],
+      snapshot: { pulls: new Map(), feedback: new Map() },
+    };
+  };
+
+  try {
+    process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = "tok_proc";
+    process.env.GITHUB_TOKEN = "gh_proc";
+    process.env.UNRELATED_PROC_VALUE = "proc_only";
+    process.exitCode = 0;
+
+    // Case 1: omitting deps.env must not pass implicit process.env to an injected runCycle.
+    const qImplicit = new Queue();
+    await runMain(["cycle"], {
+      q: qImplicit,
+      repos: [repo],
+      runCycle: stubCycle,
+    });
+
+    expect(received).toHaveLength(1);
+    expect("env" in received[0]!).toBeFalse();
+    expect(received[0]!.env).toBeUndefined();
+
+    // Case 2: providing an explicit deps.env passes only that object, without process.env secrets.
+    const explicitEnv: Record<string, string | undefined> = { REVIEW_CONCURRENCY: "2" };
+    const qExplicit = new Queue();
+    await runMain(["cycle"], {
+      q: qExplicit,
+      repos: [repo],
+      env: explicitEnv,
+      runCycle: stubCycle,
+    });
+
+    expect(received).toHaveLength(2);
+    expect(received[1]!.maxConcurrent).toBe(2);
+    expect(received[1]!.env).toBe(explicitEnv);
+    expect(received[1]!.env?.NIHONGO_RENSHUU_ROUTINE_TOKEN).toBeUndefined();
+    expect(received[1]!.env?.GITHUB_TOKEN).toBeUndefined();
+    expect(received[1]!.env?.UNRELATED_PROC_VALUE).toBeUndefined();
+  } finally {
+    if (prevRoutineToken === undefined) delete process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN;
+    else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
+    if (prevGithubToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevGithubToken;
+    if (prevUnrelated === undefined) delete process.env.UNRELATED_PROC_VALUE;
+    else process.env.UNRELATED_PROC_VALUE = prevUnrelated;
+    process.exitCode = prevExitCode ?? 0;
+  }
+});
