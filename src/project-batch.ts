@@ -430,7 +430,6 @@ export class ProjectBatch {
         }
       }
     }
-    delete this.state.waiting;
     this.lockTurn(selection);
     this.save();
     return "selected";
@@ -445,6 +444,11 @@ export class ProjectBatch {
   }
   // Keep the time already spent by each selected source.
   private lockTurn(selected: Member[], since = this.now) {
+    // A higher-priority visit can yield without advancing the base. Only
+    // consume the collection window when its own member is selected.
+    const waiting = this.state.waiting?.member;
+    if (waiting && selected.some((m) => m.pr === waiting.pr && m.sha === waiting.sha))
+      delete this.state.waiting;
     this.state.turn = selected.map(
       ({ pr, sha }) =>
         this.state.turn?.find((m) => m.pr === pr && m.sha === sha) ?? { pr, sha, since },
@@ -473,6 +477,8 @@ export class ProjectBatch {
     // collection time, never the approval or a reservation.
     if (this.integrating || this.state.separate?.length || !this.current()) return;
     const [value] = this.candidates(() => true);
+    if (this.state.waiting && this.turnPRs.length && !this.inTurn(this.state.waiting.member.pr))
+      return;
     if (value && !this.sameWait(value)) {
       this.state.waiting = { member: member(value), since: this.now, base: value.base };
       this.save();
@@ -519,7 +525,7 @@ export class ProjectBatch {
     if (chosen.length > 1) return true;
     if (this.state.separate?.length) return false;
     if (chosen.length) return this.collected(chosen[0]);
-    return !this.state.waiting && this.individualChecks.length > 0;
+    return this.individualChecks.some((m) => !this.state.waiting || this.inTurn(m.pr));
   }
   reviewed(selected: Member) {
     return (
@@ -640,7 +646,7 @@ export class ProjectBatch {
         delete state.waiting;
       if (!chosen.length) {
         const individual = this.individualChecks.find(valid);
-        if (!state.waiting && individual) {
+        if (individual && (!state.waiting || this.inTurn(individual.pr))) {
           state.separate = [individual];
           state.since = this.now;
           this.lockTurn([individual]);
@@ -663,7 +669,6 @@ export class ProjectBatch {
           state.since = this.now;
         }
         this.lockTurn(chosen.map(member));
-        delete state.waiting;
         this.db
           .transaction(() => {
             this.save();
@@ -673,13 +678,12 @@ export class ProjectBatch {
         return;
       }
       if (chosen.length === 1) {
-        if (!this.sameWait(first))
-          state.waiting = { member: member(first), since: this.now, base: first.base };
         if (this.collected(first)) {
           state.separate = [member(first)];
           state.since = this.now;
           this.lockTurn([member(first)]);
-          delete state.waiting;
+        } else if (!this.sameWait(first)) {
+          state.waiting = { member: member(first), since: this.now, base: first.base };
         }
         this.save();
         return;
@@ -690,7 +694,6 @@ export class ProjectBatch {
         !this.effects.commit(this.repo, () => {
           state.active = { members, id, base: first.base, created: this.now };
           this.lockTurn(members);
-          delete state.waiting;
           this.save();
           return true;
         })

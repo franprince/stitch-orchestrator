@@ -208,3 +208,12 @@ The multiple-summary regression failed on `8626df67` and passed after the fix. S
 - [x] Align the operator guide and panel with the selection rule and run the repository checks.
 
 The first three scheduling regressions failed on `e19e4a52`. All four new regressions and the dashboard wording test passed after implementation. Local verification passed with Bun 1.4.5, Git 2.98.0, strict Biome, TypeScript, 1,817 Bun tests and 177 PC CI tests. External services were simulated. No production rollout.
+
+## Priority follow-up for #436
+
+- [x] Preserve collection deadlines across interruptions and verify head/base changes.
+- [x] Test stale votes, legacy snapshots, renewed offers and CI recovery between inspections.
+- [x] Cover failed non-PC reviews, share approval logic and align operator guidance.
+- [x] Run the local checks against the updated planner and review its diff against develop.
+
+The five reported regressions reproduced on `1c390710`. Also checked that a saved deadline does not block individual CI. Strict Biome, TypeScript, 1,823 Bun tests and 177 PC CI tests passed locally with simulated external services. No deployment.

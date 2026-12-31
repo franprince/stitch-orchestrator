@@ -125,3 +125,7 @@ Use the current head’s summary to date the response when earlier summaries rem
 ## Prefer finished checks and approvals
 
 Use the existing GitHub rollup, review receipts and Loop admission for the current revision to order the next selection in LoopCycle. Check known base mismatches and retain one-shot revalidation and rotation. Choose peers before dispatch from the same stage without the collection delay for ready PRs. Keep the writer's independent verification, project rotation, current turn and deadlines. Update operator guidance and the approved PR row in Tareas.
+
+## Priority follow-up for #436
+
+Keep the pending collection in ProjectBatch across unrelated inspections. In LoopCycle separate observed progress, verified review receipts and PC offer expiry. Apply the same evidence checks before grouping older snapshots. Exercise criteria 17, 20, 29 and 32 with simulated polls, including a renewal and a CI transition outside the inspection budget. Share the approval predicate between scheduling and the dashboard.

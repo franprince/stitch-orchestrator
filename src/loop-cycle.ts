@@ -105,6 +105,8 @@ const admissionLifetime = 15 * 60_000;
 const progressRank = 1.9;
 type ProgressVisit = {
   receipt?: string;
+  expired: boolean;
+  superseded: boolean;
   green: boolean;
   approved: boolean;
   retryAt?: number;
@@ -527,7 +529,9 @@ export class LoopCycle {
       const visit = progress.get(t.id);
       return (visit?.green ? 2 : 0) + (visit?.approved ? 1 : 0);
     };
-    const readyMembers = new Set<string>();
+    // Leave room for pending results and repairs on pre-sync snapshots.
+    let undatedApprovals = 0;
+    const deferredApprovals = new Set<string>();
     let returned: string | undefined;
     if (group) {
       for (const t of relevant
@@ -550,38 +554,48 @@ export class LoopCycle {
         const green = confirmed(row) || (currentBase && row.ciHead === row.sha);
         const feedback = reviewStatus(row);
         const botApproval = currentBase && feedback.approved;
-        if (row.createdAt || tip || green || botApproval) {
-          if (group.integrating || t.state !== "COMPLETED" || row.base !== "develop") continue;
-          const vote = job?.sha === row.sha && job.approved ? job : undefined;
+        const last = this.inspectedProgress.get(visitKey(t));
+        // Observe a loss even if the inspection budget runs out before this PR.
+        // Only an actual inspection consumes the next successful transition.
+        if (last && !green) last.green = false;
+        const legacy = !row.createdAt && !tip && !row.baseSha && !green && !botApproval;
+        const vote = job?.sha === row.sha && job.approved ? job : undefined;
+        if (
+          !group.integrating &&
+          t.state === "COMPLETED" &&
+          row.base === "develop" &&
+          !feedback.blocked
+        ) {
           const knownBase = tip ?? row.baseSha;
-          const reviewedBase = vote?.base ?? this.admittedBase(board, repo, n, row.sha);
+          const matchesBase = (value?: string | null) =>
+            !!value && (!knownBase || value === knownBase);
+          const currentVote = matchesBase(vote?.base);
           const approved =
-            botApproval || !!(reviewedBase && (!knownBase || reviewedBase === knownBase));
-          // A tip change can wake a previously inspected approval once for
-          // revalidation. An already stale receipt cannot win a new turn.
-          const recheck = vote && tip && this.inspectedProgress.has(visitKey(t));
+            botApproval || currentVote || matchesBase(this.admittedBase(board, repo, n, row.sha));
+          if (last && !approved) last.approved = false;
+          // Only a previously verified vote can follow a moving tip for
+          // revalidation. A late vote against an old base earns no visit.
+          const recheck = vote && vote.receipt === last?.receipt && tip && tip !== last.tip;
           const offer = !job ? this.effects.resumableReview(repo, n, row.sha) : undefined;
-          // The PC rejects a superseded base or an expired lease. Give each
-          // reason one visit per tip. A renewal alone must not restore priority.
-          const superseded = offer?.queued && tip && offer.base !== tip;
-          const expired = offer?.queued && offer.created <= pcOfferCutoff(now);
-          if ((green || approved || recheck || superseded || expired) && !feedback.blocked)
+          const superseded = !!(offer?.queued && tip && offer.base !== tip);
+          const expired = !!offer?.queued && offer.created <= pcOfferCutoff(now);
+          if (green || approved || recheck || superseded || expired) {
             progress.set(t.id, {
-              receipt:
-                vote?.receipt ?? (superseded ? "superseded" : expired ? "expired" : undefined),
+              receipt: currentVote || recheck ? vote?.receipt : undefined,
+              expired,
+              superseded,
               green,
               approved,
               retryAt: retries.get(n),
               tip,
               reviewOnly: peers.has(t.id),
             });
-          continue;
+            if (legacy && approved && undatedApprovals++ >= 2) deferredApprovals.add(t.id);
+          }
         }
-        if (!job || job.sha !== row.sha) continue;
-        if (t.state === "COMPLETED" && job.approved) {
-          // Active members already have priority. Only consider new approvals after the group finishes.
-          if (!group.integrating && readyMembers.size < 2) readyMembers.add(t.id);
-        } else if (
+        if (!legacy || !job || job.sha !== row.sha || (t.state === "COMPLETED" && job.approved))
+          continue;
+        if (
           !returned &&
           job.pcResult &&
           !group.priority(n, row.sha) &&
@@ -631,11 +645,13 @@ export class LoopCycle {
       // A new approval, green CI or elapsed wait earns one inspection,
       // never admission. A passive result goes back into rotation.
       const next = progress.get(t.id);
-      if (next) {
+      if (next && !deferredApprovals.has(t.id)) {
         const last = this.inspectedProgress.get(visitKey(t));
         if (
           !last ||
-          last.receipt !== next.receipt ||
+          (next.receipt && last.receipt !== next.receipt) ||
+          (next.expired && !last.expired) ||
+          (next.superseded && !last.superseded) ||
           (next.tip && next.tip !== last.tip) ||
           (last.reviewOnly && !next.reviewOnly) ||
           (next.green && !last.green) ||
@@ -653,18 +669,20 @@ export class LoopCycle {
       if (row?.state === "OPEN" && row.createdAt) {
         const visited = this.recent.get(visitKey(t));
         const job = prior.get(row.num);
-        return visited && !(job?.sha === row.sha && job.created > visited) ? 0 : 1.6;
+        // Approvals already went through the base check above. A recent
+        // timestamp alone cannot make an obsolete vote actionable again.
+        const reply = job?.sha === row.sha && !job.approved && job.created > (visited ?? 0);
+        return !visited || reply ? 1.6 : 0;
       }
       if (peers.size) return 0;
       // Legacy snapshots without creation times keep receipt priorities.
-      // An incompatible approval or a result ref without a verdict can
-      // otherwise take the last slot on every cycle. Keep ordinary rotation
+      // A result ref without a verdict can otherwise take the last slot
+      // on every cycle. Keep ordinary rotation
       // after a real visit, never demote a new request or a selected member.
-      if (group && t.pr && (readyMembers.has(t.id) || pending.has(t.id))) {
+      if (group && t.pr && pending.has(t.id)) {
         const visited = this.recent.get(visitKey(t));
         if (visited && visited > revisitAfter && visited > prior.get(t.pr)!.created) return 0;
       }
-      if (readyMembers.has(t.id)) return 1.5;
       if (t.id === returned) return 1.25;
       if (pending.has(t.id)) return 1;
       if (t.pr && synchronized.has(t.pr)) return 0.9;
@@ -1289,8 +1307,17 @@ export class LoopCycle {
           waiting(t, group!.waitingReason());
           continue;
         }
-        if (visitProgress) this.inspectedProgress.set(visit, visitProgress);
-        else this.inspectedProgress.delete(visit);
+        const last = this.inspectedProgress.get(visit);
+        if (visitProgress) {
+          // Renewing an offer or observing other progress cannot reset a
+          // lease reason already handled on this revision and develop tip.
+          if (last && (!visitProgress.tip || visitProgress.tip === last.tip)) {
+            visitProgress.expired ||= last.expired;
+            visitProgress.superseded ||= last.superseded;
+            visitProgress.tip ??= last.tip;
+          }
+          this.inspectedProgress.set(visit, visitProgress);
+        } else if (last && !last.expired && !last.superseded) this.inspectedProgress.delete(visit);
         // Waiting for quota keeps a turn already taken. Only a recorded
         // offer can take a new one.
         const offered =

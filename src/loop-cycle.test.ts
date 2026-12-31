@@ -6735,7 +6735,9 @@ test("a compatible group reaches selection before an unrelated repair can take t
     insert(9, "approve", sha(9));
     insert(10, mode === "changed" ? "approve" : "repair", sha(10));
     if (mode === "changed") s.board.tasks = s.board.tasks.filter((t) => t.pr! <= 10);
-    if (mode === "ready") {
+    // The fixed group must start with four peers at the same stage even
+    // when one of them later fails to offer a fresh approval.
+    if (mode === "ready" || mode === "missing") {
       insert(11, "approve", sha(11));
       insert(12, "approve", sha(12));
     }
@@ -8411,31 +8413,38 @@ test("only current evidence raises a PR above other approvals", async () => {
   insert(10, "approve", head, { base: "d".repeat(40) });
   insert(12, "approve", "e".repeat(40));
   insert(13, "approve", head, { failed: true });
+  insert(14, "approve", head, { provider: "claude", failed: true });
   insert(17, "approve");
   expect(await tick()).toEqual([15, 17, 8, 9]);
 });
 
-test("a ready selection uses compatible peers at the same stage without collecting new work", async () => {
-  for (const expected of [[16], [16, 17]]) {
-    const { s, project, rows, tick, review, insert } = bookmarkCodexRotation(
-      "bookmark-save",
-      4,
-      (n) => "src/" + n + ".ts",
-    );
-    for (const row of rows) {
-      row.createdAt = "2026-12-15T00:00:00Z";
-      row.sha = row.num.toString(16).padStart(40, "0");
-      if (expected.includes(row.num)) insert(row.num, "approve", row.sha);
-    }
-    const visited: number[] = [];
-    review.inspect = async (_r, _b, t) => {
+function selectionRotation() {
+  const fixture = bookmarkCodexRotation("bookmark-save", 4, (n) => "src/" + n + ".ts");
+  for (const row of fixture.rows) {
+    row.createdAt = "2026-12-15T00:00:00Z";
+    row.developOid = base;
+    row.sha = row.num.toString(16).padStart(40, "0");
+  }
+  const row = (n: number) => fixture.rows.find((r) => r.num === n)!;
+  const visited: number[] = [];
+  const retain = () => {
+    fixture.review.inspect = async (_r, _b, t) => {
       visited.push(t.pr!);
       return { action: "hold", note: "checking", retainTurn: true };
     };
+  };
+  return { ...fixture, row, retain, visited };
+}
+
+test("a ready selection uses compatible peers at the same stage without collecting new work", async () => {
+  for (const expected of [[16], [16, 17]]) {
+    const { s, project, row, tick, insert, retain, visited } = selectionRotation();
+    for (const n of expected) insert(n, "approve", row(n).sha);
+    retain();
     await tick(expected.length);
     expect(visited).toEqual(expected);
     expect(batchState(s.db, project, "w")?.turn?.map((m) => m.pr)).toEqual(expected);
-    rows.find((r) => r.num === 8)!.ciHead = rows.find((r) => r.num === 8)!.sha;
+    row(8).ciHead = row(8).sha;
     visited.length = 0;
     await tick(expected.length);
     expect(visited).toEqual(expected);
@@ -8443,17 +8452,7 @@ test("a ready selection uses compatible peers at the same stage without collecti
 });
 
 test("fresh confirmations match both revisions and a green PR can end an uncommitted collection", async () => {
-  const { s, project, rows, tick, review } = bookmarkCodexRotation(
-    "bookmark-save",
-    4,
-    (n) => "src/" + n + ".ts",
-  );
-  for (const row of rows) {
-    row.createdAt = "2026-12-15T00:00:00Z";
-    row.developOid = base;
-    row.sha = row.num.toString(16).padStart(40, "0");
-  }
-  const row = (n: number) => rows.find((r) => r.num === n)!;
+  const { s, project, row, tick, retain, visited } = selectionRotation();
   const first = s.board.tasks.find((t) => t.pr === 8)!;
   const tasks = s.board.tasks;
   s.board.tasks = [first];
@@ -8474,12 +8473,129 @@ test("fresh confirmations match both revisions and a green PR can end an uncommi
   });
   expect(confirmChecks(s.db, pendingChecks(s.db, [project])[0].id)).toBeTrue();
   row(16).ciHead = row(16).sha;
-  const visited: number[] = [];
-  review.inspect = async (_r, _b, t) => {
-    visited.push(t.pr!);
-    return { action: "hold", note: "reviewing", retainTurn: true };
-  };
+  retain();
   await tick(1);
   expect(visited).toEqual([16]);
   expect(batchState(s.db, project, "w")?.turn?.map((m) => m.pr)).toEqual([16]);
+});
+
+test("a passive green PR preserves the original collection deadline", async () => {
+  const { s, project, row, tick } = selectionRotation();
+  const tasks = s.board.tasks;
+  const realNow = Date.now;
+  const start = realNow();
+  try {
+    Date.now = () => start;
+    s.board.tasks = tasks.filter((t) => t.pr === 8);
+    expect(await tick(1)).toEqual([]);
+    Date.now = () => start + 240000;
+    s.board.tasks = tasks.filter((t) => t.pr === 8 || t.pr === 16);
+    row(16).ciHead = row(16).sha;
+    expect(await tick(2)).toEqual([16]);
+    expect(batchState(s.db, project, "w")?.waiting?.since).toBe(start);
+    Date.now = () => start + 300000;
+    s.board.tasks = tasks.filter((t) => t.pr === 8);
+    expect(await tick(1)).toEqual([8]);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("a late approval against another base cannot wake an inspected green PR", async () => {
+  for (const stillGreen of [true, false]) {
+    const { s, rows, insert, tick } = bookmarkCodexRotation();
+    for (const r of rows) {
+      r.developOid = base;
+      r.createdAt = new Date(Date.UTC(2026, 0, 18 - r.num)).toISOString();
+    }
+    const row = rows.find((r) => r.num === 17)!;
+    row.ciHead = head;
+    expect(await tick()).toEqual([17, 16, 15, 14]);
+    if (!stillGreen) row.ciHead = undefined;
+    insert(17, "approve", head, { base: "d".repeat(40) });
+    s.db.run("UPDATE loop_effects SET created=? WHERE id='receipt17'", [Date.now() + 1]);
+    expect(await tick()).toEqual([13, 12, 11, 10]);
+  }
+});
+
+test("losing green outside the inspection budget allows one visit on recovery", async () => {
+  const { rows, tick } = bookmarkCodexRotation();
+  for (const r of rows) r.createdAt = "2026-12-15T00:00:00Z";
+  const row = rows.find((r) => r.num === 17)!;
+  row.ciHead = head;
+  expect(await tick()).toEqual([17, 8, 9, 10]);
+  row.ciHead = undefined;
+  expect(await tick()).toEqual([11, 12, 13, 14]);
+  row.ciHead = head;
+  expect((await tick())[0]).toBe(17);
+  expect((await tick())[0]).not.toBe(17);
+});
+
+test("renewing a PC offer cannot restore its expiry priority on the same tip", async () => {
+  for (const green of [true, false]) {
+    const { s, rows, tick, insert } = bookmarkCodexRotation();
+    for (const r of rows) {
+      r.createdAt = "2026-12-15T00:00:00Z";
+      r.developOid = base;
+      if (green && r.num === 17) r.ciHead = head;
+    }
+    insert(17, undefined, head, { claim: undefined });
+    const offer = (age: number) =>
+      s.db.run("UPDATE loop_effects SET state='retry', created=? WHERE id='receipt17'", [
+        Date.now() - age,
+      ]);
+    offer(310000);
+    expect(await tick()).toEqual([17, 8, 9, 10]);
+    offer(1000);
+    expect(await tick()).toEqual([11, 12, 13, 14]);
+    // Equal visit timestamps can put #17 on either side of the window.
+    if (!(await tick()).includes(17)) expect(await tick()).toContain(17);
+    offer(310000);
+    expect((await tick())[0]).not.toBe(17);
+    for (const r of rows) r.developOid = "c".repeat(40);
+    expect((await tick())[0]).toBe(17);
+  }
+});
+
+test("undated approvals respect known bases and only join matching peers", async () => {
+  const { rows, insert, row, tick, retain, visited } = selectionRotation();
+  for (const r of rows) {
+    r.createdAt = undefined;
+    r.developOid = undefined;
+    r.baseSha = base;
+  }
+  insert(15, "approve", row(15).sha, { base: "d".repeat(40) });
+  insert(16, "approve", row(16).sha);
+  insert(17, "approve", row(17).sha);
+  retain();
+  await tick(2);
+  expect(visited).toEqual([16, 17]);
+});
+
+test("a preserved collection cannot block individual CI for the selected PR", async () => {
+  const { s, project, row, tick, review } = selectionRotation();
+  const tasks = s.board.tasks;
+  s.board.tasks = tasks.filter((t) => t.pr === 8);
+  expect(await tick(1)).toEqual([]);
+  const original = batchState(s.db, project, "w")?.waiting;
+  expect(original?.member.pr).toBe(8);
+  s.board.tasks = tasks;
+  row(16).ciHead = row(16).sha;
+  review.inspect = async (
+    _repo,
+    _board,
+    _task,
+    current,
+    _block,
+    _current,
+    _verified,
+    { group },
+  ) => {
+    group!.individual(current!.num, current!.sha);
+    return { action: "hold", note: "checking" };
+  };
+  await tick(1);
+  const state = batchState(s.db, project, "w");
+  expect(state?.separate?.[0]?.pr).toBe(16);
+  expect(state?.waiting).toEqual(original);
 });
