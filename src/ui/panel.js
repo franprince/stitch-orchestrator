@@ -1938,7 +1938,11 @@ function canUseSnapshotList(groups) {
     !category &&
     !$("search").value.trim() &&
     filterKeys.every((id) => !$(id).value) &&
-    Array.isArray(groups ? (data.batchResults?.items ?? data.batches) : data.rows) &&
+    (groups
+      ? batchView() === "overview"
+        ? Array.isArray(data.batchResults?.items) && Array.isArray(data.projectMap?.items)
+        : !data.batchResults && Array.isArray(data.batches)
+      : Array.isArray(data.rows)) &&
     (overview() ||
       groups ||
       !data.rows.some(
@@ -1948,21 +1952,19 @@ function canUseSnapshotList(groups) {
 }
 function snapshotListPage(groups) {
   if (overview()) return data.merges ?? { items: [], total: 0, unavailable: true };
-  if (groups && data.batchResults) {
+  if (groups && batchView() === "overview" && data.batchResults && data.projectMap) {
     const current = data.projectMap;
     return {
       ...data.batchResults,
-      running: current?.items ?? [],
-      work: current?.work,
-      unblockTargets: current?.unblockTargets ?? [],
-      unblockCount: current?.unblockCount ?? 0,
+      running: current.items,
+      work: current.work,
+      unblockTargets: current.unblockTargets ?? [],
+      unblockCount: current.unblockCount ?? 0,
     };
   }
   const pageSize = groups ? 6 : 10;
-  const items = groups ? (data.batchResults?.items ?? data.batches) : data.rows;
-  const total = groups
-    ? (data.batchResults?.total ?? data.batchesTotal ?? items.length)
-    : (data.rowsTotal ?? items.length);
+  const items = groups ? (data.batches ?? []) : data.rows;
+  const total = groups ? (data.batchesTotal ?? items.length) : (data.rowsTotal ?? items.length);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   return {
     items,

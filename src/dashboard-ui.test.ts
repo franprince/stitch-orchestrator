@@ -641,3 +641,206 @@ test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and dedu
     processingSpy.mockRestore();
   }
 });
+
+test("panel.js grouped list only reuses batchResults in overview with projectMap and fetches full list + pagination outside overview", async () => {
+  const worker = new Worker(new Queue());
+  const repos = ["alpha", "beta"];
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    repos,
+    [],
+    new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
+  );
+  const now = Date.now();
+  for (let i = 1; i <= 8; i++) {
+    worker.save(
+      {
+        repo: i % 2 === 0 ? "beta" : "alpha",
+        id: `done-${i}`,
+        attempt: 1,
+        base_sha: "b".repeat(40),
+        started: now - (20 - i) * 1000,
+        state: "done",
+        pr: 100 + i,
+        items: [{ pr: i, head_sha: `${i}`.repeat(40).slice(0, 40), paths: [`src/d${i}.ts`] }],
+      },
+      "done",
+    );
+  }
+  worker.save(
+    {
+      repo: "alpha",
+      id: "active-1",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 2000,
+      state: "checking",
+      pr: 201,
+      items: [{ pr: 21, head_sha: "a".repeat(40), paths: ["src/a1.ts"] }],
+    },
+    "checking",
+  );
+  worker.save(
+    {
+      repo: "beta",
+      id: "active-2",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 1000,
+      state: "merging",
+      pr: 202,
+      items: [{ pr: 22, head_sha: "c".repeat(40), paths: ["src/a2.ts"] }],
+    },
+    "merging",
+  );
+
+  const snap = panel.snapshot(token) as Record<string, any>;
+  const source = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const start = source.indexOf("function batchView()");
+  const end = source.indexOf("function listHeader(");
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+
+  const filterKeys = [
+    "stage",
+    "state",
+    "eligibility",
+    "base",
+    "review",
+    "level",
+    "model",
+    "verdict",
+  ];
+  const controls = new Map<string, { value: string }>(
+    ["repo", "order", "search", ...filterKeys].map((id) => [id, { value: "" }]),
+  );
+  const $ = (id: string) => controls.get(id) ?? { value: "" };
+  const mapFilters = ["search", "stage", "level", "model", "verdict"].map($);
+  const state = {
+    data: snap,
+    loose: false,
+    failedMap: false,
+    processingFilter: "",
+    page: 0,
+    category: "",
+    hash: "#procesamiento",
+  };
+  const api = new Function(
+    "$",
+    "mapFilters",
+    "filterKeys",
+    "integratedHash",
+    "overview",
+    "discardedSource",
+    "state",
+    `
+    let data = state.data;
+    let loose = state.loose;
+    let failedMap = state.failedMap;
+    let processingFilter = state.processingFilter;
+    let page = state.page;
+    let category = state.category;
+    const location = { get hash() { return state.hash; } };
+    const sync = () => {
+      data = state.data;
+      loose = state.loose;
+      failedMap = state.failedMap;
+      processingFilter = state.processingFilter;
+      page = state.page;
+      category = state.category;
+    };
+    ${source.slice(start, end)}
+    return {
+      batchView: () => { sync(); return batchView(); },
+      canUseSnapshotList: (g) => { sync(); return canUseSnapshotList(g); },
+      snapshotListPage: (g) => { sync(); return snapshotListPage(g); },
+      buildListUrl: (g) => { sync(); return buildListUrl(g); },
+    };
+    `,
+  )(
+    $,
+    mapFilters,
+    filterKeys,
+    "#prs-integrados",
+    () => false,
+    () => false,
+    state,
+  ) as {
+    batchView: () => string;
+    canUseSnapshotList: (groups: boolean) => boolean;
+    snapshotListPage: (groups: boolean) => any;
+    buildListUrl: (groups: boolean) => string;
+  };
+
+  // In overview with both batchResults and projectMap, snapshot reuse preserves active + done batches.
+  expect(api.batchView()).toBe("overview");
+  expect(api.canUseSnapshotList(true)).toBeTrue();
+  const overviewPage = api.snapshotListPage(true);
+  expect(overviewPage.running.map((b: { id: string }) => b.id)).toEqual(["active-2", "active-1"]);
+  expect(overviewPage.items).toHaveLength(6);
+  expect(overviewPage.total).toBe(8);
+
+  // Without projectMap, partial batchResults must not be reused (would drop active batches).
+  state.data = { ...snap, projectMap: undefined };
+  expect(api.batchView()).toBe("overview");
+  expect(api.canUseSnapshotList(true)).toBeFalse();
+  const partialFallback = api.snapshotListPage(true);
+  expect(partialFallback.items).toEqual([]);
+  expect(partialFallback.total).toBe(0);
+  const overviewFetchUrl = new URL(api.buildListUrl(true), origin);
+  expect(overviewFetchUrl.pathname).toBe("/dashboard/batches");
+  const overviewFetched = panel.listBatches(overviewFetchUrl.searchParams);
+  expect(overviewFetched.running?.map((b) => b.id)).toEqual(["active-2", "active-1"]);
+  expect(overviewFetched.items).toHaveLength(6);
+  expect(overviewFetched.total).toBe(8);
+  expect(overviewFetched.pages).toBe(2);
+
+  // Outside overview (stage=active -> map=current), partial batchResults is never reused; query fetches active batches.
+  state.data = snap;
+  controls.get("stage")!.value = "active";
+  expect(api.batchView()).toBe("current");
+  expect(api.canUseSnapshotList(true)).toBeFalse();
+  expect(api.snapshotListPage(true).items).toEqual([]);
+  expect(api.snapshotListPage(true).total).toBe(0);
+  const activeUrl = new URL(api.buildListUrl(true), origin);
+  expect(activeUrl.searchParams.get("map")).toBe("current");
+  const activeFetched = panel.listBatches(activeUrl.searchParams);
+  expect(activeFetched.items.map((b) => b.id)).toEqual(["active-2", "active-1"]);
+  expect(activeFetched.total).toBe(2);
+  expect(activeFetched.pages).toBe(1);
+
+  // Outside overview (failedMap -> map=failed), partial batchResults is never reused.
+  controls.get("stage")!.value = "";
+  state.failedMap = true;
+  expect(api.batchView()).toBe("failed");
+  expect(api.canUseSnapshotList(true)).toBeFalse();
+  expect(api.snapshotListPage(true).items).toEqual([]);
+  expect(api.snapshotListPage(true).total).toBe(0);
+
+  // Non-overview full batch list (no batchResults / no data.batches) fetches complete items + pagination (active + done).
+  state.failedMap = false;
+  state.data = { ...snap, batchResults: undefined };
+  expect(api.batchView()).toBe("");
+  expect(api.canUseSnapshotList(true)).toBeFalse();
+  const page0Url = new URL(api.buildListUrl(true), origin);
+  expect(page0Url.searchParams.get("map")).toBeNull();
+  const page0 = panel.listBatches(page0Url.searchParams);
+  expect(page0.items.map((b) => b.id)).toEqual([
+    "active-2",
+    "active-1",
+    "done-8",
+    "done-7",
+    "done-6",
+    "done-5",
+  ]);
+  expect(page0.total).toBe(10);
+  expect(page0.pages).toBe(2);
+
+  state.page = 1;
+  const page1Url = new URL(api.buildListUrl(true), origin);
+  const page1 = panel.listBatches(page1Url.searchParams);
+  expect(page1.items.map((b) => b.id)).toEqual(["done-4", "done-3", "done-2", "done-1"]);
+  expect(page1.total).toBe(10);
+  expect(page1.pages).toBe(2);
+});
