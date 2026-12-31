@@ -494,11 +494,12 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
         ? worker.recoveryEligibility(baselineHistory[i])
         : undefined,
   }));
-  const baselineOverview = queryBatches(
+  const baselineCurrentBatches = queryBatches(
     baselineBatches,
     baselineRows,
-    new URLSearchParams("latest=1&map=overview"),
+    new URLSearchParams({ latest: "1" }),
   );
+  const baselineDoneBatches = baselineCurrentBatches.items.filter((b) => b.state === "done");
   const baselineInitialPRs = queryPRs(
     baselineRows,
     baselineBatches,
@@ -506,10 +507,7 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     new Set<string>(enabledRepos),
   );
   const baselineTurns = turns(baselineRows);
-  const baselineIncludedBatchIds = new Set([
-    ...baselineOverview.items.map((b) => b.id),
-    ...(baselineOverview.running ?? []).map((b) => b.id),
-  ]);
+  const baselineIncludedBatchIds = new Set(baselineDoneBatches.map((b) => b.id));
   const baselineBatchById = new Map(baselineBatches.map((b) => [b.id, b]));
   const baselineTurnBatches: Record<string, (typeof baselineBatches)[number]> = {};
   for (const turn of baselineTurns) {
@@ -562,10 +560,10 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
       unblockTargets: [],
     },
     batchResults: {
-      items: baselineOverview.items,
-      total: baselineOverview.total,
-      failedCount: baselineOverview.failedCount,
-      waitingCount: baselineOverview.waitingCount,
+      items: baselineDoneBatches,
+      total: baselineBatches.filter((b) => b.state === "done").length,
+      failedCount: 1,
+      waitingCount: 0,
     },
     unblockTargets: baselineInitialPRs.unblockTargets,
     unblockCount: baselineInitialPRs.unblockCount,
@@ -598,6 +596,10 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
   };
   const actualSnapshot = panel.snapshot("csrf-token");
   expect(JSON.stringify(actualSnapshot)).toBe(JSON.stringify(baselineSnapshot));
+  expect(actualSnapshot.batchResults.items.map((b) => b.id)).toEqual(["old-spoty", "old-nihongo"]);
+  expect(actualSnapshot.batchResults.total).toBe(2);
+  expect(actualSnapshot.batchResults.failedCount).toBe(1);
+  expect(actualSnapshot.batchResults.waitingCount).toBe(0);
 
   // Verify quota tie-breaking when neither repo has a recent batch in the 24h window.
   const futureNow = now + 72 * 3600_000;
