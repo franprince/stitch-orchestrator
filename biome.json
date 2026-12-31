@@ -507,6 +507,37 @@
           }
         }
       }
+    },
+    {
+      "includes": ["src/ui/activity.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "activityBoard",
+          "data",
+          "dependabotStates",
+          "div",
+          "el",
+          "fetchDashboard",
+          "icon",
+          "modelName",
+          "overview",
+          "renderCapacity",
+          "reviewActivityTitle",
+          "reviewInProgress",
+          "reviewStages",
+          "showDetail",
+          "span",
+          "stages"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
     }
   ]
 }
