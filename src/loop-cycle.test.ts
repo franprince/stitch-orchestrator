@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { inspectSource } from "./candidate";
 import { sensitivePatch } from "./eligibility";
+import { checkRun, commitsWithRollup, rollup } from "./fixtures/ci-rollup";
 import { registeredProject } from "./fixtures/project";
 import { type API, GitHubError, selectionAPI } from "./github";
 import {
@@ -7392,7 +7393,7 @@ test("dated approvals and finished checks resume once before ordinary rotation i
     insert(10, "approve", head, { failed: true });
     expect(await tick()).toEqual([9, 11, 12, 13]);
     const row = rows.find((r) => r.num === 11)!;
-    row.ciHead = head;
+    row.ciPassedHead = head;
     expect(await tick()).toEqual([11, 14, 15, 16]);
     expect((await tick())[0]).toBe(17);
     expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
@@ -7558,7 +7559,7 @@ test("a matching approval still wakes once on green CI more than an hour after t
   insert(9, "approve");
   expect((await tick())[0]).toBe(9);
   s.db.run("UPDATE loop_effects SET created=? WHERE id='receipt9'", [Date.now() - 61 * 60000]);
-  rows.find((r) => r.num === 9)!.ciHead = head;
+  rows.find((r) => r.num === 9)!.ciPassedHead = head;
   expect(await tick()).toEqual([9, 12, 13, 14]);
   expect((await tick())[0]).toBe(15);
 });
@@ -8420,13 +8421,13 @@ test("all worker roles prioritize CI plus approval, CI alone, then approval and 
     for (const row of rows) {
       row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
       row.developOid = base;
-      if ([13, 15, 16].includes(row.num)) row.ciHead = row.sha;
+      if ([13, 15, 16].includes(row.num)) row.ciPassedHead = row.sha;
     }
     insert(17, "approve");
     insert(16, "approve");
     expect(await tick()).toEqual([16, 13, 15, 17]);
     expect(await tick()).toEqual([8, 9, 10, 11]);
-    rows.find((r) => r.num === 17)!.ciHead = head;
+    rows.find((r) => r.num === 17)!.ciPassedHead = head;
     expect((await tick())[0]).toBe(17);
     expect((await tick())[0]).not.toBe(17);
   }
@@ -8437,9 +8438,9 @@ test("only current evidence raises a PR above other approvals", async () => {
   for (const row of rows) {
     row.createdAt = "2026-12-15T00:00:00Z";
     row.developOid = base;
-    if (row.num === 8) row.ciHead = "b".repeat(40);
+    if (row.num === 8) row.ciPassedHead = "b".repeat(40);
     if (row.num === 9) {
-      row.ciHead = head;
+      row.ciPassedHead = head;
       row.baseSha = "c".repeat(40);
     }
     if (row.num === 11) row.codexReview = "COMMENTED";
@@ -8469,13 +8470,69 @@ function selectionRotation(project = "bookmark-save", size = 4) {
     };
   };
   const greenDuringTurn = async (count: number) => {
-    row(8).ciHead = row(8).sha;
+    row(8).ciPassedHead = row(8).sha;
     visited.length = 0;
     await fixture.tick(count);
     return visited;
   };
   return { ...fixture, row, retain, visited, greenDuringTurn };
 }
+
+test("skipped checks cannot displace approved work on either worker", async () => {
+  for (const [role, project] of [
+    ["projects", "spoty-stats"],
+    ["maintainer", ownRepo],
+  ] as const) {
+    for (const conclusion of ["SKIPPED", "SUCCESS"]) {
+      const { s, row, insert, retain, tick, visited } = selectionRotation(project);
+      bindRole(s.db, role, [project]);
+      insert(8, "approve", row(8).sha);
+      // A previously stored aggregate-only success must not outrank the approval.
+      Object.assign(row(15), { ciHead: row(15).sha });
+      const candidate = row(16);
+      const nodes =
+        role === "projects"
+          ? [
+              checkRun("verify", conclusion, "deployment-persistence.yml"),
+              checkRun("Stitch verify", "SUCCESS", "stitch-ci.yml"),
+            ]
+          : [
+              checkRun("Verify", conclusion),
+              checkRun("Build and smoke test container", "SUCCESS", "container-release.yml"),
+            ];
+      const metrics = new Metrics(s.db, {});
+      const pull = {
+        updatedAt: "2026-12-15T00:00:00Z",
+        isDraft: false,
+        isCrossRepository: false,
+        number: 16,
+        headRefOid: candidate.sha,
+        baseRefOid: base,
+        baseRefName: "develop",
+        headRefName: "stitch/task-16",
+        state: "OPEN",
+        title: "Change",
+        additions: 1,
+        deletions: 0,
+        files: { totalCount: 1, nodes: [{ path: "src/16.ts", changeType: "MODIFIED" }] },
+        labels: { nodes: [] },
+        reviews: { totalCount: 0, nodes: [] },
+        commits: commitsWithRollup(candidate.sha, rollup("SUCCESS", nodes)),
+      };
+      await metrics.sync(project, (async () =>
+        Response.json({
+          data: {
+            repository: { pullRequests: { nodes: [pull], pageInfo: { hasNextPage: false } } },
+          },
+        })) as unknown as typeof fetch);
+      candidate.ciPassedHead = metrics.pullRows(project, 16)[0].ciPassedHead;
+      expect(candidate.ciPassedHead).toBe(conclusion === "SUCCESS" ? candidate.sha : undefined);
+      retain();
+      await tick(1);
+      expect(visited).toEqual([conclusion === "SUCCESS" ? 16 : 8]);
+    }
+  }
+});
 
 test("Claude approvals rank the same way for individual turns and compatible batches", async () => {
   for (const [role, project, expected] of [
@@ -8532,7 +8589,7 @@ test("fresh confirmations match both revisions and a green PR can end an uncommi
     original: { run: 41, attempt: 1, checkIds: [121] },
   });
   expect(confirmChecks(s.db, pendingChecks(s.db, [project])[0].id)).toBeTrue();
-  row(16).ciHead = row(16).sha;
+  row(16).ciPassedHead = row(16).sha;
   retain();
   await tick(1);
   expect(visited).toEqual([16]);
@@ -8550,7 +8607,7 @@ test("a passive green PR preserves the original collection deadline", async () =
     expect(await tick(1)).toEqual([]);
     Date.now = () => start + 240000;
     s.board.tasks = tasks.filter((t) => t.pr === 8 || t.pr === 16);
-    row(16).ciHead = row(16).sha;
+    row(16).ciPassedHead = row(16).sha;
     expect(await tick(2)).toEqual([16]);
     expect(batchState(s.db, project, "w")?.waiting?.since).toBe(start);
     Date.now = () => start + 300000;
@@ -8569,9 +8626,9 @@ test("a late approval against another base cannot wake an inspected green PR", a
       r.createdAt = new Date(Date.UTC(2026, 0, 18 - r.num)).toISOString();
     }
     const row = rows.find((r) => r.num === 17)!;
-    row.ciHead = head;
+    row.ciPassedHead = head;
     expect(await tick()).toEqual([17, 16, 15, 14]);
-    if (!stillGreen) row.ciHead = undefined;
+    if (!stillGreen) row.ciPassedHead = undefined;
     insert(17, "approve", head, { base: "d".repeat(40) });
     s.db.run("UPDATE loop_effects SET created=? WHERE id='receipt17'", [Date.now() + 1]);
     expect(await tick()).toEqual([13, 12, 11, 10]);
@@ -8582,11 +8639,11 @@ test("losing green outside the inspection budget allows one visit on recovery", 
   const { rows, tick } = bookmarkCodexRotation();
   for (const r of rows) r.createdAt = "2026-12-15T00:00:00Z";
   const row = rows.find((r) => r.num === 17)!;
-  row.ciHead = head;
+  row.ciPassedHead = head;
   expect(await tick()).toEqual([17, 8, 9, 10]);
-  row.ciHead = undefined;
+  row.ciPassedHead = undefined;
   expect(await tick()).toEqual([11, 12, 13, 14]);
-  row.ciHead = head;
+  row.ciPassedHead = head;
   expect((await tick())[0]).toBe(17);
   expect((await tick())[0]).not.toBe(17);
 });
@@ -8597,7 +8654,7 @@ test("renewing a PC offer cannot restore its expiry priority on the same tip", a
     for (const r of rows) {
       r.createdAt = "2026-12-15T00:00:00Z";
       r.developOid = base;
-      if (green && r.num === 17) r.ciHead = head;
+      if (green && r.num === 17) r.ciPassedHead = head;
     }
     insert(17, undefined, head, { claim: undefined });
     const offer = (age: number) =>
@@ -8640,7 +8697,7 @@ test("a preserved collection cannot block individual CI for the selected PR", as
   const original = batchState(s.db, project, "w")?.waiting;
   expect(original?.member.pr).toBe(8);
   s.board.tasks = tasks;
-  row(16).ciHead = row(16).sha;
+  row(16).ciPassedHead = row(16).sha;
   review.inspect = async (
     _repo,
     _board,
@@ -8670,7 +8727,7 @@ test("green PRs waiting for remote review results rotate after the ref check", a
   for (const row of rows) {
     row.createdAt = "2026-12-15T00:00:00Z";
     if (row.num < 14) continue;
-    row.ciHead = head;
+    row.ciPassedHead = head;
     insert(row.num, undefined, head, {
       provider: "claude",
       claim: undefined,
