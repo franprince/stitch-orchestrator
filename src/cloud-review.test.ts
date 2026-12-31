@@ -1298,6 +1298,12 @@ test("in-flight concurrent send finishing after queuing a CI fix does not overwr
   let item2ActionsCalls = 0;
   let secondBeforeSendQueuedFix = false;
 
+  const origSave = s.worker.save.bind(s.worker);
+  s.worker.save = ((...args: Parameters<typeof origSave>) => {
+    origSave(...args);
+    if (args[1] === "retryQueued") releaseFirstSend();
+  }) as typeof s.worker.save;
+
   s.worker.client =
     () =>
     async (p, m = "GET", body) => {
@@ -1314,8 +1320,6 @@ test("in-flight concurrent send finishing after queuing a CI fix does not overwr
         if (item2ActionsCalls === 2) {
           await firstSendStartedGate;
           secondBeforeSendQueuedFix = true;
-          // Release PR #11's in-flight send right after beforeSend(item2) persists retryQueued.
-          setTimeout(() => releaseFirstSend(), 10);
           return {
             workflow_runs: [
               {
@@ -1338,8 +1342,22 @@ test("in-flight concurrent send finishing after queuing a CI fix does not overwr
   expect(firstSendStarted).toBeTrue();
   expect(secondBeforeSendQueuedFix).toBeTrue();
   expect(s.posts.map((p) => p.p)).toEqual(["issues/11/comments"]);
-  expect(s.current().state).toBe("retryQueued");
-  expect(s.current().message).toBe("Falló el CI de origen. Corrección con Opus en cola.");
+  const reloaded = s.boot();
+  const persisted = reloaded.all()[0];
+  expect(persisted.state).toBe("retryQueued");
+  expect(persisted.message).toBe("Falló el CI de origen. Corrección con Opus en cola.");
+  expect(persisted.cloud?.phase).toBe("review");
+  expect(persisted.cloud?.jobs.find((j) => j.pr === 11)?.commentId).toBe(123);
+  expect(persisted.cloud?.jobs.find((j) => j.pr === 12)?.commentId).toBeUndefined();
+
+  // Resuming from the reloaded batch must keep PR #11's receipt and avoid repeating its mention.
+  reloaded.save(persisted, "awaiting");
+  await reloaded.step(reloaded.all()[0]);
+  expect(s.posts.map((p) => p.p)).toEqual(["issues/11/comments", "issues/12/comments"]);
+  expect(reloaded.all()[0].state).toBe("awaiting");
+  expect(reloaded.all()[0].cloud?.phase).toBe("review");
+  expect(reloaded.all()[0].cloud?.jobs.find((j) => j.pr === 11)?.commentId).toBe(123);
+  expect(reloaded.all()[0].cloud?.jobs.find((j) => j.pr === 12)?.commentId).toBe(123);
 });
 
 test("ambiguous outbound send failure aborts sibling job waiting in beforeSend revalidation", async () => {

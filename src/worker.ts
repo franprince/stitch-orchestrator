@@ -2072,7 +2072,11 @@ export class Worker {
             beforeSend,
             stopped: () => stopped() || !this.reviews.queued(b.repo),
             save: () => {
+              // A concurrent beforeSend can transition the batch out of awaiting (e.g. to
+              // retryQueued for a CI fix or hold on deadline). Persist receipts and phase
+              // without overwriting that state.
               if (b.state === "awaiting") checkpoint("awaiting");
+              else checkpoint(b.state, b.message, b.reason);
             },
           }))
         ) {
