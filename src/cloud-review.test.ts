@@ -1476,7 +1476,7 @@ test("polling review read failure aborts sibling job waiting in beforeSend reval
   expect(s.current().state).toBe("hold");
 });
 
-test("queued publish waiting in a saturated limiter does not start after pause or sibling failure", async () => {
+test("queued publish waiting in a saturated limiter does not start after pause, sibling failure, base or head change", async () => {
   const batchItems = Array.from({ length: 5 }, (_, idx) => {
     const pr = 11 + idx;
     return {
@@ -1486,7 +1486,7 @@ test("queued publish waiting in a saturated limiter does not start after pause o
       lines: 2,
     };
   });
-  for (const trigger of ["pause", "failure"] as const) {
+  for (const trigger of ["pause", "failure", "base", "head"] as const) {
     const s = sandbox(batchItems);
     const baseApi = s.api;
     const heldPaths = new Set([
@@ -1506,34 +1506,31 @@ test("queued publish waiting in a saturated limiter does not start after pause o
     const holdGate = new Promise<void>((resolve) => {
       releaseHeld = resolve;
     });
-    let pr11ActionsCalls = 0;
-    let queuedBeforeInterrupt = false;
-    let interrupted = false;
-    const postsAfterInterrupt: string[] = [];
+    let pr11FeedbackReads = 0;
+    let onPr11Ready!: () => void;
+    const pr11Ready = new Promise<void>((resolve) => {
+      onPr11Ready = resolve;
+    });
+    let mutated = false;
+    const postsAfterMutation: string[] = [];
 
-    const origSave = s.worker.save.bind(s.worker);
-    s.worker.save = ((...args: Parameters<typeof origSave>) => {
-      origSave(...args);
-      const [batch] = args;
-      if (!interrupted && heldCount === heldPaths.size && batch.cloud?.phase === "sending") {
-        queuedBeforeInterrupt = true;
-        // Let requestCodex() synchronously enqueue PR #11's POST into the saturated limiter
-        // before triggering the interruption and releasing the held limiter slots.
-        queueMicrotask(() => {
-          interrupted = true;
-          if (trigger === "pause") {
-            s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
-          }
-          releaseHeld();
-        });
+    const mutationPromise = Promise.all([saturated, pr11Ready]).then(async () => {
+      // Flush microtasks so PR #11's publish is enqueued in the saturated limiter.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      mutated = true;
+      if (trigger === "pause") {
+        s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
+      } else if (trigger === "base") {
+        s.signals.stale = true;
       }
-    }) as typeof s.worker.save;
+      releaseHeld();
+    });
 
     s.worker.client =
       () =>
       async (p, m = "GET", body) => {
         if (m === "POST") {
-          if (interrupted) postsAfterInterrupt.push(p);
+          if (mutated) postsAfterMutation.push(p);
           return baseApi(p, m, body);
         }
         if (m === "GET" && heldPaths.has(p)) {
@@ -1549,20 +1546,26 @@ test("queued publish waiting in a saturated limiter does not start after pause o
             }
           }
         }
-        if (m === "GET" && p.startsWith("actions/runs?") && p.includes(batchItems[0].head_sha)) {
-          pr11ActionsCalls++;
-          // Call 1 is batch-level beforeSend(); call 2 is PR #11's per-PR beforeSend().
-          if (pr11ActionsCalls === 2) {
-            await saturated;
-          }
+        const res = await baseApi(p, m, body);
+        if (
+          m === "GET" &&
+          (p === "issues/11/comments?per_page=100" || p === "pulls/11/reviews?per_page=100")
+        ) {
+          pr11FeedbackReads++;
+          // Calls 1-2 are initialization; calls 3-4 are the post-init feedback recheck for PR #11.
+          if (pr11FeedbackReads === 4) onPr11Ready();
         }
-        return baseApi(p, m, body);
+        if (trigger === "head" && mutated && m === "GET" && p === "pulls/11") {
+          return { ...res, head: { ...res.head, sha: "f".repeat(40) } };
+        }
+        return res;
       };
 
     await s.start();
+    await mutationPromise;
     expect(heldCount).toBe(5);
-    expect(queuedBeforeInterrupt).toBeTrue();
-    expect(postsAfterInterrupt).toEqual([]);
+    expect(mutated).toBeTrue();
+    expect(postsAfterMutation).toEqual([]);
     expect(s.posts).toHaveLength(0);
     expect(s.current().state).toBe("hold");
     expect(s.current().cloud?.phase).toBe("review");

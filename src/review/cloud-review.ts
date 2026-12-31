@@ -179,7 +179,11 @@ export async function routineCommit(
   return { body: lines[1], durationMs: Date.now() - task.started };
 }
 
-type SendFn = (item: Batch["items"][number], job: Job, fn: () => Promise<void>) => Promise<void>;
+type SendFn = (
+  item: Batch["items"][number],
+  job: Job,
+  fn: (api: API) => Promise<void>,
+) => Promise<void>;
 
 async function prefetchJob(ctx: Context, b: CloudBatch, job: Job): Promise<Prefetch> {
   const item = b.items.find((i) => i.pr === job.pr && i.head_sha === job.head_sha)!;
@@ -238,8 +242,8 @@ async function advanceJob(
       if (job.feedback.verdict === "pending") return;
       if (job.feedback.verdict === undefined) {
         if (job.commentId || !job.requestCodex) return;
-        await sendJob(item, job, async () => {
-          job.commentId = await requestCodex(ctx.api, job);
+        await sendJob(item, job, async (sendApi) => {
+          job.commentId = await requestCodex(sendApi, job);
         });
         return;
       }
@@ -375,94 +379,97 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
   let ambiguousFailure = false;
   let aborted = false;
   const isInterrupted = () => aborted || b.state !== "awaiting" || Boolean(ctx.stopped?.());
+  const directApi: API = async (path, method, data) => {
+    if (isInterrupted()) throw new AbortedBeforeSendError();
+    try {
+      return await api(path, method, data);
+    } catch (error) {
+      aborted = true;
+      throw error;
+    }
+  };
   ctx = {
     ...ctx,
-    api: (path, method, data) =>
-      limit(async () => {
-        if (isInterrupted()) throw new AbortedBeforeSendError();
-        try {
-          return await api(path, method, data);
-        } catch (error) {
-          aborted = true;
-          throw error;
-        }
-      }),
+    api: (path, method, data) => limit(() => directApi(path, method, data)),
   };
   // A restart after the outbound request but before persisting its receipt must
   // never duplicate a mention, validation or integration.
   const sendJob: SendFn = async (item, job, fn) => {
     if (isInterrupted()) throw Error("Revisión interrumpida");
-    try {
-      await ctx.beforeSend(item);
-    } catch (error) {
-      aborted = true;
-      throw error;
-    }
-    if (isInterrupted()) throw Error("Revisión interrumpida");
-    sendingCount++;
-    b.cloud.phase = "sending";
-    ctx.save();
-    try {
-      await fn();
-    } catch (error) {
-      if (error instanceof AbortedBeforeSendError) {
-        sendingCount--;
-        if (sendingCount === 0 && !ambiguousFailure) {
-          b.cloud.phase = "review";
-          ctx.save();
-        }
-        throw error;
-      }
-      if (!isRejected(error)) {
-        ambiguousFailure = true;
+    await limit(async () => {
+      if (isInterrupted()) throw new AbortedBeforeSendError();
+      try {
+        await ctx.beforeSend(item);
+      } catch (error) {
         aborted = true;
         throw error;
       }
-      console.warn("Review dispatch rejected", b.repo, b.id, error.message);
+      if (isInterrupted()) throw new AbortedBeforeSendError();
+      sendingCount++;
+      b.cloud.phase = "sending";
+      ctx.save();
+      try {
+        await fn(directApi);
+      } catch (error) {
+        if (error instanceof AbortedBeforeSendError) {
+          sendingCount--;
+          if (sendingCount === 0 && !ambiguousFailure) {
+            b.cloud.phase = "review";
+            ctx.save();
+          }
+          throw error;
+        }
+        if (!isRejected(error)) {
+          ambiguousFailure = true;
+          aborted = true;
+          throw error;
+        }
+        console.warn("Review dispatch rejected", b.repo, b.id, error.message);
+        sendingCount--;
+        if (sendingCount === 0 && !ambiguousFailure) b.cloud.phase = "review";
+        if (!routineLimited(error)) {
+          delete job.retryAt;
+          delete job.failures;
+          aborted = true;
+          if (ctx.hold) {
+            ctx.hold(
+              "Claude rechazó el envío (" +
+                error.message +
+                "). Revisá credenciales o configuración de la rutina.",
+              { code: "routine_dispatch_rejected", params: { detail: error.message } },
+            );
+            return;
+          }
+          ctx.save();
+          throw error;
+        }
+        const failures = (job.failures ?? 0) + 1;
+        if (failures > MAX_ROUTINE_DISPATCH_RETRIES) {
+          delete job.retryAt;
+          job.failures = failures;
+          aborted = true;
+          if (ctx.hold) {
+            ctx.hold("Se agotaron los reintentos de rutina (" + error.message + ").", {
+              code: "routine_retry_exhausted",
+              params: { detail: error.message },
+            });
+            return;
+          }
+          ctx.save();
+          throw error;
+        }
+        // Only defer this job. Other jobs may still have results to collect.
+        const retryAt = routineDispatchRetryAt(failures, Date.now(), error.retryAt);
+        job.failures = failures;
+        job.retryAt = retryAt;
+        ctx.deferRoutine(retryAt);
+        ctx.save();
+        return;
+      }
       sendingCount--;
       if (sendingCount === 0 && !ambiguousFailure) b.cloud.phase = "review";
-      if (!routineLimited(error)) {
-        delete job.retryAt;
-        delete job.failures;
-        aborted = true;
-        if (ctx.hold) {
-          ctx.hold(
-            "Claude rechazó el envío (" +
-              error.message +
-              "). Revisá credenciales o configuración de la rutina.",
-            { code: "routine_dispatch_rejected", params: { detail: error.message } },
-          );
-          return;
-        }
-        ctx.save();
-        throw error;
-      }
-      const failures = (job.failures ?? 0) + 1;
-      if (failures > MAX_ROUTINE_DISPATCH_RETRIES) {
-        delete job.retryAt;
-        job.failures = failures;
-        aborted = true;
-        if (ctx.hold) {
-          ctx.hold("Se agotaron los reintentos de rutina (" + error.message + ").", {
-            code: "routine_retry_exhausted",
-            params: { detail: error.message },
-          });
-          return;
-        }
-        ctx.save();
-        throw error;
-      }
-      // Only defer this job. Other jobs may still have results to collect.
-      const retryAt = routineDispatchRetryAt(failures, Date.now(), error.retryAt);
-      job.failures = failures;
-      job.retryAt = retryAt;
-      ctx.deferRoutine(retryAt);
       ctx.save();
-      return;
-    }
-    sendingCount--;
-    if (sendingCount === 0 && !ambiguousFailure) b.cloud.phase = "review";
-    ctx.save();
+    });
   };
   const initialized = !b.cloud.jobs.length;
   const prefetched = new Map<string, Prefetch>();
