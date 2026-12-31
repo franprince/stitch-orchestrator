@@ -6613,6 +6613,8 @@ async function refresh({ manual = false, auto = false } = {}) {
         if (changed !== false) loopPanel.display();
       })
     : null;
+  const shouldReloadTasks = tasksView() && !auto;
+  const tasksRead = shouldReloadTasks ? tasksPanel.reload() : null;
   $("refresh").setAttribute("aria-busy", "true");
   try {
     const releases = location.hash === "#releases";
@@ -6720,7 +6722,7 @@ async function refresh({ manual = false, auto = false } = {}) {
     $("notice").dataset.sync = "error";
   } finally {
     refreshing = false;
-    await loopRead;
+    await Promise.all([loopRead, tasksRead]);
     setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
   }
 }
@@ -7119,6 +7121,7 @@ function taskAlert(feed, now) {
       detail: feed.at
         ? "Lo que ves es de las " + timeOfDay(feed.at) + ". Se vuelve a consultar solo."
         : "Se vuelve a consultar solo.",
+      retry: true,
     };
   if (stopped("*"))
     return {
@@ -7177,12 +7180,19 @@ function taskAlert(feed, now) {
     };
 }
 
-function renderTaskAlert(alert) {
+function renderTaskAlert(alert, { onRetry, busy = false } = {}) {
   const box = div(
     "task-alert " + alert.color,
     el("strong", "task-alert-time", alert.time),
     div("task-alert-copy", el("h2", "", alert.title), el("p", "", alert.detail)),
   );
+  if (alert.retry && onRetry) {
+    const retry = button("btn", "", onRetry, "Reintentar");
+    retry.type = "button";
+    retry.disabled = busy;
+    retry.dataset.focusKey = "task:retry";
+    box.append(retry);
+  }
   if (alert.postpone) {
     const form = workerForm("", "/dashboard/rollout");
     const send = Object.assign(el("button", "btn", "Posponer 1 h"), {
@@ -7245,21 +7255,23 @@ function taskMerge(count) {
   return lines;
 }
 
-function renderTask(task, expanded, expand) {
+function renderTask(task, expanded, toggleExpanded) {
   const [, , color, symbol] = taskLanes[task.lane];
   const max = 4;
-  const all = expanded || task.prs.length <= max;
+  const collapsible = task.prs.length > max;
+  const all = expanded || !collapsible;
   const shown = all ? task.prs : task.prs.slice(0, max - 1);
   const sources = shown.map(taskSource);
-  if (!all) {
-    const more = button(
+  if (collapsible) {
+    const toggle = button(
       "task-source task-more",
       "",
-      () => expand(task.id),
-      "Ver " + (task.prs.length - shown.length) + " más",
+      () => toggleExpanded(task.id),
+      expanded ? "Ver menos" : "Ver " + (task.prs.length - shown.length) + " más",
     );
-    more.dataset.focusKey = "task:more:" + task.id;
-    sources.push(more);
+    toggle.type = "button";
+    toggle.dataset.focusKey = "task:more:" + task.id;
+    sources.push(toggle);
   }
   const flow = el("ol", "task-flow");
   flow.setAttribute("aria-label", "Recorrido");
@@ -7322,6 +7334,7 @@ function createTasksPanel() {
   async function load() {
     if (loading || document.hidden) return;
     loading = true;
+    if (tasksView() && feed.failed) render();
     try {
       const [rows, activity] = await Promise.all([readRows(), read("/dashboard/activity")]);
       if (!rows || !activity) return;
@@ -7342,17 +7355,27 @@ function createTasksPanel() {
       schedule();
     }, 10000);
   }
+  async function reload() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    await load();
+    if (tasksView()) schedule();
+  }
   function render() {
     const now = Date.now();
     const repo = $("repo").value;
     const box = $("tasks-view");
     const alert = taskAlert(feed, now);
+    const retryBusy = Boolean(alert?.retry && loading);
     const tasks = feed.rows
       ? collectTasks(feed.rows, feed.activity, now).filter((t) => !repo || t.repo === repo)
       : null;
     // Redraw only when something visible changed, so reading and focus stay put.
     const view = JSON.stringify([
       alert,
+      retryBusy,
       repo,
       [...expanded],
       data.csrf,
@@ -7363,7 +7386,9 @@ function createTasksPanel() {
     signature = view;
     const focused = document.activeElement;
     const target = captureFocusTarget(focused);
-    const content = alert ? [renderTaskAlert(alert)] : [];
+    const content = alert
+      ? [renderTaskAlert(alert, { onRetry: () => void reload(), busy: loading })]
+      : [];
     if (!tasks) {
       if (!alert)
         content.push(div("detail-loading flex", span("spinner"), span("", "Cargando tareas…")));
@@ -7412,7 +7437,8 @@ function createTasksPanel() {
             "",
             ...list.map((t) =>
               renderTask(t, expanded.has(t.id), (id) => {
-                expanded.add(id);
+                if (expanded.has(id)) expanded.delete(id);
+                else expanded.add(id);
                 render();
               }),
             ),
@@ -7435,6 +7461,7 @@ function createTasksPanel() {
       if (!feed.at || Date.now() - feed.at > 5000) void load();
       schedule();
     },
+    reload,
   };
 }
 
