@@ -818,13 +818,19 @@ test("panel.js grouped list only reuses batchResults in overview with projectMap
   expect(api.snapshotListPage(true).items).toEqual([]);
   expect(api.snapshotListPage(true).total).toBe(0);
 
-  // Non-overview full batch list (no batchResults / no data.batches) fetches complete items + pagination (active + done).
+  // Outside overview with partial batchResults preserved (results view matching active + done),
+  // snapshot reuse is rejected and /dashboard/batches paginates all 10 batches across 2 pages.
   state.failedMap = false;
-  state.data = { ...snap, batchResults: undefined };
-  expect(api.batchView()).toBe("");
+  state.data = snap;
+  controls.get("search")!.value = "-";
+  expect(api.batchView()).toBe("results");
   expect(api.canUseSnapshotList(true)).toBeFalse();
+  expect(api.snapshotListPage(true).items).toEqual([]);
+  expect(api.snapshotListPage(true).total).toBe(0);
   const page0Url = new URL(api.buildListUrl(true), origin);
-  expect(page0Url.searchParams.get("map")).toBeNull();
+  expect(page0Url.pathname).toBe("/dashboard/batches");
+  expect(page0Url.searchParams.get("map")).toBe("results");
+  expect(page0Url.searchParams.get("page")).toBe("0");
   const page0 = panel.listBatches(page0Url.searchParams);
   expect(page0.items.map((b) => b.id)).toEqual([
     "active-2",
@@ -839,6 +845,9 @@ test("panel.js grouped list only reuses batchResults in overview with projectMap
 
   state.page = 1;
   const page1Url = new URL(api.buildListUrl(true), origin);
+  expect(page1Url.pathname).toBe("/dashboard/batches");
+  expect(page1Url.searchParams.get("map")).toBe("results");
+  expect(page1Url.searchParams.get("page")).toBe("1");
   const page1 = panel.listBatches(page1Url.searchParams);
   expect(page1.items.map((b) => b.id)).toEqual(["done-4", "done-3", "done-2", "done-1"]);
   expect(page1.total).toBe(10);
