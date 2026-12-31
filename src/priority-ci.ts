@@ -1,10 +1,11 @@
-import { ciRequirements, matchesRunPR } from "./ci-config";
+import { matchesRunPR } from "./ci-config";
 import { mapWithConcurrency } from "./concurrency";
 import type { Dependency } from "./dependency-review";
 import { priorityActions } from "./github";
 import { ownRepo } from "./loop-api";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
+import { resolveCI } from "./project-profiles";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
@@ -16,8 +17,9 @@ function requiredJobs(repo: string, managed: boolean, env: Env) {
   if (repo === ownRepo) {
     for (const [file, name] of orchestratorJobs) required.set(".github/workflows/" + file, [name]);
   } else {
-    const policy = ciRequirements(repo, env);
-    if (policy && !policy.inferred) {
+    const policy = resolveCI(repo, env);
+    if (policy.explicit && !policy.jobsConfigured) return required;
+    if (policy.jobsConfigured) {
       const path = ".github/workflows/" + policy.workflow;
       required.set(path, policy.jobs);
     }

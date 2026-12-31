@@ -521,7 +521,7 @@ El worker de proyectos y el maintainer usan los mismos criterios para elegir el 
 
 Loop guarda el commit de base junto con la revisión de Claude. Si una aprobación anterior no lo incluye, recupera esa base al volver a verificar la misma revisión.
 
-Si GitHub deniega el resumen de CI, el worker consulta Actions con los permisos existentes. Solo da prioridad por esta vía cuando conoce los jobs requeridos por la configuración del proyecto o por un workflow administrado y verificado. Comprueba el PR, la rama, el commit, la base y el éxito de esos jobs en el último intento de cada workflow. Si falta información o se omitió un job requerido, el PR puede avanzar por su revisión o antigüedad.
+Si GitHub deniega el resumen de CI, el worker consulta Actions con los permisos existentes. Solo da prioridad por esta vía cuando conoce los jobs requeridos por la configuración del proyecto o por un workflow administrado y verificado. En una importación sin perfil propio, configurar solo el tipo de CI o el archivo del workflow deja pendiente la lista de jobs. Definila con `MI_PROYECTO_CI_JOBS`. Comprueba el PR, la rama, el commit, la base y el éxito de esos jobs en el último intento de cada workflow. Si falta información o se omitió un job requerido, el PR puede avanzar por su revisión o antigüedad.
 
 El worker consulta hasta tres PRs en paralelo durante seis segundos por proyecto. Si se agota el tiempo, empieza la próxima consulta por otro grupo de PRs del mismo proyecto. Esta rotación afecta la consulta de CI. La selección sigue el orden de prioridad y antigüedad.
 

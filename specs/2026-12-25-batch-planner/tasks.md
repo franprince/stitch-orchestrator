@@ -236,9 +236,9 @@ Local verification passed with strict Biome, TypeScript, 1,840 Bun tests and 177
 
 ## Review follow-up for #460
 
-- [x] Reject unknown job requirements, including successful lint alongside skipped or absent tests (24).
+- [x] Reject unknown job requirements, including successful lint alongside skipped or absent tests and a gate or workflow with only default jobs (24).
 - [x] Rotate Actions lookups after the project deadline and test project isolation and reordered inputs (20, 24).
 - [x] Inject test configuration and check the suite under conflicting shell overrides (24).
 - [x] Share Claude receipt matching and retain the separate timeout and replay guards (20).
 
-Local checks passed with strict Biome, TypeScript, 1,842 Bun tests and 177 offline PC CI tests. All 37 metrics and Actions tests also passed with conflicting workflow overrides for Asaichi and Bookmark.
+Local checks passed with strict Biome, TypeScript, 1,843 Bun tests and 177 offline PC CI tests. All 38 metrics and Actions tests also passed with conflicting workflow and job overrides. The partial configuration test failed on `569aeea6` before the job list correction.

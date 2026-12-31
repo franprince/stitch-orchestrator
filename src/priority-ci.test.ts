@@ -116,6 +116,25 @@ test("an import without a CI policy cannot earn priority from the runs it happen
   ).toBeTrue();
 });
 
+test("setting only the CI gate or workflow does not declare the default Verify job", async () => {
+  const repo = "partial-import";
+  const x = { ...target, repo };
+  const api = actions(
+    [run(42, "ci.yml", repo)],
+    [job(42, "Verify"), { ...job(42, "Tests"), conclusion: "skipped" }],
+  );
+  for (const env of [
+    { PARTIAL_IMPORT_CI_GATE: "actions" },
+    { PARTIAL_IMPORT_CI_WORKFLOW: "ci.yml" },
+    { PARTIAL_IMPORT_CI_GATE: "checks", PARTIAL_IMPORT_CI_WORKFLOW: "ci.yml" },
+  ])
+    expect(await successfulActions(api, x, false, env)).toBeFalse();
+  expect(
+    await successfulActions(api, x, false, { PARTIAL_IMPORT_CI_JOBS: "Verify,Tests" }),
+  ).toBeFalse();
+  expect(await successfulActions(api, x, false, { PARTIAL_IMPORT_CI_JOBS: "Verify" })).toBeTrue();
+});
+
 test("a timeout rotates the first Actions reads per project across reordered inventories", async () => {
   const priority = new ActionsPriority();
   const env = { GITHUB_TOKEN: "test-priority" };
