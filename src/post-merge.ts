@@ -298,6 +298,28 @@ export async function readPostMerge(
   return { branch, sha, at: Date.now(), runs: original, original: [] };
 }
 
+function pendingWorkflow(run: Workflow) {
+  const pending = (state: State) =>
+    state === "pending" || state === "running" || state === "unknown";
+  return (
+    pending(run.state) ||
+    (run.state === "success" && !run.jobs.length) ||
+    run.jobs.some((job) => pending(job.state))
+  );
+}
+
+// API order can vary between reads. Preserve the original dashboard order.
+function workflowHistory(runs: Workflow[]) {
+  return JSON.stringify(
+    runs
+      .toSorted((a, b) => a.id - b.id)
+      .map((run) => ({
+        ...run,
+        jobs: run.jobs.toSorted((a, b) => a.id - b.id),
+      })),
+  );
+}
+
 export class PostMergeChecks {
   private latest = new Map<string, PostMerge>();
   constructor(
@@ -388,16 +410,15 @@ export class PostMergeChecks {
           activity.record(repo + " · Error al verificar CI después del merge");
         continue;
       }
-      if (entry.runs.some((run) => ["pending", "running", "unknown"].includes(run.state)))
-        pending = true;
+      if (entry.runs.some(pendingWorkflow)) pending = true;
       if (
         !old
           ? entry.runs.length > 0
           : old.error ||
             old.sha !== entry.sha ||
             old.branch !== entry.branch ||
-            JSON.stringify(old.runs) !== JSON.stringify(entry.runs) ||
-            JSON.stringify(old.original) !== JSON.stringify(entry.original)
+            workflowHistory(old.runs) !== workflowHistory(entry.runs) ||
+            workflowHistory(old.original) !== workflowHistory(entry.original)
       )
         activity.record(repo + " · CI después del merge actualizado");
     }

@@ -3710,3 +3710,30 @@ test("Dependencies.scan reconciles stale PRs concurrently with bounded concurren
   expect(reconciled).toHaveLength(8);
   expect(developChecked).toBe(false);
 });
+
+test("a human hold settles on both roles, but reconciliation failures still need a retry", async () => {
+  for (const [role, repo] of [
+    ["projects", store],
+    ["maintainer", "stitch-orchestrator"],
+  ] as const) {
+    const f = fixture(repo);
+    registeredProject(f.db, repo);
+    bindRole(f.db, role, [repo]);
+    const log = new Activity();
+    f.worker.activity = log;
+    expect(await f.worker.tick()).toBe(45_000);
+    f.pr.labels = [{ name: "hold" }];
+    expect(await f.worker.tick()).toBe(300_000);
+    const before = log.snapshot().events;
+    expect(await f.worker.tick()).toBe(300_000);
+    expect(log.snapshot().events).toEqual(before);
+    expect(f.writes).toEqual([]);
+    const unavailable = new Dependencies(f.db, [repo], () => async (path) => {
+      if (path.startsWith("pulls?")) return [f.pr];
+      throw Error("unavailable");
+    });
+    expect(await unavailable.tick()).toBe(45_000);
+    f.pr.labels = [];
+    expect(await f.worker.tick()).toBe(45_000);
+  }
+});

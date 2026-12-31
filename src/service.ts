@@ -338,17 +338,11 @@ if (cmd === "refresh-release") {
               writers.push(r);
             if (writeStopped(r)) continue;
             const ws = resolvedWorkspace(r);
-            const delivery = await notifyPolicy(
-              worker.q.db,
-              r,
-              ws,
-              token,
-              fetch,
-              undefined,
-              () => verifyWritable(r, ws),
-              () => !writeStopped(r) && resolvedWorkspace(r) === ws,
-              worker.activity,
-            );
+            const delivery = await notifyPolicy(worker.q.db, r, ws, token, {
+              verifyWritable: () => verifyWritable(r, ws),
+              canSend: () => !writeStopped(r) && resolvedWorkspace(r) === ws,
+              activity: worker.activity,
+            });
             panel.onboarding[r] = {
               status: "ok",
               routinesReady: ready,
@@ -495,26 +489,36 @@ if (cmd === "refresh-release") {
     "Nightly 23:00 America/Argentina/Buenos_Aires",
     releaseRepos.join(","),
   );
-  let lastCycle = "";
+  const pauses = {
+    unconfigured: [
+      "Faltan credenciales o proyectos",
+      "Paused: credentials or enabled repositories missing",
+    ],
+    paused: ["Pausa global", "Worker tick skipped: global pause active"],
+  };
+  let lastPause: keyof typeof pauses | undefined;
+  let lastCycle: string | undefined;
   const mainTask = lifecycle.schedule({
     name: "worker",
     intervalMs: 120_000,
     run: async () => {
       let delay = 120_000;
       try {
-        if (!configured) {
-          if (lastCycle !== "unconfigured") {
-            worker.activity.record("Ciclo omitido · Faltan credenciales o proyectos");
-            console.log("Paused: credentials or enabled repositories missing");
-            lastCycle = "unconfigured";
-          }
-        } else if (worker.controls.stopped("*")) {
-          if (lastCycle !== "paused") {
-            worker.activity.record("Ciclo omitido · Pausa global");
-            console.log("Worker tick skipped: global pause active");
-            lastCycle = "paused";
+        const pause = !configured
+          ? "unconfigured"
+          : worker.controls.stopped("*")
+            ? "paused"
+            : undefined;
+        if (pause) {
+          if (lastPause !== pause) {
+            const [description, diagnostic] = pauses[pause];
+            worker.activity.record("Ciclo omitido · " + description);
+            console.log(diagnostic);
+            lastPause = pause;
+            lastCycle = undefined;
           }
         } else {
+          lastPause = undefined;
           await worker.activity.poll("Comprobar releases y despliegues", () =>
             releases.tick(releaseRepos),
           );

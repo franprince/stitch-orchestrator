@@ -231,6 +231,8 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     ? { state: "done", runUrl }
     : { state: "monitoring", runUrl };
 }
+const waitingForPCChecks = "Esperando los cuatro checks de la PC en GitHub.";
+
 export class Releases {
   activity?: import("./activity").Activity;
   turns = new RepoTurns();
@@ -554,7 +556,8 @@ export class Releases {
       .immediate();
   }
   save(x: Release, state: string, message = "", reason?: ReleaseReason) {
-    const changed = x.state !== state;
+    const changed =
+      x.state !== state || (x.message ?? "") !== message || x.reason?.code !== reason?.code;
     x.state = state;
     x.message = message;
     if (reason) x.reason = reason;
@@ -570,8 +573,18 @@ export class Releases {
       this.expected.set(x, data);
     }
     if (changed && change.changes) {
-      this.activity?.record(x.repo + " · Release · " + state);
-      console.log("Release", x.repo, x.version, state, x.pr || "", x.merge || "", message);
+      // Only include known wait descriptions in the dashboard log.
+      const detail = message === pcWait || message === waitingForPCChecks ? message : state;
+      this.activity?.record(x.repo + " · Release · " + detail);
+      console.log(
+        "Release",
+        x.repo,
+        x.version,
+        state,
+        x.pr || "",
+        x.merge || "",
+        detail === state ? (reason?.code ?? "") : detail,
+      );
     }
   }
   private stop(x: Release, code: ReleaseReason["code"]) {
@@ -955,7 +968,7 @@ export class Releases {
         return this.stop(x, "candidate_changed");
       if (verdict.state === "waiting") {
         if (await changesRequested(api, x.pr)) return this.stop(x, "review_requested");
-        const message = verdict.pc ? pcWait : "Esperando los cuatro checks de la PC en GitHub.";
+        const message = verdict.pc ? pcWait : waitingForPCChecks;
         if (verdict.pc) x.pc = verdict.pc;
         if (x.message !== message) this.save(x, "checking", message);
         return;

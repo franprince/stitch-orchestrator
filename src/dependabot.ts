@@ -251,15 +251,15 @@ export class Dependencies {
     const busy = (repo: string) => occupied(repo) || liveSelection(this.db, repo).length > 0;
     await mapWithConcurrency([...projects(this.db, this.enabled)], 3, async (repo) => {
       if (!active(this.controls, repo)) return;
-      if (this.busy(repo)) retrySoon = true;
       const collecting = busy(repo);
       const routine = collecting ? runningRoutine(this.db, repo) : undefined;
-      if (collecting && (routine?.kind !== "routine-dependency" || routine.state !== "sent"))
+      const canCollect = routine?.kind === "routine-dependency" && routine.state === "sent";
+      const done = collecting && !canCollect ? undefined : this.turns.claim(repo, "dependency");
+      if (!done) {
+        // Only fall back to stored evidence if we cannot inspect this project.
+        if (canCollect || this.busy(repo)) retrySoon = true;
         return;
-      const done = this.turns.claim(repo, "dependency");
-      // A task or another flow can own the slot without any dependency work.
-      // Only a known pending dependency needs fast retries while locked.
-      if (!done) return;
+      }
       try {
         const api = this.controls.guard(repo, this.client(repo));
         if (routine) {
@@ -281,6 +281,7 @@ export class Dependencies {
     return retrySoon ? 45_000 : 5 * minute;
   }
   private async reconcile(api: API, prior: Row) {
+    let settled = false;
     if (Number.isSafeInteger(prior.pr) && prior.pr > 0) {
       let p: Awaited<ReturnType<API>> | undefined;
       try {
@@ -303,8 +304,12 @@ export class Dependencies {
         this.save(prior, mergedSameHead ? "merged" : "closed");
         return true;
       }
+      // A confirmed hold, draft or reassignment is idle. A failed read or
+      // a candidate missed during pagination still needs the fast retry.
+      settled = p?.number === prior.pr && p.state === "open" && !candidate(p, prior.repo);
     }
     if (running(prior.status)) this.save(prior, "blocked", undefined, "pr_unavailable");
+    return settled;
   }
   // A project turn can outlive its original PR. Only advance that PR while
   // draining, even if it closes or becomes blocked during this scan.

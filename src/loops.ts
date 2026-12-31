@@ -80,7 +80,17 @@ type DisplayTask = LoopTask & {
   readyForReview?: boolean;
   prStatus?: LoopPRStatus;
 };
-type Snapshot = { board: Board; at: number; error?: string };
+type Snapshot = { board: Board; at: number; error?: string; readFailed?: boolean };
+
+const manualEvents = {
+  archived: "Tareas archivadas",
+  restored: "Tareas restauradas",
+  saved: "Configuración guardada",
+  cancelled: "Pedido cancelado",
+  retried: "Reintento solicitado",
+  cleared: "Error de descarte reconocido",
+  queued: "Pedido en cola",
+};
 const verifyConcurrency = 4;
 
 // The overview needs counts, never the workspace, task text or advisor inventory.
@@ -1216,11 +1226,13 @@ export class Loops {
       }
     }
 
+    if (result === "invalid" || result === "stale") return { result };
+    this.activity?.record("Loop · " + manualEvents[result]);
     if (result === "queued" || result === "cancelled") this.manualRevision++;
     if (result === "queued" || result === "saved" || result === "retried" || result === "cancelled")
       this.automationAbort?.abort();
     if (result === "queued" || result === "saved" || result === "retried") this.wake();
-    if (!withBoard || result === "invalid" || result === "stale") return { result };
+    if (!withBoard) return { result };
     const board = archivedState
       ? this.withAdvice(archivedState.inventory, archivedState.github, archivedState.now)
       : this.view();
@@ -1243,6 +1255,7 @@ export class Loops {
   requestSync(now = Date.now(), cooldownMs = LOOP_SYNC_COOLDOWN_MS): "syncing" | "cooldown" {
     if (this.syncCooldownRemainingMs(now, cooldownMs) > 0) return "cooldown";
     this.lastManualSync = now;
+    this.activity?.record("Loop · Sincronización solicitada");
     this.automationAbort?.abort();
     this.syncProjects();
     return "syncing";
@@ -1325,11 +1338,12 @@ export class Loops {
       }
       this.boards.set(repo, { board, at: Date.now() });
       this.syncRevision++;
+      if (previous?.readFailed)
+        this.activity?.record(repo + " · Sincronización de Loop restablecida");
       if (
-        previous?.error ||
-        (previous
+        previous
           ? boardWork(previous.board) !== boardWork(board)
-          : board.tasks.length || board.solutions.length || board.waiting?.length)
+          : board.tasks.length || board.solutions.length || board.waiting?.length
       ) {
         this.activity?.record(repo + " · Tareas de Loop actualizadas");
         console.log(
@@ -1341,7 +1355,7 @@ export class Loops {
     } catch (err) {
       recordStitchLimit(this.db, err);
       if (!current()) return;
-      if (!previous?.error) {
+      if (!previous?.readFailed) {
         this.activity?.record(repo + " · Error al sincronizar tareas de Loop");
         const status = err instanceof Error && /^Stitch (\d{3})$/.exec(err.message);
         const reason =
@@ -1360,6 +1374,7 @@ export class Loops {
       this.boards.set(repo, {
         board: previous?.board ?? { workspace: "", goals: [], solutions: [], tasks: [] },
         at: previous?.at ?? 0,
+        readFailed: true,
         error:
           err instanceof WrongProject
             ? "Verificá el workspace, el repositorio y la rama develop."
@@ -1402,8 +1417,19 @@ export class Loops {
     );
   }
 
-  private markVerificationError(repo: string, snapshot: Snapshot) {
-    if (this.boards.get(repo) === snapshot) snapshot.error = "No se pudo verificar la solución.";
+  private operationError(repo: string, snapshot: Snapshot, message: string) {
+    if (this.boards.get(repo) !== snapshot) return;
+    snapshot.error = message;
+    this.activity?.record(repo + " · Loop · " + message);
+  }
+
+  private handleVerificationFailure(repo: string, snapshot: Snapshot, err: unknown) {
+    if (recordStitchLimit(this.db, err)) {
+      this.activity?.record(repo + " · Loop · Verificación aplazada por límite de Stitch");
+      return true;
+    }
+    this.operationError(repo, snapshot, "No se pudo verificar la solución.");
+    return false;
   }
 
   // Other workers honor a saved selection only while Loop can still finish it.
@@ -1463,9 +1489,7 @@ export class Loops {
         try {
           valid = await this.api.check(repo, board, item);
         } catch (err) {
-          if (recordStitchLimit(this.db, err)) return;
-          // No POST was attempted. Leave manual work queued for the next poll.
-          this.markVerificationError(repo, snapshot);
+          if (this.handleVerificationFailure(repo, snapshot, err)) return;
           continue;
         }
         if (this.retryAt()) return;
@@ -1601,8 +1625,8 @@ export class Loops {
               signal: abort.signal,
             });
           } catch {
-            if (!abort.signal.aborted && this.boards.get(repo) === snapshot)
-              snapshot.error = "Error de verificación. Se volverá a intentar.";
+            if (!abort.signal.aborted)
+              this.operationError(repo, snapshot, "Error de verificación. Se volverá a intentar.");
           } finally {
             done();
             if (batchReady) this.onBatchReady?.();
@@ -1637,10 +1661,12 @@ export class Loops {
       }
       const active = busy(task);
       this.move(order, active ? "ACCEPTED" : "SEEN");
+      this.activity?.record(repo + " · Loop · Tarea enviada a Stitch");
       return active;
     } catch (err) {
       const refused = err instanceof Refused;
       if (refused && err.status === 429) {
+        this.activity?.record(repo + " · Loop · Envío aplazado por límite de Stitch");
         this.db
           .transaction(() => {
             recordStitchLimit(this.db, err);
@@ -1661,11 +1687,13 @@ export class Loops {
         return false;
       }
       if (refused) this.move(order, "REFUSED");
-      if (this.boards.get(repo) === snapshot) {
-        snapshot.error = refused
+      this.operationError(
+        repo,
+        snapshot,
+        refused
           ? "Stitch rechazó la solicitud."
-          : "Envío sin confirmar. Revisá la tarea en Stitch.";
-      }
+          : "Envío sin confirmar. Revisá la tarea en Stitch.",
+      );
       return !refused;
     }
   }
@@ -1799,8 +1827,7 @@ export class Loops {
               )
                 continue;
             } catch (err) {
-              if (recordStitchLimit(this.db, err)) return;
-              this.markVerificationError(repo, snapshot);
+              if (this.handleVerificationFailure(repo, snapshot, err)) return;
               continue;
             }
             this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
@@ -1854,8 +1881,7 @@ export class Loops {
           startsByRepo.set(repo, started);
           if (await this.submit(repo, snapshot, item, true)) active++;
         } catch (err) {
-          if (recordStitchLimit(this.db, err)) return;
-          this.markVerificationError(repo, snapshot);
+          if (this.handleVerificationFailure(repo, snapshot, err)) return;
         }
       } finally {
         done();

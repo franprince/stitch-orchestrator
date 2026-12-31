@@ -6473,3 +6473,54 @@ test("Loop history ignores unchanged reads and notices task progress with the sa
   await loops.tick();
   expect(log.snapshot().events[0].description).toContain("Error al sincronizar tareas de Loop");
 });
+
+test("manual Loop history records accepted requests once, even without board changes", async () => {
+  const { loops } = example();
+  await loops.tick();
+  const log = new Activity();
+  loops.activity = log;
+  expect(loops.requestSync()).toBe("syncing");
+  expect(loops.requestSync()).toBe("cooldown");
+  expect(loops.mutate(requestPicks("key-a", "key-b")).result).toBe("invalid");
+  expect(loops.mutate(requestPicks("key-a")).result).toBe("queued");
+  const cancel = new URLSearchParams({ action: "cancel", revision: "0", confirm: "key-a" });
+  expect(loops.mutate(cancel).result).toBe("cancelled");
+  expect(loops.mutate(cancel).result).toBe("stale");
+  await loops.tick();
+  expect(log.snapshot().events.map((e) => e.description)).toEqual([
+    "Loop · Pedido cancelado",
+    "Loop · Pedido en cola",
+    "Loop · Sincronización solicitada",
+  ]);
+});
+
+test("verification and submission errors are visible without reporting a board change on retry", async () => {
+  const { loops, api } = example();
+  await loops.tick();
+  const log = new Activity();
+  loops.activity = log;
+  expect(loops.change(requestPicks("key-a"))).toBe("queued");
+  api.check = async () => {
+    throw Error("private");
+  };
+  await loops.tick();
+  expect(log.snapshot().events[0].description).toContain("No se pudo verificar");
+  api.check = async () => true;
+  api.start = async () => {
+    throw Error("private");
+  };
+  await loops.tick();
+  expect(log.snapshot().events[0].description).toContain("Envío sin confirmar");
+  await loops.tick();
+  expect(log.snapshot().events).toHaveLength(3);
+  expect(JSON.stringify(log.snapshot())).not.toContain("private");
+  const read = api.read;
+  api.read = async () => {
+    throw Error("private");
+  };
+  await loops.tick();
+  api.read = read;
+  await loops.tick();
+  expect(log.snapshot().events[0].description).toContain("Sincronización de Loop restablecida");
+  expect(log.snapshot().events).toHaveLength(5);
+});

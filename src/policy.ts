@@ -42,12 +42,15 @@ export async function notifyPolicy(
   repo: string,
   workspace: string,
   token: string,
-  request: typeof fetch = fetch,
-  now?: number,
-  verifyWritable?: () => Promise<boolean>,
-  canSend?: () => boolean,
-  activity?: import("./activity").Activity,
+  options: {
+    request?: typeof fetch;
+    now?: number;
+    verifyWritable?: () => Promise<boolean>;
+    canSend?: () => boolean;
+    activity?: import("./activity").Activity;
+  } = {},
 ) {
+  const { request = fetch, now, verifyWritable, canSend, activity } = options;
   if (!workspace || !token) return "pending";
   if (stitchBackoffUntil(db, now ?? Date.now()) > 0) return "pending";
   if (canSend && !canSend()) return "pending";
@@ -115,18 +118,14 @@ export async function syncPolicies(options: SyncPoliciesOptions) {
     const ws = configured || importedWorkspace(r);
     if (!ws) continue;
     try {
-      await notifyPolicy(
-        db,
-        r,
-        ws,
-        token,
+      await notifyPolicy(db, r, ws, token, {
         request,
         now,
-        configured ? undefined : () => verifyImportedWritable(r, ws),
-        () =>
+        verifyWritable: configured ? undefined : () => verifyImportedWritable(r, ws),
+        canSend: () =>
           !stopped(r) && (configured ? configuredWorkspace(r) === ws : importedWorkspace(r) === ws),
-        options.activity,
-      );
+        activity: options.activity,
+      });
     } catch (err) {
       options.activity?.record(r + " · Error al sincronizar políticas de Stitch");
       if (recordStitchLimit(db, err, now)) break;

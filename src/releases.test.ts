@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { Activity } from "./activity";
 import { failingJobs } from "./ci";
 import { type API, GitHubError } from "./github";
+import { pcWait } from "./pc-ci";
 import { Queue } from "./queue";
 import { gate, monitor, nightly, Releases } from "./releases";
 
@@ -1888,4 +1889,20 @@ test("release history keeps transitions and drops repeated empty checks", async 
     repo + " · Release · checking",
     repo + " · Release en cola",
   ]);
+});
+
+test("a release records each change of PC wait within checking only once", () => {
+  const scheduler = new Releases(new Queue().db);
+  scheduler.enqueue(repo, "v1");
+  const log = new Activity();
+  scheduler.activity = log;
+  const release = scheduler.listActive()[0];
+  for (const message of [pcWait, "Esperando los cuatro checks de la PC en GitHub.", "private"]) {
+    scheduler.save(release, "checking", message);
+    scheduler.save(release, "checking", message);
+  }
+  const events = log.snapshot().events;
+  expect(events).toHaveLength(3);
+  expect(events[1].description).not.toBe(events[2].description);
+  expect(JSON.stringify(events)).not.toContain("private");
 });

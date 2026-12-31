@@ -5936,7 +5936,7 @@ function healthDetail(options = {}) {
     el(
       "p",
       "",
-      "El panel consulta los PRs cada minuto con Loops habilitado y cada cinco minutos en los demás casos.",
+      "Con Loops, el worker consulta los PRs cada minuto. Espera dos minutos si todos los proyectos habilitados se sincronizaron sin errores, no tienen PRs abiertos y terminaron de cargar el historial. Sin Loops, consulta cada cinco minutos.",
     ),
   ];
   const quotas = data.apiQuotas ?? [];

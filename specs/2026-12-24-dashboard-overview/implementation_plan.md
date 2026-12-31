@@ -107,3 +107,5 @@ For 43, add a section in `src/page.ts` and render it from `src/ui/panel.js` with
 ## Idle polling and worker history (44–45)
 
 Use the shared service scheduler in both roles. Derive the next delay from local scan results, with bounded discovery for idle repositories. Separate in-flight activity from retained events. Track outcomes at the source and exclude timestamps and bookkeeping writes. Keep user actions and error handling independent of background history. Test idle, active, failure and concurrent paths, then run the local gates and check the guide and dashboard help.
+
+For 46–47, aggregate retry signals from bounded Dependabot reads, compare post-merge jobs by identity and use job evidence to select the interval. Record manual Loop outcomes and operation errors at the point of acceptance or failure. Track board read errors separately. Compare release wait reasons and messages without exposing arbitrary text. Cover the cases with fixture tests, including conflicting and concurrent signals, and check both help surfaces.

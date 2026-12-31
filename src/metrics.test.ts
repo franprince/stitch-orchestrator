@@ -2826,18 +2826,28 @@ test("GitHub polling slows only on clean empty inventories and suppresses unchan
   }) as typeof setTimeout;
   let pulls: ReturnType<typeof makePR>[] = [];
   let failed = false;
+  let historyPending = true;
   const poll = () =>
     metrics.poll(
       [repo],
       () => false,
       Object.assign(
-        async () => (failed ? new Response("private", { status: 502 }) : pageResponse(pulls)),
+        async (_url: unknown, init?: RequestInit) => {
+          if (failed) return new Response("private", { status: 502 });
+          if (JSON.parse(String(init?.body)).query.includes("query Merges"))
+            return pageResponse([], historyPending, historyPending ? "next" : null);
+          return pageResponse(pulls);
+        },
         { preconnect: fetch.preconnect },
       ),
       60_000,
     );
   try {
     await poll();
+    await poll();
+    metrics.merges.recordCursor(repo, "legacy");
+    await poll();
+    historyPending = false;
     await poll();
     expect(log.snapshot().events).toHaveLength(0);
     failed = true;
@@ -2848,7 +2858,7 @@ test("GitHub polling slows only on clean empty inventories and suppresses unchan
     await poll();
     await poll();
     expect(log.snapshot().events).toHaveLength(2);
-    expect(delays).toEqual([120_000, 120_000, 60_000, 60_000, 60_000]);
+    expect(delays).toEqual([120_000, 120_000, 60_000, 120_000, 60_000, 60_000, 60_000]);
   } finally {
     globalThis.setTimeout = original;
     await metrics.stop();

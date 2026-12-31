@@ -779,3 +779,35 @@ test("post-merge polling slows after completion and ignores timestamps while ret
   expect(await poll()).toBe(180_000);
   expect(log.snapshot().events).toHaveLength(4);
 });
+
+test("post-merge counts incomplete job evidence and ignores job order", async () => {
+  const repo = "brave-video-downloader";
+  const r = run(repo, 17, "main");
+  const first = job(r);
+  const second = { ...job(r, "Build"), id: 35 };
+  let rows: unknown[] = [];
+  const log = new Activity();
+  const checks = new PostMergeChecks(() => async (path) => {
+    if (path === "branches/main") return { commit: { sha } };
+    if (path === native) return runs(r);
+    return jobs(...rows);
+  });
+  const poll = () => checks.poll([repo], [repo], log);
+  expect(await poll()).toBe(180_000);
+  rows = [{ ...first, steps: [] }];
+  expect(await poll()).toBe(180_000);
+  rows = [{ ...first, status: "queued", conclusion: null }];
+  expect(await poll()).toBe(180_000);
+  rows = [{ ...first, status: "in_progress", conclusion: null }];
+  expect(await poll()).toBe(180_000);
+  rows = [first, second];
+  expect(await poll()).toBe(300_000);
+  const events = log.snapshot().events;
+  expect(events).toHaveLength(5);
+  rows.reverse();
+  expect(await poll()).toBe(300_000);
+  expect(log.snapshot().events).toEqual(events);
+  rows = [second, { ...first, conclusion: "failure" }];
+  await poll();
+  expect(log.snapshot().events).toHaveLength(6);
+});
