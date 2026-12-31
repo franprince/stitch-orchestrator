@@ -416,6 +416,7 @@ test("description reports distinct Argentine Spanish messages for waiting, activ
   const s = fixture();
   // 1. waiting state (5-minute collection window)
   await s.tick(1, 60_000);
+  expect(s.boot(180_000).activeMember(8)).toBeFalse();
   expect(s.boot(180_000).description(8)).toBe(
     "Reuniendo lote · faltan 3 min para integrar o verificar por separado.",
   );
@@ -423,6 +424,9 @@ test("description reports distinct Argentine Spanish messages for waiting, activ
 
   // 2. active state (integration PR open)
   await s.tick(2, 180_000);
+  expect(s.boot(180_000).activeMember(8)).toBeTrue();
+  expect(s.boot(180_000).activeMember(9)).toBeTrue();
+  expect(s.boot(180_000).activeMember(10)).toBeFalse();
   expect(s.boot(180_000).description(8)).toBe("Lote de 2 PRs. Verificando CI del PR #20.");
   expect(s.boot(180_000).description(9)).toBe("Lote de 2 PRs. Verificando CI del PR #20.");
   await s.tick(2, 180_000);
@@ -430,6 +434,8 @@ test("description reports distinct Argentine Spanish messages for waiting, activ
   // 3. separate state after failure split (45-minute solo fallback)
   s.config.job = "failure";
   await s.tick(2, 240_000);
+  expect(s.boot(540_000).activeMember(8)).toBeFalse();
+  expect(s.boot(540_000).activeMember(9)).toBeFalse();
   expect(s.boot(540_000).description(8)).toBe(
     "Respaldo individual en curso · quedan 40 min de ventana.",
   );

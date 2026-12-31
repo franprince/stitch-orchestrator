@@ -219,6 +219,9 @@ export class ProjectBatch {
   get integrating() {
     return !!this.state.active;
   }
+  activeMember(pr: number) {
+    return !!this.state.active?.members.some((m) => m.pr === pr);
+  }
   // A changed head can earn prompt inspection, never the old head's admission.
   replacingIndividual(pr: number, sha: string) {
     const first = this.state.separate?.[0];
