@@ -336,15 +336,16 @@ def run(site, root, apply):
     require(rows and rows[0]["status"] == "done" and all(r["status"] in TERMINAL for r in rows),
             "Worker deployment not settled")
     previous = rows[0]["deploymentId"]
+    site.check(old, previous)
     container, live = site.inspect(old)
     tip = source.tip()
     change = None if tip == live else candidate(source.History(root / "history.git"), live, tip)
     if not change:
         print("Worker current" if tip == live else "Manual or no worker change", tip)
-        if apply and (tip == live or source.tip() == tip):
+        if apply:
             needs_clear = (last is not None and last["phase"] in {"waiting", "aborted"}) \
                 or cleared_receipt(cleared) != (container, live)
-            if needs_clear:
+            if needs_clear and source.tip() == tip:
                 site.control(container, "clear", live)
                 write_cleared(cleared, container, live)
         return

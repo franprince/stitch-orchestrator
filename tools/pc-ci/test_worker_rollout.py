@@ -310,6 +310,61 @@ class Rollout(unittest.TestCase):
             worker.run(self.site, self.root, True)
             control.assert_called_once_with(BEFORE, "clear", LIVE)
 
+    def test_intervening_changes_between_reads_prevent_clearing(self):
+        cleared = self.root / "worker-cleared.json"
+
+        with self.subTest("config changes before check"):
+            site = Site()
+            history = site.history
+
+            def config_changed_during_history():
+                site.digest = NEW
+                return history()
+
+            with patch.object(site, "history", side_effect=config_changed_during_history), \
+                    patch("ui_release.tip", return_value=LIVE), \
+                    self.assertRaisesRegex(ValueError, "manual change"):
+                worker.run(site, self.root, True)
+            self.assertEqual(site.calls, [])
+            self.assertFalse(cleared.exists())
+
+        with self.subTest("deployment changes before check"):
+            site = Site()
+            first_read = True
+
+            def history_changed_between_reads():
+                nonlocal first_read
+                rows = list(site.rows)
+                if first_read:
+                    first_read = False
+                    site.rows.insert(0, dict(status="done", deploymentId="manual"))
+                return rows
+
+            with patch.object(site, "history", side_effect=history_changed_between_reads), \
+                    patch("ui_release.tip", return_value=LIVE), \
+                    self.assertRaisesRegex(ValueError, "manual change"):
+                worker.run(site, self.root, True)
+            self.assertEqual(site.calls, [])
+            self.assertFalse(cleared.exists())
+
+        with self.subTest("develop tip advances when first tip matches live"):
+            site = Site()
+            with patch("ui_release.tip", side_effect=[LIVE, TIP]) as tip:
+                worker.run(site, self.root, True)
+            self.assertEqual(tip.call_count, 2)
+            self.assertEqual(site.calls, [])
+            self.assertFalse(cleared.exists())
+
+        with self.subTest("waiting attempt does not clear when develop tip advances"):
+            site = Site()
+            self.path.write_text(json.dumps(dict(self.state, phase="waiting", token="f" * 32)))
+            with patch("ui_release.tip", side_effect=[LIVE, TIP]) as tip:
+                worker.run(site, self.root, True)
+            self.assertEqual(tip.call_count, 2)
+            self.assertEqual(site.calls, [])
+            self.assertFalse(cleared.exists())
+            self.path.unlink()
+
     def test_steady_state_deduplicates_polling_and_caches_cleared_baseline(self):
         with patch("ui_release.tip", return_value=LIVE) as tip, \
                 patch.object(self.site, "config", wraps=self.site.config) as config, \
@@ -317,19 +372,19 @@ class Rollout(unittest.TestCase):
                 patch.object(self.site, "check", wraps=self.site.check) as check, \
                 patch.object(self.site, "inspect", wraps=self.site.inspect) as inspect, \
                 patch.object(self.site, "control", wraps=self.site.control) as control:
-            # First tick clears once and writes the cleared-baseline receipt.
+            # First tick verifies site.check and second tip before clearing and writing receipt.
             worker.run(self.site, self.root, True)
             self.assertEqual((config.call_count, history.call_count, check.call_count,
                               inspect.call_count, tip.call_count, control.call_count),
-                             (1, 1, 0, 1, 1, 1))
+                             (1, 1, 1, 1, 2, 1))
             control.assert_called_once_with(BEFORE, "clear", LIVE)
-            # Second steady-state tick skips clear and avoids duplicate Dokploy/GitHub reads.
+            # Second steady-state tick skips clear and the extra tip read while keeping site.check.
             for m in (config, history, check, inspect, tip, control):
                 m.reset_mock()
             worker.run(self.site, self.root, True)
             self.assertEqual((config.call_count, history.call_count, check.call_count,
                               inspect.call_count, tip.call_count, control.call_count),
-                             (1, 1, 0, 1, 1, 0))
+                             (1, 1, 1, 1, 1, 0))
             # A manual container replacement invalidates the receipt and clears once.
             inspect.side_effect = lambda digest: ("e" * 64, LIVE)
             worker.run(self.site, self.root, True)
