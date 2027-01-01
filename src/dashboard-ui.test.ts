@@ -665,6 +665,103 @@ test("Tareas reload() bypasses the 5-second throttle and resets the 10-second po
   expect(view.timers).toHaveLength(2);
 });
 
+test("Tareas reload() awaits an in-flight load for the same repo instead of resolving early", async () => {
+  const rows = [taskPR(1, "blocked", approved)];
+  let hold = false;
+  let release: (() => void) | null = null;
+  const view = await tasksView(rows, {
+    fetchDashboard: async () => {
+      if (hold) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return Response.json({ items: rows, pages: 1 });
+    },
+  });
+  expect(view.requests).toHaveLength(1);
+
+  // Start a slow polling load, then invoke reload() while it is still pending.
+  hold = true;
+  view.timers.shift()?.();
+  await Bun.sleep(5);
+  expect(view.requests).toHaveLength(2);
+  expect(release).not.toBeNull();
+
+  let reloadResolved = false;
+  const reloadPromise = view.panel.reload().then(() => {
+    reloadResolved = true;
+  });
+  await Bun.sleep(5);
+  expect(reloadResolved).toBe(false);
+  expect(view.requests).toHaveLength(2);
+
+  release!();
+  await reloadPromise;
+  expect(reloadResolved).toBe(true);
+  expect(view.requests).toHaveLength(2);
+});
+
+test("Tareas Reintentar retries the shared activity poller when activity is offline", async () => {
+  const rows = [taskPR(1, "blocked", approved)];
+  const view = await tasksView(rows);
+
+  let activityCalls = 0;
+  let activityShouldFail = true;
+  let releaseActivity: (() => void) | null = null;
+  let inFlightActivity: Promise<void> | null = null;
+  (view.activityBoard as any).poll = () => {
+    if (inFlightActivity) return inFlightActivity;
+    activityCalls++;
+    const run = (async () => {
+      await new Promise<void>((resolve) => {
+        releaseActivity = resolve;
+      });
+      if (activityShouldFail) {
+        view.notifyActivity({ offline: true });
+      } else {
+        view.notifyActivity({ offline: false, at: Date.now() });
+      }
+      inFlightActivity = null;
+    })();
+    inFlightActivity = run;
+    return run;
+  };
+
+  // Activity fails while PR rows remain healthy: Sin conexión alert offers Reintentar.
+  view.notifyActivity({ offline: true });
+  const retryBtn = () => view.find((n) => n.dataset.focusKey === "task:retry")[0];
+  expect(view.text()).toContain("Sin conexión");
+  expect(retryBtn()).toBeDefined();
+  expect(retryBtn().disabled).toBe(false);
+
+  // Clicking Reintentar routes through activityBoard.poll(), keeps the button disabled until
+  // activity settles (even after fast PR rows finish), and deduplicates concurrent clicks.
+  retryBtn().onclick();
+  await Bun.sleep(5);
+  expect(activityCalls).toBe(1);
+  expect(retryBtn().disabled).toBe(true);
+  retryBtn().onclick();
+  expect(activityCalls).toBe(1);
+
+  // If the activity retry fails again, the button re-enables.
+  releaseActivity!();
+  await Bun.sleep(5);
+  expect(retryBtn()).toBeDefined();
+  expect(retryBtn().disabled).toBe(false);
+
+  // When the activity retry succeeds, the alert clears.
+  activityShouldFail = false;
+  retryBtn().onclick();
+  await Bun.sleep(5);
+  expect(activityCalls).toBe(2);
+  expect(retryBtn().disabled).toBe(true);
+  releaseActivity!();
+  await Bun.sleep(5);
+  expect(retryBtn()).toBeUndefined();
+  expect(view.text()).not.toContain("Sin conexión");
+});
+
 test("refresh() reloads #tareas on manual refresh and visibilitychange even on 304 responses", async () => {
   const source = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
   const refreshStart = source.indexOf("async function refresh(");

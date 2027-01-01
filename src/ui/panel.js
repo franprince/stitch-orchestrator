@@ -1227,6 +1227,7 @@ const activityBoard = {
   rows: new Map(),
   expanded: null,
   refresh: null,
+  poll: null,
   last: null,
   offline: false,
   at: 0,
@@ -7362,6 +7363,8 @@ function createTasksPanel() {
   let timer = null;
   let loading = false;
   let inFlightRepo = null;
+  let inFlightLoad = null;
+  let activityRetrying = 0;
   let loadSeq = 0;
   let rowsAt = 0;
   let activityAt = 0;
@@ -7456,29 +7459,34 @@ function createTasksPanel() {
       pageCache.clear();
       cachedRepo = repo;
     }
-    if (loading && inFlightRepo === repo) return;
+    if (loading && inFlightRepo === repo) return inFlightLoad;
     const seq = ++loadSeq;
     loading = true;
     inFlightRepo = repo;
     if (tasksView() && feed.failed) render();
-    try {
-      const result = await readRows(repo, seq);
-      if (!result || seq !== loadSeq) return;
-      rowsFailed = false;
-      rowsAt = Date.now();
-      feed.rows = result.rows;
-      syncFeedStatus();
-    } catch {
-      if (seq !== loadSeq) return;
-      rowsFailed = true;
-      syncFeedStatus();
-    } finally {
-      if (seq === loadSeq) {
-        loading = false;
-        inFlightRepo = null;
+    const run = (async () => {
+      try {
+        const result = await readRows(repo, seq);
+        if (!result || seq !== loadSeq) return;
+        rowsFailed = false;
+        rowsAt = Date.now();
+        feed.rows = result.rows;
+        syncFeedStatus();
+      } catch {
+        if (seq !== loadSeq) return;
+        rowsFailed = true;
+        syncFeedStatus();
+      } finally {
+        if (seq === loadSeq) {
+          loading = false;
+          inFlightRepo = null;
+          inFlightLoad = null;
+        }
       }
-    }
-    if (tasksView()) render();
+      if (tasksView()) render();
+    })();
+    inFlightLoad = run;
+    return run;
   }
   function schedule() {
     if (timer !== null) return;
@@ -7494,7 +7502,22 @@ function createTasksPanel() {
       clearTimeout(timer);
       timer = null;
     }
-    await load();
+    const retryActivity =
+      !document.hidden && activityFailed && typeof activityBoard?.poll === "function";
+    if (retryActivity) {
+      activityRetrying++;
+      if (tasksView() && feed.failed) render();
+    }
+    try {
+      const reads = [load()];
+      if (retryActivity) reads.push(Promise.resolve(activityBoard.poll()));
+      await Promise.all(reads);
+    } finally {
+      if (retryActivity) {
+        activityRetrying = Math.max(0, activityRetrying - 1);
+        if (tasksView()) render();
+      }
+    }
     if (tasksView()) schedule();
   }
   function render() {
@@ -7502,7 +7525,7 @@ function createTasksPanel() {
     const repo = $("repo").value;
     const box = $("tasks-view");
     const alert = taskAlert(feed, now);
-    const retryBusy = Boolean(alert?.retry && loading);
+    const retryBusy = Boolean(alert?.retry && (loading || activityRetrying > 0));
     const tasks = feed.rows
       ? collectTasks(feed.rows, feed.activity, now).filter((t) => !repo || t.repo === repo)
       : null;
@@ -7521,7 +7544,7 @@ function createTasksPanel() {
     const focused = document.activeElement;
     const target = captureFocusTarget(focused);
     const content = alert
-      ? [renderTaskAlert(alert, { onRetry: () => void reload(), busy: loading })]
+      ? [renderTaskAlert(alert, { onRetry: () => void reload(), busy: retryBusy })]
       : [];
     if (!tasks) {
       if (!alert)
@@ -7600,6 +7623,7 @@ function createTasksPanel() {
         loadSeq++;
         loading = false;
         inFlightRepo = null;
+        inFlightLoad = null;
       } else if (cachedRepo === null) {
         cachedRepo = repo;
       }
