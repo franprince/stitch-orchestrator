@@ -6615,6 +6615,8 @@ let lastPayload = JSON.stringify(data);
 let lastListPayload = null;
 let refreshing = false;
 let pendingRefresh = false;
+let refreshBusyTimer = null;
+let refreshSeq = 0;
 // A refresh can move a running batch to the results list, or insert rows
 // above the one being read. Preserve a visible row that survived the update.
 function captureMapPosition() {
@@ -6654,6 +6656,11 @@ async function refresh({ manual = false, auto = false } = {}) {
     return;
   }
   if (refreshing) return;
+  const seq = ++refreshSeq;
+  if (refreshBusyTimer !== null) {
+    clearTimeout(refreshBusyTimer);
+    refreshBusyTimer = null;
+  }
   const revision = mutationRevision;
   const csrf = data.csrf;
   refreshing = true;
@@ -6773,7 +6780,12 @@ async function refresh({ manual = false, auto = false } = {}) {
   } finally {
     refreshing = false;
     await Promise.all([loopRead, tasksRead]);
-    setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
+    if (seq === refreshSeq) {
+      refreshBusyTimer = setTimeout(() => {
+        refreshBusyTimer = null;
+        if (seq === refreshSeq) $("refresh").removeAttribute("aria-busy");
+      }, 500);
+    }
   }
 }
 // Vista por tarea (#tareas). It reads the same private endpoints as the other

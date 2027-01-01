@@ -764,7 +764,7 @@ test("Tareas Reintentar retries the shared activity poller when activity is offl
 
 test("refresh() reloads #tareas on manual refresh and visibilitychange even on 304 responses", async () => {
   const source = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
-  const refreshStart = source.indexOf("async function refresh(");
+  const refreshStart = source.indexOf("let refreshing = false;");
   const refreshEnd = source.indexOf("// Vista por tarea (#tareas).");
   expect(refreshStart).toBeGreaterThan(0);
   expect(refreshEnd).toBeGreaterThan(refreshStart);
@@ -782,7 +782,8 @@ test("refresh() reloads #tareas on manual refresh and visibilitychange even on 3
     },
   };
   const noticeEl = { dataset: {} as Record<string, string> };
-  const scheduled: { fn: () => void; ms: number }[] = [];
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let nextTimerId = 1;
   let reloadCount = 0;
   let releaseReload: (() => void) | null = null;
   let holdReload = false;
@@ -805,8 +806,6 @@ test("refresh() reloads #tareas on manual refresh and visibilitychange even on 3
     listSeq: 0,
     loose: false,
     mutationRevision: 0,
-    pendingRefresh: false,
-    refreshing: false,
     NOT_MODIFIED: Symbol("not_modified"),
     $: (id: string) => (id === "refresh" ? refreshBtn : noticeEl),
     tasksView: () => true,
@@ -848,8 +847,12 @@ test("refresh() reloads #tareas on manual refresh and visibilitychange even on 3
     },
     fetchListPage: async () => undefined,
     setTimeout: (fn: () => void, ms: number) => {
-      scheduled.push({ fn, ms });
-      return scheduled.length;
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id: number) => {
+      timers.delete(id);
     },
   };
 
@@ -865,14 +868,18 @@ test("refresh() reloads #tareas on manual refresh and visibilitychange even on 3
   expect(dataFetches).toBe(1);
   expect(reloadCount).toBe(1);
   expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
-  expect(scheduled).toHaveLength(0);
+  expect(timers.size).toBe(0);
   expect(releaseReload).not.toBeNull();
 
   releaseReload!();
+  releaseReload = null;
   await manualPromise;
-  expect(scheduled).toHaveLength(1);
-  expect(scheduled[0]!.ms).toBe(500);
-  scheduled.shift()!.fn();
+  expect(timers.size).toBe(1);
+  for (const [id, timer] of [...timers.entries()]) {
+    expect(timer.ms).toBe(500);
+    timers.delete(id);
+    timer.fn();
+  }
   expect(refreshBtn.getAttribute("aria-busy")).toBeNull();
 
   // Tab refocus (visibilitychange calls refresh() with default args) must also reload tasksPanel on 304.
@@ -880,11 +887,39 @@ test("refresh() reloads #tareas on manual refresh and visibilitychange even on 3
   await refresh();
   expect(dataFetches).toBe(2);
   expect(reloadCount).toBe(2);
+  expect(timers.size).toBe(1);
+
+  // Starting a second held #tareas refresh before the first cleanup timer fires must cancel
+  // the earlier timer so aria-busy stays set until the second reload settles.
+  const staleTimers = [...timers.entries()];
+  holdReload = true;
+  const secondPromise = refresh({ manual: true });
+  await Bun.sleep(5);
+  expect(dataFetches).toBe(3);
+  expect(reloadCount).toBe(3);
+  expect(releaseReload).not.toBeNull();
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+  for (const [id, timer] of staleTimers) {
+    if (timers.delete(id)) timer.fn();
+  }
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+
+  releaseReload!();
+  releaseReload = null;
+  await secondPromise;
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+  expect(timers.size).toBe(1);
+  for (const [id, timer] of [...timers.entries()]) {
+    timers.delete(id);
+    timer.fn();
+  }
+  expect(refreshBtn.getAttribute("aria-busy")).toBeNull();
 
   // 60s background auto-refresh must NOT trigger tasksPanel.reload().
+  holdReload = false;
   await refresh({ auto: true });
-  expect(dataFetches).toBe(3);
-  expect(reloadCount).toBe(2);
+  expect(dataFetches).toBe(4);
+  expect(reloadCount).toBe(3);
 });
 
 test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and deduplicates turnBatches across projectMap and batchResults", async () => {
