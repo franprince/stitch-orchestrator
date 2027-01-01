@@ -36,6 +36,7 @@ export function errorPage(
 
 const navigation = `<nav aria-label="Panel">
   <a href="#resumen">${icon("dashboard")}Resumen</a>
+  <a href="#tareas">${icon("layers")}Tareas</a>
   <a href="#loops">${icon("loops")}Loops</a>
   <a href="#prs">${icon("pull")}Pull requests</a>
   <a href="#releases">${icon("rocket")}Releases</a>
@@ -372,7 +373,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <header class="help-panel-head">
           <span class="help-topic-badge" aria-hidden="true">PRs e integración</span>
           <h3>PRs e integración</h3>
-          <p class="help-lead">Seguí el recorrido de cada PR desde la cola hasta develop y la release a main.</p>
+          <p class="help-lead">Seguí el recorrido de cada PR desde la cola hasta develop y la release a main. En <strong>Tareas</strong> solo se unen los PRs de un lote.</p>
         </header>
         <div class="help-cards">
           <article class="help-card" data-help-item>

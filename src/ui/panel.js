@@ -2596,7 +2596,7 @@ function inferHelpTopic() {
   const current = typeof section === "function" ? section() : "";
   if (current === "#loops") return "loops";
   if (current === "#prs") return "metricas";
-  if (current === "#releases") return "lotes";
+  if (current === "#releases" || current === "#tareas") return "lotes";
   return "resumen";
 }
 function resolveHelpTopic(topic) {
@@ -7117,7 +7117,7 @@ function collectTasks(rows, activity, now) {
     const batch = activity?.batches?.find((b) => b.repo === r.repo && b.prs.includes(r.num));
     if (batch && info.lane === "work" && !info.until)
       Object.assign(info, { since: batch.started, sinceLabel: "en este intento" });
-    tasks.push({ ...info, repo: r.repo, prs: [r] });
+    tasks.push({ ...info, repo: r.repo, prs: [r], batch: batch?.prs.join(",") });
   }
   for (const d of activity?.dependencies ?? []) {
     const [label] = dependabotStates[d.status] ?? [d.status];
@@ -7144,10 +7144,13 @@ function collectTasks(rows, activity, now) {
       since: x.started,
       sinceLabel: "en curso",
     });
-  // PRs of one project held by the same reason share one row.
+  // Only a batch of the orchestrator is one piece of work. Other PRs of a
+  // project held by the same reason share a row without a common path.
   const groups = new Map();
   for (const task of tasks) {
-    const id = [task.lane, task.repo, task.title, task.how, task.since ?? ""].join("|");
+    const id = task.batch
+      ? ["batch", task.repo, task.batch].join("|")
+      : [task.lane, task.repo, task.title, task.how, task.since ?? ""].join("|");
     const group = groups.get(id);
     if (!group) groups.set(id, { ...task, id });
     else {
@@ -7300,6 +7303,7 @@ function renderTask(task, expanded, expand) {
   const all = expanded || task.prs.length <= max;
   const shown = all ? task.prs : task.prs.slice(0, max - 1);
   const sources = shown.map(taskSource);
+  const loose = !task.batch && task.prs.length > 1;
   if (!all) {
     const more = button(
       "task-source task-more",
@@ -7330,9 +7334,22 @@ function renderTask(task, expanded, expand) {
   const [value, note] = task.time;
   return el(
     "li",
-    "task-row " + color,
+    "task-row " + color + (loose ? " loose" : ""),
     div("task-project flex", span("project-icon " + task.repo, icon(task.repo)), task.repo),
-    div("task-path", div("task-sources", ...sources), taskMerge(sources.length), flow),
+    loose
+      ? div(
+          "task-path",
+          div(
+            "task-sources",
+            el(
+              "p",
+              "task-count",
+              task.prs.length + " PRs con el mismo estado · " + taskSteps[task.step],
+            ),
+            ...sources,
+          ),
+        )
+      : div("task-path", div("task-sources", ...sources), taskMerge(sources.length), flow),
     div(
       "task-status",
       el("h3", "", task.title),

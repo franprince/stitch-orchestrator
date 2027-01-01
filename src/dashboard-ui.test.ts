@@ -321,6 +321,7 @@ async function tasksView(
     rollout,
     loops = [],
     background = [],
+    batches = [],
     initialRepo = "",
     withEtags = false,
     timeOfDay = () => "20:00",
@@ -359,6 +360,7 @@ async function tasksView(
     worker: { state: "active", updated: new Date(now).toISOString() },
     usage: { background },
     loops,
+    batches,
   };
   const activityBoard = {
     rows: new Map(),
@@ -453,6 +455,12 @@ async function tasksView(
     text: () => clean(view),
     lane: (name: string) => clean(find((n) => n.id === "task-lane-" + name)[0]),
     rows: () => find((n) => n.className.startsWith("task-row")).map(clean),
+    rowNodes: () =>
+      find((n) => n.className.startsWith("task-row")).map((row) => ({
+        text: clean(row),
+        loose: row.className.split(" ").includes("loose"),
+        path: find((n) => n.className === "task-flow", row).length,
+      })),
     steps: () => find((n) => n.attrs["aria-current"] === "step").map(clean),
   };
 }
@@ -503,6 +511,35 @@ test("Tareas says what each PR is doing, what holds it and when it resumes", asy
   expect(view.steps()).toContain("CI · Aprobado, espera CI");
   expect(view.steps()).toContain("Código · Stitch escribe código");
   expect(view.text()).toContain("Sin tareas: idle.");
+});
+
+test("Tareas joins only the PRs of one batch and lists the rest without a shared path", async () => {
+  const queued = "Espera a que termine la integración de #9.";
+  const view = await tasksView(
+    [
+      taskPR(1, "blocked", "Motivo del primero."),
+      taskPR(2, "blocked", "Motivo del segundo."),
+      taskPR(3, "eligible", queued),
+      taskPR(4, "eligible", queued),
+      taskPR(5, "eligible", queued),
+      taskPR(6, "blocked", "Motivo suelto."),
+    ],
+    { batches: [{ repo: "app", prs: [1, 2], state: "checking", started: Date.now() - 60_000 }] },
+  );
+  const rows = view.rowNodes();
+  const batch = rows.filter((row) => row.text.includes("#1"));
+  expect(batch).toHaveLength(1);
+  expect(batch[0].text).toContain("#2");
+  expect(batch[0]).toMatchObject({ loose: false, path: 1 });
+  const waiting = rows.filter((row) => row.text.includes("#3"));
+  expect(waiting).toHaveLength(1);
+  expect(waiting[0].text).toContain("3 PRs con el mismo estado");
+  expect(waiting[0].text).toContain("#4");
+  expect(waiting[0].text).toContain("#5");
+  expect(waiting[0]).toMatchObject({ loose: true, path: 0 });
+  const single = rows.filter((row) => row.text.includes("#6"));
+  expect(single).toHaveLength(1);
+  expect(single[0]).toMatchObject({ loose: false, path: 1 });
 });
 
 test("Tareas reports a closed queue with its latest reopening time", async () => {

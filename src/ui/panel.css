@@ -3806,6 +3806,9 @@ dialog .pink {
   .top .wrap {
     gap: 4vw;
   }
+  nav a .icon {
+    display: none;
+  }
   .project-info strong {
     font-size: 13px;
   }
@@ -5468,6 +5471,11 @@ dialog .selector-consent:has(input:disabled) {
 .task-source .icon {
   width: 15px;
   color: var(--purple);
+}
+.task-count {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
 }
 .task-merge {
   flex: none;
