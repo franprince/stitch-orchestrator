@@ -1223,7 +1223,16 @@ function filterChip(label, clear) {
 const openQueues = ["active", "eligible", "blocked", "manual"];
 // Live polls update only the activity text. The row controls belong to the slower
 // project snapshot and stay in place while the operator is using them.
-const activityBoard = { rows: new Map(), expanded: null, refresh: null };
+const activityBoard = {
+  rows: new Map(),
+  expanded: null,
+  refresh: null,
+  poll: null,
+  last: null,
+  offline: false,
+  at: 0,
+  listeners: new Set(),
+};
 let requestedState = "";
 function openQueue(repo, processing = "", state = "") {
   $("repo").value = repo;
@@ -1784,7 +1793,13 @@ function renderProjectBoard(repos) {
   const previousRows = activityBoard.rows;
   activityBoard.rows = new Map();
   const turns = new Map(data.turns?.map((t) => [t.repo, t]));
-  const batches = new Map(data.currentBatches?.map((b) => [b.id, b]));
+  const batches = new Map(
+    [
+      ...(data.projectMap?.items ?? []),
+      ...(data.batchResults?.items ?? []),
+      ...(data.batches ?? []),
+    ].map((b) => [b.id, b]),
+  );
   const releases = new Map();
   for (const release of data.releases)
     if (!releases.has(release.repo)) releases.set(release.repo, release);
@@ -1932,7 +1947,11 @@ function canUseSnapshotList(groups) {
     !category &&
     !$("search").value.trim() &&
     filterKeys.every((id) => !$(id).value) &&
-    Array.isArray(groups ? (data.currentBatches ?? data.batches) : data.rows) &&
+    (groups
+      ? batchView() === "overview"
+        ? Array.isArray(data.batchResults?.items) && Array.isArray(data.projectMap?.items)
+        : !data.batchResults && Array.isArray(data.batches)
+      : Array.isArray(data.rows)) &&
     (overview() ||
       groups ||
       !data.rows.some(
@@ -1942,21 +1961,19 @@ function canUseSnapshotList(groups) {
 }
 function snapshotListPage(groups) {
   if (overview()) return data.merges ?? { items: [], total: 0, unavailable: true };
-  if (groups && data.batchResults) {
+  if (groups && batchView() === "overview" && data.batchResults && data.projectMap) {
     const current = data.projectMap;
     return {
       ...data.batchResults,
       running: current.items,
       work: current.work,
-      unblockTargets: current.unblockTargets,
-      unblockCount: current.unblockCount,
+      unblockTargets: current.unblockTargets ?? [],
+      unblockCount: current.unblockCount ?? 0,
     };
   }
   const pageSize = groups ? 6 : 10;
-  const items = groups ? (data.currentBatches ?? data.batches) : data.rows;
-  const total = groups
-    ? (data.currentBatchesTotal ?? data.batchesTotal ?? items.length)
-    : (data.rowsTotal ?? items.length);
+  const items = groups ? (data.batches ?? []) : data.rows;
+  const total = groups ? (data.batchesTotal ?? items.length) : (data.rowsTotal ?? items.length);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   return {
     items,
@@ -2580,7 +2597,7 @@ function inferHelpTopic() {
   const current = typeof section === "function" ? section() : "";
   if (current === "#loops") return "loops";
   if (current === "#prs") return "metricas";
-  if (current === "#releases") return "lotes";
+  if (current === "#releases" || current === "#tareas") return "lotes";
   return "resumen";
 }
 function resolveHelpTopic(topic) {
@@ -3464,57 +3481,55 @@ function createModalMutation(options = {}) {
     status.replaceChildren(span("spinner"), span("", message));
   }
 
-  function setStale(message, opts = {}) {
+  function applyOutcome(
+    nextState,
+    message,
+    opts,
+    { isLocked, showRefresh, relabelClose, enableSubmit, clearWhenHidden },
+  ) {
     const actions = opts.actions || defaultActions;
     const closeBtn = opts.closeButton || defaultClose;
     const submitBtn = opts.submitButton || defaultSubmit;
-    const keepSubmit = Boolean(opts.keepSubmit);
-    const showRefresh = opts.showRefresh !== false;
-    state = "stale";
-    locked = !keepSubmit;
+    state = nextState;
+    locked = isLocked;
     status.replaceChildren();
     alert.textContent = message;
-    setCloseLabel(closeBtn);
+    if (relabelClose) setCloseLabel(closeBtn);
+    else if (closeBtn) closeBtn.disabled = false;
     if (submitBtn) {
-      if (keepSubmit) {
-        submitBtn.hidden = false;
-      } else {
+      if (locked) {
         submitBtn.disabled = true;
         submitBtn.hidden = true;
+      } else {
+        submitBtn.hidden = false;
+        if (enableSubmit) submitBtn.disabled = false;
       }
     }
     if (locked) onLock?.();
-    if (showRefresh) ensureRefresh(actions, !keepSubmit);
+    if (showRefresh) ensureRefresh(actions, locked);
+    else if (clearWhenHidden) clearRefresh();
+  }
+
+  function setStale(message, opts = {}) {
+    const keepSubmit = Boolean(opts.keepSubmit);
+    applyOutcome("stale", message, opts, {
+      isLocked: !keepSubmit,
+      showRefresh: opts.showRefresh !== false,
+      relabelClose: true,
+      enableSubmit: false,
+      clearWhenHidden: false,
+    });
   }
 
   function setError(message, opts = {}) {
-    const actions = opts.actions || defaultActions;
-    const closeBtn = opts.closeButton || defaultClose;
-    const submitBtn = opts.submitButton || defaultSubmit;
     const recoverable = Boolean(opts.recoverable);
-    const showRefresh = opts.showRefresh ?? !recoverable;
-    state = "error";
-    locked = !recoverable;
-    status.replaceChildren();
-    alert.textContent = message;
-    if (recoverable) {
-      if (closeBtn) closeBtn.disabled = false;
-      if (submitBtn) {
-        submitBtn.hidden = false;
-        submitBtn.disabled = false;
-      }
-      if (showRefresh) ensureRefresh(actions, false);
-      else clearRefresh();
-    } else {
-      setCloseLabel(closeBtn);
-      if (submitBtn) {
-        submitBtn.disabled = true;
-        submitBtn.hidden = true;
-      }
-      onLock?.();
-      if (showRefresh) ensureRefresh(actions, true);
-      else clearRefresh();
-    }
+    applyOutcome("error", message, opts, {
+      isLocked: !recoverable,
+      showRefresh: opts.showRefresh ?? !recoverable,
+      relabelClose: !recoverable,
+      enableSubmit: true,
+      clearWhenHidden: true,
+    });
   }
 
   return {
@@ -3649,6 +3664,52 @@ function mergeAction(r) {
     r,
   );
 }
+function findCachedRowIndex(r) {
+  return data.rows
+    ? data.rows.findIndex((x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha)
+    : -1;
+}
+async function submitPrModalAction({
+  pr,
+  submitButton,
+  cancelButton,
+  mutation,
+  submittingMessage,
+  path,
+  params,
+  requestOptions = {},
+  staleMessage,
+  rateLimitDetail,
+  unknownErrorMessage,
+  onResponse,
+}) {
+  submitButton.disabled = cancelButton.disabled = true;
+  mutation.setSubmitting(submittingMessage);
+  const notifyDetached = createDetachedNotifier(submitButton, pr);
+  try {
+    const res = await postForm(path, params, {
+      staleStatuses: [400, 409],
+      ...requestOptions,
+    });
+    if (res.reloaded) return;
+    if (res.stale) {
+      mutation.setStale(staleMessage);
+      notifyDetached(staleMessage);
+      return;
+    }
+    if (res.data?.result === "rate_limited") {
+      syncGithubRetryAt(res.data.retryAt);
+      const message = githubRateLimitMessage(res.data.retryAt, rateLimitDetail);
+      mutation.setError(message, { recoverable: true });
+      notifyDetached(message);
+      return;
+    }
+    onResponse(res.data, notifyDetached);
+  } catch {
+    mutation.setError(unknownErrorMessage, { recoverable: false, showRefresh: true });
+    notifyDetached(unknownErrorMessage);
+  }
+}
 function confirmMerge(r) {
   const pr = r.repo + " #" + r.num;
   const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
@@ -3656,8 +3717,6 @@ function confirmMerge(r) {
     "btn primary",
     "Confirmar merge",
     async () => {
-      submit.disabled = cancel.disabled = true;
-      mutation.setSubmitting("Verificando el PR en GitHub…");
       const errors = {
         stale:
           "El PR, el veredicto o los permisos cambiaron. Actualizá el panel antes de continuar.",
@@ -3668,69 +3727,59 @@ function confirmMerge(r) {
         unknown:
           "GitHub no confirmó el resultado. Revisá Integrados tras la próxima sincronización antes de volver a intentarlo.",
       };
-      const notifyDetached = createDetachedNotifier(submit, pr);
-      try {
-        const res = await postForm(
-          "/dashboard/orchestrator-merge",
-          { repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base },
-          { timeoutMs: 60000, staleStatuses: [400, 409] },
-        );
-        if (res.reloaded) return;
-        if (res.stale) {
-          mutation.setStale(errors.stale);
-          notifyDetached(errors.stale);
-          return;
-        }
-        const { result, commit, retryAt } = res.data;
-        if (result !== "merged") {
-          if (result === "turn_busy") {
-            const message =
-              res.data.reason + " No se envió el merge. Actualizá el panel al terminar el turno.";
-            mutation.setStale(message);
+      await submitPrModalAction({
+        pr,
+        submitButton: submit,
+        cancelButton: cancel,
+        mutation,
+        submittingMessage: "Verificando el PR en GitHub…",
+        path: "/dashboard/orchestrator-merge",
+        params: { repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base },
+        requestOptions: { timeoutMs: 60000 },
+        staleMessage: errors.stale,
+        rateLimitDetail: "No se envió el merge.",
+        unknownErrorMessage: errors.unknown,
+        onResponse: (responseData, notifyDetached) => {
+          const { result, commit } = responseData;
+          if (result !== "merged") {
+            if (result === "turn_busy") {
+              const message =
+                responseData.reason +
+                " No se envió el merge. Actualizá el panel al terminar el turno.";
+              mutation.setStale(message);
+              notifyDetached(message);
+              return;
+            }
+            const message = errors[result] || errors.unknown;
+            mutation.setError(
+              message,
+              result === "unavailable"
+                ? { recoverable: true }
+                : { recoverable: false, showRefresh: true },
+            );
             notifyDetached(message);
             return;
           }
-          if (result === "rate_limited") {
-            syncGithubRetryAt(retryAt);
-            const message = githubRateLimitMessage(retryAt, "No se envió el merge.");
-            mutation.setError(message, { recoverable: true });
-            notifyDetached(message);
-            return;
-          }
-          const message = errors[result] || errors.unknown;
-          if (result === "unavailable") {
-            mutation.setError(message, { recoverable: true });
-          } else {
-            mutation.setError(message, { recoverable: false, showRefresh: true });
-          }
-          notifyDetached(message);
-          return;
-        }
-        if (submit.isConnected) $("detail").close();
-        Object.assign(r, {
-          state: "MERGED",
-          integrated: true,
-          processing: undefined,
-          reviewAction: undefined,
-          canMerge: false,
-          updated: new Date().toISOString(),
-        });
-        if (data.rows) {
-          const idx = data.rows.findIndex(
-            (x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha,
-          );
+          if (submit.isConnected) $("detail").close();
+          Object.assign(r, {
+            state: "MERGED",
+            integrated: true,
+            processing: undefined,
+            reviewAction: undefined,
+            canMerge: false,
+            updated: new Date().toISOString(),
+          });
+          const idx = findCachedRowIndex(r);
           if (idx >= 0) data.rows.splice(idx, 1);
-        }
-        if (typeof data.unmergedTotal === "number" && data.unmergedTotal > 0) data.unmergedTotal--;
-        if (typeof data.rowsTotal === "number" && data.rowsTotal > 0) data.rowsTotal--;
-        if (typeof data.integratedTotal === "number") data.integratedTotal++;
-        display();
-        void refresh();
-        notice(pr + " integrado en develop · " + commit.slice(0, 7));
-      } catch {
-        mutation.setError(errors.unknown, { recoverable: false, showRefresh: true });
-        notifyDetached(errors.unknown);
-      }
+          if (typeof data.unmergedTotal === "number" && data.unmergedTotal > 0)
+            data.unmergedTotal--;
+          if (typeof data.rowsTotal === "number" && data.rowsTotal > 0) data.rowsTotal--;
+          if (typeof data.integratedTotal === "number") data.integratedTotal++;
+          display();
+          void refresh();
+          notice(pr + " integrado en develop · " + commit.slice(0, 7));
+        },
+      });
     },
     icon("merge"),
     "Confirmar merge",
@@ -5896,7 +5945,7 @@ function healthDetail(options = {}) {
     el(
       "p",
       "",
-      "El panel consulta los PRs cada minuto con Loops habilitado y cada cinco minutos en los demás casos.",
+      "Con Loops, el worker consulta los PRs cada minuto. Espera dos minutos si todos los proyectos habilitados se sincronizaron sin errores, no tienen PRs abiertos y terminaron de cargar el historial. Sin Loops, consulta cada cinco minutos.",
     ),
   ];
   const quotas = data.apiQuotas ?? [];
@@ -6009,7 +6058,7 @@ function healthDetail(options = {}) {
   const buttons = [];
   const panels = new Map();
   let currentTab;
-  const titleForTab = (id) => (id === "projects" ? "Configuración" : "Estado del servicio");
+  const titleForTab = (id) => (id === "status" ? "Estado del servicio" : "Configuración");
   const selectTab = (id, moveFocus = false, confirmed = false) => {
     if (currentTab === "projects" && id !== currentTab && !confirmed)
       return projectPanel.beforeTab(() => selectTab(id, true, true));
@@ -6421,6 +6470,7 @@ async function submitMutation(form, submitter, kind) {
     if (result.outcome === "csrf_mismatch") {
       const snapRes = await fetch("/dashboard/data", {
         cache: "no-store",
+        headers: { "X-Stitch-Snapshot": "2" },
         signal: AbortSignal.timeout(15000),
       });
       if (snapRes.status === 401) {
@@ -6565,6 +6615,8 @@ let lastPayload = JSON.stringify(data);
 let lastListPayload = null;
 let refreshing = false;
 let pendingRefresh = false;
+let refreshBusyTimer = null;
+let refreshSeq = 0;
 // A refresh can move a running batch to the results list, or insert rows
 // above the one being read. Preserve a visible row that survived the update.
 function captureMapPosition() {
@@ -6604,6 +6656,11 @@ async function refresh({ manual = false, auto = false } = {}) {
     return;
   }
   if (refreshing) return;
+  const seq = ++refreshSeq;
+  if (refreshBusyTimer !== null) {
+    clearTimeout(refreshBusyTimer);
+    refreshBusyTimer = null;
+  }
   const revision = mutationRevision;
   const csrf = data.csrf;
   refreshing = true;
@@ -6613,6 +6670,8 @@ async function refresh({ manual = false, auto = false } = {}) {
         if (changed !== false) loopPanel.display();
       })
     : null;
+  const shouldReloadTasks = tasksView() && !auto;
+  const tasksRead = shouldReloadTasks ? tasksPanel.reload() : null;
   $("refresh").setAttribute("aria-busy", "true");
   try {
     const releases = location.hash === "#releases";
@@ -6623,9 +6682,9 @@ async function refresh({ manual = false, auto = false } = {}) {
     const canCondList = Boolean(needList && listUrl === lastListUrl && lastListData);
     const listSeqAtStart = listSeq;
     const signal = AbortSignal.timeout(15000);
-    const dataFetchOpts = dataEtag
-      ? { signal, headers: { "If-None-Match": dataEtag } }
-      : { signal };
+    const dataHeaders = { "X-Stitch-Snapshot": "2" };
+    if (dataEtag) dataHeaders["If-None-Match"] = dataEtag;
+    const dataFetchOpts = { signal, headers: dataHeaders };
     const [res, prefetchedData] = await Promise.all([
       fetchDashboard("/dashboard/data", dataFetchOpts),
       needList
@@ -6719,9 +6778,14 @@ async function refresh({ manual = false, auto = false } = {}) {
     );
     $("notice").dataset.sync = "error";
   } finally {
+    await Promise.allSettled([loopRead, tasksRead]);
     refreshing = false;
-    await loopRead;
-    setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
+    if (seq === refreshSeq) {
+      refreshBusyTimer = setTimeout(() => {
+        refreshBusyTimer = null;
+        if (seq === refreshSeq) $("refresh").removeAttribute("aria-busy");
+      }, 500);
+    }
   }
 }
 // Vista por tarea (#tareas). It reads the same private endpoints as the other
@@ -7068,7 +7132,7 @@ function collectTasks(rows, activity, now) {
     const batch = activity?.batches?.find((b) => b.repo === r.repo && b.prs.includes(r.num));
     if (batch && info.lane === "work" && !info.until)
       Object.assign(info, { since: batch.started, sinceLabel: "en este intento" });
-    tasks.push({ ...info, repo: r.repo, prs: [r] });
+    tasks.push({ ...info, repo: r.repo, prs: [r], batch: batch?.prs.join(",") });
   }
   for (const d of activity?.dependencies ?? []) {
     const [label] = dependabotStates[d.status] ?? [d.status];
@@ -7095,18 +7159,31 @@ function collectTasks(rows, activity, now) {
       since: x.started,
       sinceLabel: "en curso",
     });
-  // PRs of one project held by the same reason share one row.
+  return groupTasks(tasks, now);
+}
+
+// Waiting PRs can share a reason without sharing a CI run.
+function groupTasks(tasks, now) {
   const groups = new Map();
-  for (const task of tasks) {
-    const id = [task.lane, task.repo, task.title, task.how, task.since ?? ""].join("|");
-    const group = groups.get(id);
-    if (!group) groups.set(id, { ...task, id });
-    else {
-      group.prs = [...group.prs, ...task.prs];
-      if (task.until) group.until = Math.min(group.until ?? task.until, task.until);
-    }
+  for (const [index, task] of tasks.entries()) {
+    const key = [task.repo, task.lane, task.step, task.title];
+    if (!task.prs[0].num) key.push("task", index);
+    else if (task.batch) key.push("batch", task.batch);
+    else key.push("waiting", task.how, task.since);
+    const id = JSON.stringify(key);
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(task);
   }
-  return [...groups.values()].map((group) => ({ ...group, time: taskTiming(group, now) }));
+  return [...groups].map(([id, members]) => {
+    const first = members[0];
+    const group = { ...first, id, prs: members.flatMap((t) => t.prs) };
+    if (members.some((t) => t.how !== first.how))
+      group.how = members.map((t) => "#" + t.prs[0].num + " · " + t.how).join(" · ");
+    for (const { until } of members) {
+      if (until) group.until = Math.min(group.until ?? until, until);
+    }
+    return { ...group, time: taskTiming(group, now) };
+  });
 }
 
 function taskAlert(feed, now) {
@@ -7119,6 +7196,7 @@ function taskAlert(feed, now) {
       detail: feed.at
         ? "Lo que ves es de las " + timeOfDay(feed.at) + ". Se vuelve a consultar solo."
         : "Se vuelve a consultar solo.",
+      retry: true,
     };
   if (stopped("*"))
     return {
@@ -7177,12 +7255,19 @@ function taskAlert(feed, now) {
     };
 }
 
-function renderTaskAlert(alert) {
+function renderTaskAlert(alert, { onRetry, busy = false } = {}) {
   const box = div(
     "task-alert " + alert.color,
     el("strong", "task-alert-time", alert.time),
     div("task-alert-copy", el("h2", "", alert.title), el("p", "", alert.detail)),
   );
+  if (alert.retry && onRetry) {
+    const retry = button("btn", "", onRetry, "Reintentar");
+    retry.type = "button";
+    retry.disabled = busy;
+    retry.dataset.focusKey = "task:retry";
+    box.append(retry);
+  }
   if (alert.postpone) {
     const form = workerForm("", "/dashboard/rollout");
     const send = Object.assign(el("button", "btn", "Posponer 1 h"), {
@@ -7245,22 +7330,7 @@ function taskMerge(count) {
   return lines;
 }
 
-function renderTask(task, expanded, expand) {
-  const [, , color, symbol] = taskLanes[task.lane];
-  const max = 4;
-  const all = expanded || task.prs.length <= max;
-  const shown = all ? task.prs : task.prs.slice(0, max - 1);
-  const sources = shown.map(taskSource);
-  if (!all) {
-    const more = button(
-      "task-source task-more",
-      "",
-      () => expand(task.id),
-      "Ver " + (task.prs.length - shown.length) + " más",
-    );
-    more.dataset.focusKey = "task:more:" + task.id;
-    sources.push(more);
-  }
+function taskFlow(task, symbol) {
   const flow = el("ol", "task-flow");
   flow.setAttribute("aria-label", "Recorrido");
   taskSteps.forEach((name, i) => {
@@ -7278,60 +7348,185 @@ function renderTask(task, expanded, expand) {
     if (state === "current") step.setAttribute("aria-current", "step");
     flow.append(step);
   });
+  return flow;
+}
+
+function renderTask(task, expanded, toggle) {
+  const [, , color, symbol] = taskLanes[task.lane];
+  const count = task.prs.length;
+  const loose = !task.batch && count > 1;
+  const all = count === 1 || (expanded ?? count <= 4);
+  const shown = all ? task.prs : task.prs.slice(0, Math.min(3, count - 1));
+  const sources = shown.map(taskSource);
+  const actions = [];
+  if (loose)
+    sources.unshift(
+      el("p", "task-count", count + " PRs con el mismo estado · " + taskSteps[task.step]),
+    );
+  if (count > 1) {
+    const more = button(
+      "task-source task-more",
+      "",
+      () => toggle(!all),
+      all ? "Ver menos" : "Ver " + (count - shown.length) + " más",
+    );
+    more.dataset.focusKey = "task:more:" + task.id;
+    more.setAttribute("aria-expanded", String(all));
+    if (loose) sources.push(more);
+    else actions.push(more);
+  }
   const [value, note] = task.time;
   return el(
     "li",
-    "task-row " + color,
+    "task-row " + color + (loose ? " loose" : ""),
     div("task-project flex", span("project-icon " + task.repo, icon(task.repo)), task.repo),
-    div("task-path", div("task-sources", ...sources), taskMerge(sources.length), flow),
+    div(
+      "task-path",
+      div("task-sources", ...sources),
+      ...(loose ? [] : [taskMerge(shown.length), taskFlow(task, symbol)]),
+    ),
     div(
       "task-status",
       el("h3", "", task.title),
       div("task-time", el("strong", "", value), span("", note)),
       el("p", "", task.how),
+      ...actions,
     ),
   );
 }
 
 function createTasksPanel() {
   const feed = { rows: null, activity: null, at: 0, failed: false };
-  const expanded = new Set();
+  const expanded = new Map();
+  const pageCache = new Map();
+  let cachedRepo = null;
   let timer = null;
   let loading = false;
+  let inFlightRepo = null;
+  let inFlightLoad = null;
+  let activityRetrying = 0;
+  let loadSeq = 0;
+  let rowsAt = 0;
+  let activityAt = 0;
+  let rowsFailed = false;
+  let activityFailed = false;
   let signature = "";
 
-  async function read(url) {
-    const res = await fetchDashboard(url, { signal: AbortSignal.timeout(15000) });
-    if (!res) return null;
-    if (!res.ok) throw Error("tasks_unavailable");
-    return res.json();
-  }
-  async function readRows() {
-    const rows = [];
-    for (let next = 0, pages = 1; next < pages; next++) {
-      const result = await read("/dashboard/prs?category=open&pageSize=50&page=" + next);
-      if (!result) return null;
-      rows.push(...result.items);
-      pages = result.pages;
+  function syncFeedStatus() {
+    feed.failed = rowsFailed || activityFailed;
+    if (rowsFailed && activityFailed) {
+      feed.at = rowsAt && activityAt ? Math.min(rowsAt, activityAt) : 0;
+    } else if (activityFailed) {
+      feed.at = activityAt;
+    } else if (rowsFailed) {
+      feed.at = rowsAt;
+    } else {
+      feed.at = Math.max(rowsAt, activityAt);
     }
+  }
+
+  function syncActivity() {
+    if (!activityBoard) return;
+    const wasOffline = activityFailed;
+    feed.activity = activityBoard.last ?? null;
+    activityFailed = Boolean(activityBoard.offline);
+    if ((!activityFailed || !activityAt) && activityBoard.at) activityAt = activityBoard.at;
+    syncFeedStatus();
+    if (wasOffline && !activityFailed && rowsFailed && tasksView()) void load();
+  }
+  if (activityBoard?.listeners) {
+    activityBoard.listeners.add(() => {
+      syncActivity();
+      if (tasksView()) render();
+    });
+  }
+  syncActivity();
+
+  function rowsUrl(next, repo) {
+    let url = "/dashboard/prs?category=open&pageSize=50&page=" + next;
+    if (repo) url += "&repo=" + encodeURIComponent(repo);
+    return url;
+  }
+  async function readRows(repo, seq) {
+    const rows = [];
+    const nextCache = new Map();
+    let allNotModified = true;
+    let finalPages = 1;
+    for (let next = 0, pages = 1; next < pages; next++) {
+      const url = rowsUrl(next, repo);
+      const cached = pageCache.get(next);
+      const etag = cached && cached.url === url ? cached.etag : null;
+      const init = etag
+        ? { signal: AbortSignal.timeout(15000), headers: { "If-None-Match": etag } }
+        : { signal: AbortSignal.timeout(15000) };
+      const res = await fetchDashboard(url, init);
+      if (!res) return null;
+      if (res.status === 304 && cached && cached.url === url) {
+        const nextEtag = res.headers?.get?.("etag") || cached.etag;
+        nextCache.set(next, { ...cached, etag: nextEtag });
+        rows.push(...cached.items);
+        pages = cached.pages;
+      } else {
+        if (!res.ok) throw Error("tasks_unavailable");
+        const nextEtag = res.headers?.get?.("etag") || null;
+        const result = await res.json();
+        nextCache.set(next, { url, etag: nextEtag, items: result.items, pages: result.pages });
+        rows.push(...result.items);
+        pages = result.pages;
+        allNotModified = false;
+      }
+      finalPages = pages;
+    }
+    if (seq !== loadSeq || cachedRepo !== repo) return null;
+    pageCache.clear();
+    const keepPages = Math.max(finalPages, 1);
+    for (const [key, entry] of nextCache) {
+      if (key < keepPages) pageCache.set(key, entry);
+    }
+    if (allNotModified && feed.rows) return { notModified: true, rows: feed.rows };
     // The list can shift between pages.
-    return [...new Map(rows.map((r) => [r.repo + "/" + r.num, r])).values()].filter(
-      (r) => r.state === "OPEN" && r.processing && !r.integration,
-    );
+    return {
+      notModified: false,
+      rows: [...new Map(rows.map((r) => [r.repo + "/" + r.num, r])).values()].filter(
+        (r) => r.state === "OPEN" && r.processing && !r.integration,
+      ),
+    };
   }
   async function load() {
-    if (loading || document.hidden) return;
-    loading = true;
-    try {
-      const [rows, activity] = await Promise.all([readRows(), read("/dashboard/activity")]);
-      if (!rows || !activity) return;
-      Object.assign(feed, { rows, activity, at: Date.now(), failed: false });
-    } catch {
-      feed.failed = true;
-    } finally {
-      loading = false;
+    if (document.hidden) return;
+    const repo = $("repo").value;
+    if (repo !== cachedRepo) {
+      pageCache.clear();
+      cachedRepo = repo;
     }
-    if (tasksView()) render();
+    if (loading && inFlightRepo === repo) return inFlightLoad;
+    const seq = ++loadSeq;
+    loading = true;
+    inFlightRepo = repo;
+    if (tasksView() && feed.failed) render();
+    const run = (async () => {
+      try {
+        const result = await readRows(repo, seq);
+        if (!result || seq !== loadSeq) return;
+        rowsFailed = false;
+        rowsAt = Date.now();
+        feed.rows = result.rows;
+        syncFeedStatus();
+      } catch {
+        if (seq !== loadSeq) return;
+        rowsFailed = true;
+        syncFeedStatus();
+      } finally {
+        if (seq === loadSeq) {
+          loading = false;
+          inFlightRepo = null;
+          inFlightLoad = null;
+        }
+      }
+      if (tasksView()) render();
+    })();
+    inFlightLoad = run;
+    return run;
   }
   function schedule() {
     if (timer !== null) return;
@@ -7342,28 +7537,60 @@ function createTasksPanel() {
       schedule();
     }, 10000);
   }
+  async function reload() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const retryActivity =
+      !document.hidden && activityFailed && typeof activityBoard?.poll === "function";
+    if (retryActivity) {
+      activityRetrying++;
+      if (tasksView() && feed.failed) render();
+    }
+    try {
+      const reads = [load()];
+      if (retryActivity) reads.push(Promise.resolve(activityBoard.poll()));
+      await Promise.all(reads);
+    } finally {
+      if (retryActivity) {
+        activityRetrying = Math.max(0, activityRetrying - 1);
+        if (tasksView()) render();
+      }
+    }
+    if (tasksView()) schedule();
+  }
   function render() {
     const now = Date.now();
     const repo = $("repo").value;
     const box = $("tasks-view");
     const alert = taskAlert(feed, now);
+    const retryBusy = Boolean(alert?.retry && (loading || activityRetrying > 0));
     const tasks = feed.rows
       ? collectTasks(feed.rows, feed.activity, now).filter((t) => !repo || t.repo === repo)
       : null;
     // Redraw only when something visible changed, so reading and focus stay put.
     const view = JSON.stringify([
       alert,
+      retryBusy,
       repo,
       [...expanded],
       data.csrf,
       data.quota?.usedTurns,
-      tasks?.map((t) => [t.id, t.time, t.step, t.prs.map((p) => [p.num, p.title, p.sha])]),
+      tasks?.map((t) => [
+        t.id,
+        t.time,
+        t.how,
+        t.prs.map((p) => [p.num, p.title, p.sha, p.processing?.reason]),
+      ]),
     ]);
     if (view === signature) return;
     signature = view;
     const focused = document.activeElement;
     const target = captureFocusTarget(focused);
-    const content = alert ? [renderTaskAlert(alert)] : [];
+    const content = alert
+      ? [renderTaskAlert(alert, { onRetry: () => void reload(), busy: retryBusy })]
+      : [];
     if (!tasks) {
       if (!alert)
         content.push(div("detail-loading flex", span("spinner"), span("", "Cargando tareas…")));
@@ -7411,8 +7638,8 @@ function createTasksPanel() {
             "ul",
             "",
             ...list.map((t) =>
-              renderTask(t, expanded.has(t.id), (id) => {
-                expanded.add(id);
+              renderTask(t, expanded.get(t.id), (open) => {
+                expanded.set(t.id, open);
                 render();
               }),
             ),
@@ -7430,11 +7657,27 @@ function createTasksPanel() {
   }
   return {
     display() {
+      const repo = $("repo").value;
+      const repoChanged = cachedRepo !== null && repo !== cachedRepo;
+      if (repoChanged) {
+        pageCache.clear();
+        cachedRepo = repo;
+        feed.rows = null;
+        rowsAt = 0;
+        loadSeq++;
+        loading = false;
+        inFlightRepo = null;
+        inFlightLoad = null;
+      } else if (cachedRepo === null) {
+        cachedRepo = repo;
+      }
+      syncActivity();
       signature = "";
       render();
-      if (!feed.at || Date.now() - feed.at > 5000) void load();
+      if (!feed.rows || repoChanged || !rowsAt || Date.now() - rowsAt > 5000) void load();
       schedule();
     },
+    reload,
   };
 }
 

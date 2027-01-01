@@ -93,3 +93,7 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 - [x] Document the default worker gate and the separate direct Loop exception for newly imported projects.
 
 - [x] Verify that an old line exclusion cannot trigger a reduction request and that a large PR missing evidence can still receive one scoped reminder.
+
+## Managed refresh and configured Loop batches
+
+- [x] Test stale base refresh, changed inputs, five and fifteen members, capacity and individual selection.

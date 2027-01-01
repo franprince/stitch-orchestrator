@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { ServiceLifecycle } from "./lifecycle";
 import { pcWait } from "./pc-ci";
 import { fullName, Queue } from "./queue";
+import { AstraScope } from "./review/astra-scope";
 import { Worker } from "./worker";
 
 const repo = "asaichi-coffee";
@@ -656,4 +657,51 @@ test("shutdown waits for a detached scope verdict to reach SQLite", async () => 
   expect(await shutdown).toBeTrue();
   expect((await s.build().plan(repo))?.items.map((item) => item.pr)).toEqual([378]);
   expect(s.calls).toHaveLength(1);
+});
+
+test("a failed scope routine backs off across restarts only for the same inputs", async () => {
+  for (const project of ["spoty-stats", "stitch-orchestrator"]) {
+    const db = new Worker(new Queue()).q.db;
+    const jobs: Promise<unknown>[] = [];
+    const scope = () =>
+      new AstraScope(
+        db,
+        { STITCH_LOOP_OPUS_REPOS: project },
+        fetch,
+        () => false,
+        () => {},
+        undefined,
+        (job) => jobs.push(job),
+      );
+    const item = { pr: 593, head_sha: head, paths: [path], lines: 2, branch: "stitch/task" };
+    let calls = 0;
+    const api = async () => {
+      calls++;
+      throw Error("transient");
+    };
+    expect(scope().check(api, project, item, base)).toBe("pending");
+    await Promise.all(jobs);
+    const reads = calls;
+    expect(reads).toBeGreaterThan(0);
+    const restarted = scope();
+    expect(restarted.check(api, project, item, base)).toBe("unavailable");
+    expect(calls).toBe(reads);
+    expect(restarted.check(api, project, { ...item, head_sha: "c".repeat(40) }, base)).toBe(
+      "pending",
+    );
+    await Promise.all(jobs);
+    expect(calls).toBeGreaterThan(reads);
+    db.run("UPDATE astra_scope SET updated=updated-300001");
+    expect(restarted.check(api, project, item, base)).toBe("pending");
+    await Promise.all(jobs);
+    expect(db.query("SELECT count(*) n FROM astra_scope WHERE verdict='allow'").get()).toEqual({
+      n: 0,
+    });
+    db.run("UPDATE astra_scope SET updated=updated-300001");
+    expect(restarted.check(api, project, item, base)).toBe("pending");
+    // A concurrent routine can finish before this failed read settles.
+    db.run("UPDATE astra_scope SET verdict='allow',updated=?", [Date.now()]);
+    await Promise.all(jobs);
+    expect(scope().check(api, project, item, base)).toBe("allow");
+  }
 });

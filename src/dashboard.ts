@@ -36,7 +36,7 @@ import { dashboardPage, errorPage, loginPage } from "./page";
 import { PostMergeChecks } from "./post-merge";
 import { prBlocks, savePRBlock, uncertainWriteMs } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
-import { displayReservation, processingFor, projectRetry } from "./processing";
+import { displayReservation, liveSelectionReader, processingFor, projectRetry } from "./processing";
 import {
   liveSelection,
   liveSelections,
@@ -219,12 +219,13 @@ function batchProgress(
     rows.filter((r) => r.state === "OPEN" && !r.integrated),
     (r) => r.repo,
   );
+  const selections = liveSelectionReader(worker);
   return turns.flatMap<BatchProgress>((turn) => {
     const { repo, eligible } = turn;
     const batches = projects.get(repo) ?? [];
     const pending = projectRetry(batches, worker);
     const reserved = reservations(batches, repo);
-    const { owner: project, loopWait } = displayReservation(reserved, worker);
+    const { owner: project, loopWait } = displayReservation(reserved, worker, selections);
     const owner = pending ?? project;
     if (!eligible && !owner && !loopWait && turn.status !== "pc") return [];
     const current = pulls.get(repo) ?? [];
@@ -1344,21 +1345,17 @@ export class Dashboard {
       .listRecentPerRepo(this.repos, 12)
       .sort((a, b) => b.start - a.start)
       .map(dashboardRelease);
-    const currentBatches = queryBatches(
-      batches,
-      rows,
-      new URLSearchParams({ latest: "1" }),
-      stopped,
-      { byPR, latest },
-    );
-    // The snapshot already carries the planner rows and their actions in projectMap.
-    const { items, total, failedCount, waitingCount } = queryBatches(
+    // Compute overview batch results and active project map in one queryBatches pass.
+    const overview = queryBatches(
       batches,
       rows,
       new URLSearchParams("latest=1&map=overview"),
       stopped,
       { byPR, latest, projectMap, work },
     );
+    const running = overview.running ?? [];
+    const activeTotal = running.length + (overview.work?.length ?? 0);
+    const activePageSize = Math.max(4, (projectMap?.length ?? 0) + (work?.length ?? 0));
     const initialPRs = queryPRs(
       rows,
       batches,
@@ -1393,7 +1390,10 @@ export class Dashboard {
           }
         : undefined,
     }));
-    const includedBatchIds = new Set(currentBatches.items.map((b) => b.id));
+    const includedBatchIds = new Set([
+      ...overview.items.map((b) => b.id),
+      ...running.map((b) => b.id),
+    ]);
     const turnBatches: Record<string, BaseBatchSummary> = {};
     for (const turn of turns) {
       if (turn.batchId && !includedBatchIds.has(turn.batchId)) {
@@ -1443,16 +1443,24 @@ export class Dashboard {
       turnBatches,
       batchProgress,
       loopIntegrations: loopIntegrations.length ? loopIntegrations : undefined,
-      currentBatches: currentBatches.items,
-      currentBatchesTotal: currentBatches.total,
-      projectMap: queryBatches(batches, rows, new URLSearchParams("map=current"), stopped, {
-        byPR,
-        projectMap,
-        work,
-      }),
-      batchResults: { items, total, failedCount, waitingCount },
-      unblockTargets: currentBatches.unblockTargets,
-      unblockCount: currentBatches.unblockCount,
+      projectMap: {
+        ...(overview.work && { work: overview.work }),
+        items: running,
+        total: activeTotal,
+        page: 0,
+        pageSize: activePageSize,
+        pages: Math.max(1, Math.ceil(activeTotal / activePageSize)),
+        unblockCount: overview.unblockCount,
+        unblockTargets: overview.unblockTargets,
+      },
+      batchResults: {
+        items: overview.items,
+        total: overview.total,
+        failedCount: overview.failedCount,
+        waitingCount: overview.waitingCount,
+      },
+      unblockTargets: initialPRs.unblockTargets,
+      unblockCount: initialPRs.unblockCount,
       summary: computeSummary(prRepos, rows, batches, latest),
       processingCounts: computeProcessingCounts(prRepos, rows, batches),
       charts: computeCharts(prRepos, rows),
@@ -1522,7 +1530,7 @@ export class Dashboard {
       csrf,
     };
   }
-  listBatches(params: URLSearchParams) {
+  listBatches(params = new URLSearchParams()) {
     const { rows, batches, stopped, byPR, latest, projectMap, work } = this.loadState();
     return queryBatches(batches, rows, params, stopped, { byPR, latest, projectMap, work });
   }
@@ -1547,14 +1555,21 @@ export class Dashboard {
     const paused = (repo: Repo) => stopped.includes("*") || stopped.includes(repo);
     const held = this.worker.findHeld(this.batchRepos);
     const active = this.worker.findActive();
+    const selections = liveSelectionReader(this.worker);
     const reservedByRepo = this.batchRepos.map((repo) => {
       const reserved = reservations(held, repo);
-      return { repo, reserved, ...displayReservation(reserved, this.worker) };
+      return { repo, reserved, ...displayReservation(reserved, this.worker, selections) };
     });
     const pc = this.batchRepos.flatMap((repo) => {
       const wait = this.worker.projectCIWait(repo, held);
       return wait ? [{ repo, pr: wait.pr, until: wait.until, paused: paused(repo) }] : [];
     });
+    const inactiveRepos = reservedByRepo
+      .filter(
+        ({ repo }) => !active.some((b) => b.repo === repo) && !pc.some((p) => p.repo === repo),
+      )
+      .map(({ repo }) => repo);
+    const pendingByRepo = this.worker.findPendingForRepos(inactiveRepos);
     return {
       ...this.worker.activity.snapshot(),
       ...(this.worker.turns.planner && { usage: projectUsage(this.worker.q.db) }),
@@ -1596,7 +1611,7 @@ export class Dashboard {
       ),
       reservations: reservedByRepo.flatMap(({ repo, reserved, owner: currentOwner }) => {
         if (active.some((b) => b.repo === repo) || pc.some((p) => p.repo === repo)) return [];
-        const pending = this.worker.findPending(repo);
+        const pending = pendingByRepo.get(repo);
         const owner = pending ?? currentOwner;
         if (!owner) return [];
         const prs = owner.items
@@ -1655,7 +1670,9 @@ export class Dashboard {
     const session = this.sessions.get(sid);
     if (req.method === "GET" && path === "/dashboard/activity") {
       if (!session) return respond("", 401);
-      return json(this.activitySnapshot());
+      const snapshot = this.activitySnapshot();
+      const { now: _now, ...stable } = snapshot;
+      return conditionalJson(weakEtag(path, JSON.stringify(stable)), () => snapshot);
     }
     if (req.method === "GET" && path === "/dashboard/ci") {
       if (!session) return respond("", 401);
@@ -1731,9 +1748,11 @@ export class Dashboard {
       const refresh = path === "/dashboard/data";
       if (!session) return refresh ? respond("", 401) : respond(loginPage(false));
       if (refresh) {
+        const compact = req.headers.get("x-stitch-snapshot") === "2";
         const state = this.snapshotState();
         const etag = weakEtag(
           path,
+          compact ? "v2" : "v1",
           state.version,
           JSON.stringify(state.rollout ?? null),
           JSON.stringify(state.deployments ?? null),
@@ -1743,7 +1762,25 @@ export class Dashboard {
           String(githubRetryAt()),
           session.csrf,
         );
-        return conditionalJson(etag, () => this.snapshot(session.csrf, state));
+        return conditionalJson(etag, () => {
+          const snap = this.snapshot(session.csrf, state);
+          if (compact) return snap;
+          // Retain the original latest=1 currentBatches query on legacy /dashboard/data requests
+          // so pre-migration stitch-ui images and open browser tabs keep working during worker-first rollouts.
+          const { rows, batches, stopped, byPR, latest } = this.loadState(state.version);
+          const currentBatches = queryBatches(
+            batches,
+            rows,
+            new URLSearchParams({ latest: "1" }),
+            stopped,
+            { byPR, latest },
+          );
+          return {
+            ...snap,
+            currentBatches: currentBatches.items,
+            currentBatchesTotal: currentBatches.total,
+          };
+        });
       }
       const data = this.snapshot(session.csrf);
       // A no-referrer policy on a form navigation can turn its Origin into

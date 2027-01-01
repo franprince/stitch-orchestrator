@@ -61,6 +61,7 @@ type DependencyStatusSnapshot = {
   deferredRepos: string[];
 };
 const minute = 60000;
+export const dependencyRetryMs = 45_000;
 const attention = (s: Status) => s === "blocked" || s === "unresolved";
 class PersistenceError extends Error {}
 
@@ -82,6 +83,10 @@ export function dependencyStatus(
     if (!allowed.length) return [];
     const placeholders = allowed.map(() => "?").join(",");
     const withReasons = hasTable(db, "dependency_pr_reasons");
+    const reasonSelect = withReasons ? "r.reason" : "NULL AS reason";
+    const reasonJoin = withReasons
+      ? "LEFT JOIN dependency_pr_reasons r ON r.repo=p.repo AND r.pr=p.pr"
+      : "";
     return db
       .query<
         Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated"> & {
@@ -89,30 +94,18 @@ export function dependencyStatus(
         },
         string[]
       >(
-        withReasons
-          ? `SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,NULL AS reason FROM dependency_prs p
-             WHERE p.repo IN (${placeholders}) AND p.status IN (${runningDependencySql})
-             UNION ALL
-             SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,r.reason FROM dependency_prs p
-             LEFT JOIN dependency_pr_reasons r ON r.repo=p.repo AND r.pr=p.pr
-             WHERE p.repo IN (${placeholders}) AND p.status IN ('blocked','unresolved')
-             UNION ALL
-             SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
-               SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-               WHERE repo IN (${placeholders}) AND status NOT IN (${runningDependencySql},'blocked','unresolved')
-               ORDER BY updated DESC LIMIT 10
-             )`
-          : `SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
-             WHERE repo IN (${placeholders}) AND status IN (${runningDependencySql})
-             UNION ALL
-             SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM dependency_prs
-             WHERE repo IN (${placeholders}) AND status IN ('blocked','unresolved')
-             UNION ALL
-             SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
-               SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-               WHERE repo IN (${placeholders}) AND status NOT IN (${runningDependencySql},'blocked','unresolved')
-               ORDER BY updated DESC LIMIT 10
-             )`,
+        `SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,NULL AS reason FROM dependency_prs p
+         WHERE p.repo IN (${placeholders}) AND p.status IN (${runningDependencySql})
+         UNION ALL
+         SELECT p.repo,p.pr,p.branch,p.status,p.started,p.updated,${reasonSelect} FROM dependency_prs p
+         ${reasonJoin}
+         WHERE p.repo IN (${placeholders}) AND p.status IN ('blocked','unresolved')
+         UNION ALL
+         SELECT repo,pr,branch,status,started,updated,NULL AS reason FROM (
+           SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+           WHERE repo IN (${placeholders}) AND status NOT IN (${runningDependencySql},'blocked','unresolved')
+           ORDER BY updated DESC LIMIT 10
+         )`,
       )
       .all(...allowed, ...allowed, ...allowed);
   })();
@@ -124,32 +117,24 @@ export function dependencyStatus(
   const recent: DependencyStatusItem[] = [];
   const deferred = new Set<string>();
   for (const row of rows) {
+    const item: DependencyStatusItem = {
+      repo: row.repo,
+      pr: row.pr,
+      branch: row.branch,
+      status: row.status,
+      started: row.started,
+      updated: row.updated,
+    };
     if (running(row.status)) {
       const busy = row.updated > cutoff && batchSet.has(row.repo);
-      active.push({
-        repo: row.repo,
-        pr: row.pr,
-        branch: row.branch,
-        status: row.status,
-        started: row.started,
-        updated: row.updated,
-        busy,
-      });
+      active.push({ ...item, busy });
       if (busy) deferred.add(row.repo);
     } else {
       const reason =
         attention(row.status) && typeof row.reason === "string" && reasonCodes.has(row.reason)
           ? (row.reason as DependabotReasonCode)
           : undefined;
-      recent.push({
-        repo: row.repo,
-        pr: row.pr,
-        branch: row.branch,
-        status: row.status,
-        started: row.started,
-        updated: row.updated,
-        ...(reason ? { reason } : {}),
-      });
+      recent.push(reason ? { ...item, reason } : item);
     }
   }
   active.sort((a, b) => b.updated - a.updated);
@@ -159,6 +144,7 @@ export function dependencyStatus(
 
 export class Dependencies {
   turns = new RepoTurns();
+  activity?: import("./activity").Activity;
   draining = () => false;
   private effects: LoopEffects;
   private controls: ReviewControls;
@@ -179,7 +165,10 @@ export class Dependencies {
   }
   private row(repo: string, pr: number) {
     return this.db
-      .query<Row, [string, number]>("SELECT * FROM dependency_prs WHERE repo=? AND pr=?")
+      .query<Row & { reason: string | null }, [string, number]>(
+        `SELECT * FROM dependency_prs LEFT JOIN dependency_pr_reasons USING(repo,pr)
+         WHERE repo=? AND pr=?`,
+      )
       .get(repo, pr);
   }
   private save(x: Dependency, status: Status, pc?: PCRequest, reason?: DependabotReasonCode) {
@@ -233,8 +222,16 @@ export class Dependencies {
     } catch (e) {
       throw new PersistenceError("Failed to persist dependency PR state", { cause: e });
     }
-    if (old?.status !== state || old.head !== x.head)
+    if (
+      old?.status !== state ||
+      old.head !== x.head ||
+      old.base !== x.base ||
+      (old.reason ?? undefined) !== storedReason
+    ) {
+      const detail = storedReason ? " · " + storedReason : "";
+      this.activity?.record(x.repo + " · Dependabot #" + x.pr + " · " + state + detail);
       console.log("Dependabot", x.repo, x.pr, x.head.slice(0, 8), state);
+    }
     return state;
   }
   busy(repo: string) {
@@ -243,21 +240,29 @@ export class Dependencies {
       .get(repo, dependencyCutoff(Date.now()));
   }
   async tick(occupied: (repo: string) => boolean = () => false) {
+    let retrySoon = false;
     // Loop may have a selected PR waiting for PC pickup without a live worker.
     const busy = (repo: string) => occupied(repo) || liveSelection(this.db, repo).length > 0;
     await mapWithConcurrency([...projects(this.db, this.enabled)], 3, async (repo) => {
       if (!active(this.controls, repo)) return;
       const collecting = busy(repo);
       const routine = collecting ? runningRoutine(this.db, repo) : undefined;
-      if (collecting && (routine?.kind !== "routine-dependency" || routine.state !== "sent"))
+      const canCollect = routine?.kind === "routine-dependency" && routine.state === "sent";
+      const done = collecting && !canCollect ? undefined : this.turns.claim(repo, "dependency");
+      if (!done) {
+        // Only fall back to stored evidence if we cannot inspect this project.
+        if (canCollect || this.busy(repo)) retrySoon = true;
         return;
-      const done = this.turns.claim(repo, "dependency");
-      if (!done) return;
+      }
       try {
         const api = this.controls.guard(repo, this.client(repo));
-        if (routine) await collectDependencyOpinion(this.db, this.effects, api, repo, routine.id);
-        else await this.scan(repo, api, busy);
+        if (routine) {
+          retrySoon = true;
+          await collectDependencyOpinion(this.db, this.effects, api, repo, routine.id);
+        } else if (await this.scan(repo, api, busy)) retrySoon = true;
       } catch (e) {
+        retrySoon = true;
+        this.activity?.record(repo + " · Dependabot · Comprobación aplazada");
         console.warn(
           "Dependabot deferred",
           repo,
@@ -267,13 +272,16 @@ export class Dependencies {
         done();
       }
     });
+    return retrySoon ? dependencyRetryMs : 5 * minute;
   }
   private async reconcile(api: API, prior: Row) {
+    let settled = false;
     if (Number.isSafeInteger(prior.pr) && prior.pr > 0) {
       let p: Awaited<ReturnType<API>> | undefined;
       try {
         p = await api("pulls/" + prior.pr);
       } catch (e) {
+        this.activity?.record(prior.repo + " · Dependabot · Conciliación aplazada");
         console.warn(
           "Dependabot reconcile deferred",
           prior.repo,
@@ -288,10 +296,14 @@ export class Dependencies {
           oid.test(p.head.sha) &&
           p.head.sha === prior.head;
         this.save(prior, mergedSameHead ? "merged" : "closed");
-        return;
+        return true;
       }
+      // A confirmed hold, draft or reassignment is idle. A failed read or
+      // a candidate missed during pagination still needs the fast retry.
+      settled = p?.number === prior.pr && p.state === "open" && !candidate(p, prior.repo);
     }
     if (running(prior.status)) this.save(prior, "blocked", undefined, "pr_unavailable");
+    return settled;
   }
   // A project turn can outlive its original PR. Only advance that PR while
   // draining, even if it closes or becomes blocked during this scan.
@@ -301,9 +313,11 @@ export class Dependencies {
     );
   }
   private async scan(repo: string, api: API, busy: (repo: string) => boolean) {
+    const shouldStop = () => busy(repo) || !active(this.controls, repo);
     const open = new Map<number, { head: string; branch: string }>();
     for (let page = 1; ; page++) {
       const list = await api("pulls?state=open&base=develop&per_page=100&page=" + page);
+      if (shouldStop()) return true;
       if (!Array.isArray(list)) throw Error("Missing PR list");
       for (const p of list)
         if (candidate(p, repo)) open.set(p.number, { head: p.head.sha, branch: p.head.ref });
@@ -312,24 +326,35 @@ export class Dependencies {
     const rows = this.db
       .query<Row, [string]>("SELECT * FROM dependency_prs WHERE repo=?")
       .all(repo);
-    for (const prior of rows) {
-      if (!open.has(prior.pr) && (running(prior.status) || attention(prior.status))) {
-        if (busy(repo) || !active(this.controls, repo)) return;
-        await this.reconcile(api, prior);
-      }
+    const rowsByPr = new Map(rows.map((r) => [r.pr, r]));
+    const stale = rows.filter(
+      (prior) => !open.has(prior.pr) && (running(prior.status) || attention(prior.status)),
+    );
+    let reconcilePending = false;
+    if (stale.length) {
+      await mapWithConcurrency(
+        stale,
+        8,
+        async (prior) => {
+          if (shouldStop()) return;
+          if (!(await this.reconcile(api, prior))) reconcilePending = true;
+        },
+        shouldStop,
+      );
+      if (shouldStop()) return true;
     }
-    if (!open.size) return;
+    if (!open.size) return reconcilePending;
     const base = (await api("branches/develop")).commit?.sha;
-    if (!oid.test(base)) return;
+    if (!oid.test(base)) throw Error("Missing base commit");
     // Only one dependency PR consumes a base at a time. Give a pending
     // check priority and rotate past held work so the rest can progress.
     const rank = (pr: number) => {
-      const old = rows.find((r) => r.pr === pr);
+      const old = rowsByPr.get(pr);
       return old && running(old.status) ? -1 : (old?.updated ?? 0);
     };
     for (const [pr, ref] of [...open].sort(([a], [b]) => rank(a) - rank(b))) {
-      if (busy(repo) || !active(this.controls, repo)) return;
-      const old = this.row(repo, pr);
+      if (shouldStop()) return true;
+      const old = rowsByPr.get(pr) ?? null;
       if (!this.admitted(old)) continue;
       if (
         old &&
@@ -358,6 +383,7 @@ export class Dependencies {
         );
       }
     }
+    return true;
   }
   private async advance(api: API, x: Dependency, old: Row | null, busy: (repo: string) => boolean) {
     const { repo, pr, base, head } = x;

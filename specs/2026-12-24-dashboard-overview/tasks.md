@@ -210,4 +210,32 @@ Verified locally with strict Biome checks (`bun run check`), TypeScript (`bun ru
 
 - [x] Add `#tareas` with the PR path, blocker, resolution and next attempt, leaving existing views unchanged (43).
 - [x] Cover classification, a closed queue, pagination and polling, update the operator guide and run local checks (43).
+- [x] Add immediate `#tareas` reload on manual refresh / tab refocus (awaiting in-flight loads while holding `aria-busy`), **Reintentar** recovery on feed-failure alerts (retrying both PR rows and offline activity via `activityBoard.poll`), and **Ver menos** collapse on expanded PR groups with unit tests and operator docs (43).
 - [ ] Fran compares it with Resumen and decides whether it replaces it (43).
+
+## Mobile touch targets
+
+- [x] Define shared `--touch-min: 44px` under `@media (max-width: 760px), (pointer: coarse)` in `src/ui/panel.css` and consume it across `src/ui/panel.css`, `src/ui/processing.css`, and `src/ui/loops.css` (44).
+- [x] Remove mobile shrink rules below `44px` and expand `.loop-row input` checkboxes to `44x44px` hit areas with an `18px` visible box while preserving `16px` mobile input font size and desktop density (44).
+- [x] Add automated CSS contract checks in `src/dashboard-assets.test.ts` and a Playwright mobile viewport audit in `tools/check-mobile-touch-targets.py` covering Resumen, Pull requests, Releases, Loops, and Tareas at `390x844` and `360x844` (44).
+
+## Idle polling and worker history (45–48)
+
+- [x] Reduce idle polling while preserving active work, health and wakeups on both workers.
+- [x] Limit periodic history to useful changes and failures without hiding live work or manual actions.
+- [x] Verify transitions and regression tests, update Spanish help and the operator guide and run local checks.
+- [x] Verify held dependency PRs, reason changes, interrupted pagination, concurrent reconciliation, job ordering and incomplete workflow evidence (47).
+- [x] Verify Loop failures, accepted manual actions and release wait transitions. Align dashboard and operator guidance (48).
+
+## Task view grouping and navigation (43)
+
+- [x] Join only the PRs of an active batch into one path. List other PRs held by the same reason in one row without a shared path (43).
+- [x] Verify separate owners, live reasons, unlinked tasks and expanding and collapsing PR lists (43).
+- [x] Add the **Tareas** tab to the main navigation and the help entry (43).
+- [x] Keep the header within the window with five tabs from 360 to 1440 px (43).
+
+Strict Biome and TypeScript checks and the full Bun suite passed locally. In Chromium with the sample preview, an active batch of four PRs kept its joined path, nine groups of waiting PRs showed their count without lines or a path, and the **Tareas** tab was marked as current. The page had no horizontal overflow at 360, 760, 762, 768, 860, 861, 1024, 1181, 1320 and 1321 px. Not checked against production data or with a signed-in session.
+
+## Loop history across planning passes
+
+- [x] Verify the same remote board through planning, recovery and an actual task change on both roles.
