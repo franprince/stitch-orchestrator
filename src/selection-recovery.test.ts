@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { selectedCIFailure } from "./auto-recovery";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { registeredProject } from "./fixtures/project";
-import type { API } from "./github";
+import { type API, GitHubError } from "./github";
 import type { IntegrationGate } from "./integration-ci";
 import { selectionProof } from "./pc-ci";
 import { fullName, Queue } from "./queue";
@@ -313,13 +313,36 @@ test("a failed selected integration closes once before its sources return to sep
     "proof",
     "other",
     "recheck",
+    "green-partial",
+    "green-head",
+    "green-job",
+    "green-late",
+    "green-hold",
+    "green-pending",
+    "green-moved",
+    "green-requested",
+    "green-auto",
+    "green-merge",
     "newer",
     "pending",
     "removed",
     "moved",
     "reopened",
+    "retry",
+    "pending-review",
+    "prior-pc",
+    "same-run",
+    "mismatched-check",
+    "partial",
+    "other-pending",
+    "other-base",
+    "skipped",
+    "lost-merge",
+    "closing",
   ]) {
     const { q, held, pulls, state, boot, api } = fixture(3);
+    const green = mode === "recheck" || mode.startsWith("green-");
+    const conclusion = green ? "success" : "failure";
     held.items.pop();
     held.recovery!.pop();
     held.message = selectedCIFailure;
@@ -338,20 +361,92 @@ test("a failed selected integration closes once before its sources return to sep
         sha: held.head,
         repo: { full_name: fullName(repo) },
       },
-      auto_merge: null,
-      mergeable_state: "unstable",
+      labels: [] as { name: string }[],
+      auto_merge: null as object | null,
+      mergeable_state: green ? "clean" : "unstable",
     };
     if (mode === "review") state.changes = true;
     if (mode === "requested") p.requested_reviewers = ["owner"];
     if (mode === "fork") p.head.repo.full_name = "elsewhere/fork";
     if (mode === "merged") p.merged = true;
     if (mode === "removed") q.db.run("UPDATE project_registry SET status='removed'");
+    if (mode === "prior-pc" || mode === "same-run")
+      held.pc = { run: mode === "same-run" ? 77 : 76, attempt: 1, checkIds: [75] };
+    const run = {
+      id: 77,
+      run_attempt: 1,
+      event: "pull_request",
+      path: ".github/workflows/ci.yml",
+      status: "completed",
+      conclusion,
+      created_at: new Date().toISOString(),
+      head_repository: { full_name: fullName(repo), private: true },
+      actor: { login: "franprince" },
+      head_sha: held.head,
+      head_branch: p.head.ref,
+      pull_requests: [
+        {
+          number: 42,
+          base: { ref: "develop", sha: mode === "other-base" ? old : base },
+          head: { sha: held.head, ref: p.head.ref },
+        },
+      ],
+    };
+    const job = {
+      id: 88,
+      app: { id: 15368 },
+      run_id: run.id,
+      run_attempt: 1,
+      name: "Verify",
+      head_sha: held.head,
+      status: "completed",
+      conclusion: mode === "skipped" ? "skipped" : conclusion,
+      runner_id: 7,
+      labels: ["ubuntu-latest"],
+      steps: [
+        {
+          name: "Test",
+          conclusion,
+          started_at: "2027-01-01T10:00:00Z",
+          completed_at: "2027-01-01T10:05:00Z",
+        },
+      ],
+    };
     let writes = 0;
+    let late = false;
+    let pending = mode === "pending-review";
     const client: API = async (path, method = "GET", body) => {
+      if (path.startsWith("actions/runs?")) return { total_count: 1, workflow_runs: [run] };
+      if (path.startsWith("actions/workflows?"))
+        return { total_count: 1, workflows: [{ path: run.path, state: "active" }] };
+      if (path.startsWith("actions/runs/77/")) return { total_count: 1, jobs: [job] };
+      if (path.includes("/check-runs?")) {
+        const list = [
+          {
+            ...job,
+            id: mode === "mismatched-check" || mode === "green-job" ? 89 : 88,
+            head_sha: mode === "green-head" || late ? sha(81) : job.head_sha,
+            conclusion,
+          },
+        ];
+        if (mode === "other-pending") list.push({ ...job, id: 90, status: "queued" });
+        return {
+          total_count: mode === "partial" || mode === "green-partial" ? 2 : list.length,
+          check_runs: list,
+        };
+      }
+      if (path.startsWith("pulls/42/reviews?") && pending)
+        return [{ state: "PENDING", author_association: "OWNER", user: { id: 1 } }];
+      if (path === "pulls/42/merge") {
+        writes++;
+        if (mode === "recheck") return { merged: true };
+        throw Error("lost merge");
+      }
       if (path === "pulls/42") {
         if (method === "GET") return structuredClone(p);
         expect([method, body]).toEqual(["PATCH", { state: "closed" }]);
         writes++;
+        if (mode === "retry" && writes === 1) throw new GitHubError(409, "PATCH", path);
         if (mode === "lost" || mode === "reopened") throw Error("lost response");
         p.state = "closed";
         return structuredClone(p);
@@ -363,17 +458,48 @@ test("a failed selected integration closes once before its sources return to sep
       if (mode === "changed") p.head.sha = sha(99);
       if (mode === "paused")
         boot().controls.change(new URLSearchParams("action=stop&scope=*&revision=0"), [repo]);
-      return { state: mode === "recheck" ? "green" : "failed" };
+      return { state: "failed" };
     };
-    const start = () => boot(client, verify);
+    const start = () => boot(client, ["changed", "paused"].includes(mode) ? verify : undefined);
     const initial = start();
+    if (mode === "lost-merge" || mode === "closing") {
+      const phase = mode === "closing" ? "closing" : "merging";
+      initial.save(held, phase);
+      await start().tick([repo]);
+      await start().tick([repo]);
+      expect(start().findById(held.id)?.state, mode).toBe(phase);
+      expect(writes).toBe(0);
+      continue;
+    }
     initial.save(held, "waiting", selectedCIFailure);
     if (mode === "newer") initial.save({ ...held, id: "new", recovery: undefined }, "done");
     await start().tick([repo]);
     const result = () => start().findById(held.id);
-    const closes = ["failed", "lost", "reopened"].includes(mode);
+    if (green) {
+      expect(writes).toBe(0);
+      const ready = !["green-partial", "green-head", "green-job"].includes(mode);
+      expect(result()?.state, mode).toBe(ready ? "checking" : "waiting");
+      late = mode === "green-late";
+      pending = mode === "green-pending";
+      if (mode === "green-hold") p.labels.push({ name: "hold" });
+      if (mode === "green-requested") p.requested_reviewers = ["owner"];
+      if (mode === "green-auto") p.auto_merge = {};
+      if (mode === "green-moved") p.base.sha = old;
+      if (mode === "green-merge") await expect(start().tick([repo])).rejects.toThrow("lost merge");
+      else await start().tick([repo]);
+      expect(writes, mode).toBe(mode === "green-merge" || mode === "recheck" ? 1 : 0);
+      if (writes) {
+        expect(result()?.state).toBe(mode === "recheck" ? "closing" : "merging");
+        await start().tick([repo]);
+        expect(writes).toBe(1);
+      }
+      continue;
+    }
+    const closes = ["failed", "prior-pc", "retry", "lost", "reopened"].includes(mode);
     expect(writes, mode).toBe(closes ? 1 : 0);
-    expect(result()?.state === "superseded", mode).toBe(mode === "failed" || mode === "newer");
+    expect(result()?.state === "superseded", mode).toBe(
+      ["failed", "prior-pc", "newer"].includes(mode),
+    );
     if (mode === "failed") {
       expect(
         q
@@ -384,13 +510,21 @@ test("a failed selected integration closes once before its sources return to sep
       expect(start().findHeld([repo])).toHaveLength(0);
       expect(pulls.map((pr) => pr.state)).toEqual(["open", "open", "open"]);
     }
-    if (mode === "lost" || mode === "reopened") {
+    if (mode === "lost" || mode === "reopened" || mode === "retry") {
       const retry = async () => {
         start().save({ ...result()!, recoveryChecked: 0 }, "waiting", selectedCIFailure);
         await start().tick([repo]);
       };
       await retry();
       expect(result()?.state).toBe("waiting");
+      if (mode === "retry") {
+        expect(writes).toBe(1);
+        q.db.run("UPDATE loop_effects SET created=0 WHERE kind='failed-selection-close'");
+        await retry();
+        expect(writes).toBe(2);
+        expect(result()?.state).toBe("superseded");
+        continue;
+      }
       p.state = "closed";
       if (mode === "reopened") p.head.sha = sha(93);
       await retry();

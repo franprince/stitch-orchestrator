@@ -187,11 +187,11 @@ export class Loops {
   get busy() {
     return !!this.running || !!this.githubSyncing;
   }
-  private canStart(repo: string) {
+  private canStart(repo: string, source: "automatic" | "manual" = "automatic") {
     if (this.draining()) return false;
     return (
       !this.occupied(repo) &&
-      !hasReviewTurn(this.db, repo, this.boards.get(repo)?.board.workspace) &&
+      !hasReviewTurn(this.db, repo, this.boards.get(repo)?.board.workspace, Date.now(), source) &&
       !this.batches?.([repo]).some((batch) => {
         if (batch.repo !== repo) return false;
         if (batch.state !== "waiting" && batch.state !== "recovering")
@@ -1478,7 +1478,7 @@ export class Loops {
     let first = true;
     for (const order of snap.pending) {
       const { repo, item } = order;
-      if (!this.canStart(repo)) continue;
+      if (!this.canStart(repo, "manual")) continue;
       const done = this.turns.claim(repo, "task");
       if (!done) continue;
       try {

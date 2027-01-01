@@ -24,6 +24,31 @@ const restricted = (permission: string) => (error: unknown) => {
   return undefined;
 };
 
+type VisibleCheck = { id: number; head_sha: string; status: string; conclusion: string };
+function hostedChecks(
+  checks: { total_count: number; check_runs: VisibleCheck[] } | typeof denied,
+  head: string,
+  job: number,
+) {
+  if (checks === denied) return true;
+  const entries = checks?.check_runs;
+  if (!Array.isArray(entries) || checks.total_count !== entries.length) return false;
+  const seen = new Set<number>();
+  for (const check of entries) {
+    if (
+      !Number.isSafeInteger(check?.id) ||
+      check.id <= 0 ||
+      seen.has(check.id) ||
+      check.head_sha !== head ||
+      check.status !== "completed" ||
+      check.conclusion !== "success"
+    )
+      return false;
+    seen.add(check.id);
+  }
+  return seen.has(job);
+}
+
 // Imports do not necessarily have a declared workflow. A missing run is
 // never proof of absent CI. Require complete lists and a clean GitHub gate.
 export async function loopCI(
@@ -173,26 +198,26 @@ export async function loopCI(
     // A green rollup alone cannot authorize a thermal replacement.
     const thermal = gate.replacement && fallback.previous?.thermal?.run === gate.replacement.run;
     if (!thermal && !requireReplacement) {
-      const summary = await api.confirmGreen?.(base, branch);
-      if (summary === true) return "passed";
+      let restrictedRollup = false;
+      if (
+        await api.confirmGreen?.(base, branch, () => {
+          restrictedRollup = true;
+        })
+      )
+        return "passed";
       // The PC can read the independent checks hidden from a fine-grained
       // token. Only request confirmation of the exact verified hosted job.
       if (
-        summary === "restricted" &&
+        restrictedRollup &&
         gate.hosted &&
-        !invalidRun &&
+        // A previous base can have runs for the same head. dependencyCI
+        // already checked the newest run of each workflow against this base.
+        gate.hosted.run === latest.get(managedWorkflow)?.id &&
         (checksForHead === denied || statuses === denied) &&
         (statuses === denied || (Array.isArray(statuses) && statuses.length < 100)) &&
-        (checksForHead === denied ||
-          (Array.isArray(checksForHead?.check_runs) &&
-            checksForHead.total_count === checksForHead.check_runs.length &&
-            checksForHead.check_runs.every(
-              (c: { head_sha: string; status: string; conclusion: string }) =>
-                c?.head_sha === head && c.status === "completed" && c.conclusion === "success",
-            )))
+        hostedChecks(checksForHead, head, gate.hosted.job)
       ) {
         if (fallback.confirm({ hosted: true, ...gate.hosted })) return "passed";
-        fallback.onPending?.();
       }
     }
     if (

@@ -103,3 +103,4 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 - [x] Reproduce restricted hosted CI and bind its confirmation to the exact job.
 - [x] Check complete independent results on the PC without dispatching work.
 - [x] Verify expiry, negative evidence and operator instructions.
+- [x] Reject contradictory states and verify that a pending read-only request allows rotation.

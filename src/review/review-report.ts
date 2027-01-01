@@ -23,6 +23,10 @@ export const mismatchedSession = "La sesión de Claude no coincide.";
 export const rejectionLabel = (label: { name: string }) =>
   /^(rejected|rechazado|stitch:rejected)$/i.test(label.name);
 
+export const holdLabel = (label: { name: string }) =>
+  rejectionLabel(label) ||
+  /^(?:do[- ]not[- ]merge|hold|blocked|wip|ignore|invalid)$/i.test(label.name);
+
 // Classify just this revision. Its partner and a CI retry can change the
 // routine for the batch, but neither changes this PR's complexity.
 export function classifyPR(item: ReviewInput, selector = defaults) {

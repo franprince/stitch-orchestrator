@@ -5,7 +5,13 @@ import { type API, batchPublisher } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { managedWorkflow } from "./managed-ci";
 import { claimGroup, declineThermal, releaseGroup, requests } from "./pc-queue";
-import { type Approved, combinedTree, compatible, ProjectBatch } from "./project-batch";
+import {
+  type Approved,
+  combinedTree,
+  compatible,
+  hasReviewTurn,
+  ProjectBatch,
+} from "./project-batch";
 import { recordSourceCheck } from "./project-evidence";
 import { occupiedSlots, projectUsage, reserveProject } from "./project-planner";
 import { absentSelection, publishSelection, unconfirmedSelection } from "./project-publication";
@@ -1171,6 +1177,7 @@ test("PR435 a split batch keeps the first individual while its CI is running", a
   const after = s.boot(46 * 60_000);
   after.refreshTurn(s.heads, new Set());
   expect(after.mustWait(9)).toBeTrue();
+  expect(hasReviewTurn(s.db, repo, "w", 46 * 60_000)).toBeTrue();
 });
 
 test("each abandoned operation gets a reconciliation pass then stops holding the batch", () => {

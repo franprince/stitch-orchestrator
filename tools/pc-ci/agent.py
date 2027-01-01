@@ -875,6 +875,9 @@ def loop_check(request, get, *, pull=None):
     # check individually, and require the current pair's exact check IDs.
     path = "/commits/" + q["head"]
     status = get(path + "/status?per_page=100")
+    if hosted and (status.get("sha") != q["head"]
+                   or status.get("state") != ("success" if status["statuses"] else "pending")):
+        return
     if status["total_count"] != len(status["statuses"]) or any(s["state"] != "success" for s in status["statuses"]):
         return
     checks = get(path + "/check-runs?filter=all&per_page=100")
@@ -886,17 +889,13 @@ def loop_check(request, get, *, pull=None):
     if any(c["conclusion"] not in ("success", "failure") for c in items):
         return
     failed = {c["id"] for c in items if c["conclusion"] == "failure"}
-    if hosted:
-        # No replacement or exception applies to a hosted success.
-        if not failed and get("/branches/develop")["commit"]["sha"] == q["base"]:
-            return "confirm"
-        return
     if retry:
         # GitHub may omit superseded attempts. Only the proven timeout is exempt.
         failed.discard(retry["job"])
-    if not direct and not failed.issuperset(original["checkIds"]):
+    if not hosted and not direct and not failed.issuperset(original["checkIds"]):
         return
-    for run in history[1:]:
+    # No earlier refusal or replacement may excuse a failed hosted check.
+    for run in ([] if hosted else history[1:]):
         if run["conclusion"] != "failure":
             continue
         payload = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (run["id"], run["run_attempt"]))

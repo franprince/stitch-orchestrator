@@ -5,15 +5,15 @@ import { changesRequested, writablePR } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type API, publicationAccess } from "./github";
-import type { IntegrationGate } from "./integration-ci";
+import { confirmedSelectionCI, type IntegrationGate } from "./integration-ci";
 import { singlePRWorkflow } from "./onboard";
 import { createVerifiedCommit, mergeTree } from "./original-pr";
 import { approvedBatch, batchBranch } from "./pc-ci";
 import { checkBatchSources, combinedTree, compatible } from "./project-batch";
 import { currentProject, projectMap } from "./project-registry";
 import { fullName, targets } from "./queue";
-import { LoopEffects } from "./review/receipts";
-import { rejectionLabel } from "./review/review-report";
+import { LoopEffects, nextRetryAt } from "./review/receipts";
+import { holdLabel } from "./review/review-report";
 import { oid } from "./review-patch";
 import type { Batch } from "./worker";
 
@@ -230,10 +230,43 @@ export async function refreshSelection(db: Database, api: API, b: Batch, current
   }
 }
 
+function ownedSelection(b: Batch, p: any) {
+  return (
+    p?.number === b.pr &&
+    p.merged === false &&
+    p.draft === false &&
+    p.user?.login === GITHUB_OWNER &&
+    p.head?.repo?.full_name === fullName(b.repo) &&
+    p.head.ref === batchBranch(b) &&
+    p.head.sha === b.head &&
+    p.base?.repo?.full_name === fullName(b.repo) &&
+    p.base.ref === "develop" &&
+    p.base.sha === b.base_sha &&
+    !p.auto_merge &&
+    p.requested_reviewers?.length === 0 &&
+    p.requested_teams?.length === 0 &&
+    Array.isArray(p.labels) &&
+    !p.labels.some(holdLabel)
+  );
+}
+
+export async function recheckSelection(api: API, b: Batch) {
+  if (!approvedBatch(b) || !(await confirmedSelectionCI(api, b, "green"))) return false;
+  const p = await api("pulls/" + b.pr);
+  return (
+    ownedSelection(b, p) &&
+    p.state === "open" &&
+    p.mergeable === true &&
+    p.mergeable_state === "clean" &&
+    !(await changesRequested(api, b.pr, { blockPending: true })) &&
+    (await api("branches/develop")).commit.sha === b.base_sha
+  );
+}
+
 // Only the worker that published this exact multi-source integration may
 // retire it. A lost PATCH can be reconciled by reading the closed PR, never
 // by sending the request a second time.
-export async function retireFailedSelection(
+export async function reconcileFailedSelection(
   db: Database,
   api: API,
   batch: Batch,
@@ -262,7 +295,6 @@ export async function retireFailedSelection(
     b.recoveredFrom ||
     b.isolatedFrom ||
     b.session ||
-    b.pc ||
     b.cloud ||
     b.localDispatchPending ||
     b.publishingSince ||
@@ -274,29 +306,17 @@ export async function retireFailedSelection(
   const valid = () => current() && currentProject(db, project);
   if (!valid()) return false;
   const path = "pulls/" + b.pr;
-  const owned = (p: any) =>
-    p?.number === b.pr &&
-    p.merged === false &&
-    p.draft === false &&
-    p.user?.login === GITHUB_OWNER &&
-    p.head?.repo?.full_name === fullName(b.repo) &&
-    p.head.ref === batchBranch(b) &&
-    p.head.sha === b.head &&
-    p.base?.repo?.full_name === fullName(b.repo) &&
-    p.base.ref === "develop" &&
-    p.base.sha === b.base_sha &&
-    !p.auto_merge &&
-    p.requested_reviewers?.length === 0 &&
-    p.requested_teams?.length === 0 &&
-    Array.isArray(p.labels) &&
-    !p.labels.some(rejectionLabel);
+  const owned = (p: any) => ownedSelection(b, p);
   const p = await api(path);
   if (!owned(p) || !valid()) return false;
   const effects = new LoopEffects(db);
   const key = [b.repo, "failed-selection-close", b.id, b.selectionProof!] as const;
   const receipt = effects.receipt(...key);
-  if (receipt) return ["unknown", "sent"].includes(receipt.state) && p.state === "closed";
-  if (p.state !== "open" || (await changesRequested(api, b.pr)) || !valid()) return false;
+  if (receipt && receipt.state !== "retry")
+    return ["unknown", "sent"].includes(receipt.state) && p.state === "closed" ? "closed" : false;
+  if (receipt && Date.now() < nextRetryAt(receipt)) return false;
+  const opposed = () => changesRequested(api, b.pr, { blockPending: true });
+  if (p.state !== "open" || (await opposed()) || !valid()) return false;
   const gate = await verify({
     batch: b,
     pull: p,
@@ -307,18 +327,20 @@ export async function retireFailedSelection(
     },
   });
   if (
-    gate.state !== "failed" ||
+    (gate.state !== "failed" && gate.state !== "green") ||
     !valid() ||
+    !(await confirmedSelectionCI(api, b, gate.state)) ||
     (await api("branches/develop")).commit.sha !== b.base_sha
   )
     return false;
   const latest = await api(path);
-  if (!owned(latest) || latest.state !== "open" || (await changesRequested(api, b.pr)) || !valid())
-    return false;
+  if (!owned(latest) || latest.state !== "open" || (await opposed()) || !valid()) return false;
+  if (gate.state === "green")
+    return latest.mergeable === true && latest.mergeable_state === "clean" ? "recheck" : false;
   const result = await effects.once(...key, async () => {
     const closed = await api(path, "PATCH", { state: "closed" });
     if (!owned(closed) || closed.state !== "closed") throw Error("Unconfirmed integration close");
     return "closed";
   });
-  return result.state === "sent" && result.result === "closed" && valid();
+  return result.state === "sent" && result.result === "closed" && valid() ? "closed" : false;
 }

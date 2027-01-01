@@ -8984,73 +8984,108 @@ test("a selected PR or batch has priority over starting another Stitch task", as
   }
 });
 
-test("an unmerged failed selection cannot reform on the same heads after restart", async () => {
-  const { project, s, rows, retain, visited, tick } = selectionRotation();
-  retain();
-  await tick(4);
-  expect(visited).toEqual([8, 9, 10, 11]);
-  const failed: Batch = {
-    id: "failed",
-    repo: project,
-    base_sha: base,
-    attempt: 1,
-    started: Date.now(),
-    state: "superseded",
-    pr: 42,
-    selected: true,
-    reviewVerdict: "ok",
-    message: "Falló el CI del lote. Se requiere una corrección.",
-    items: visited.map((pr) => ({
-      pr,
-      head_sha: rows.find((r) => r.num === pr)!.sha,
-      paths: ["src/" + pr + ".ts"],
-    })),
-    recovery: visited.map((pr) => ({ pr, status: "skipped", reason: "split" })),
-  };
-  s.board.tasks = s.board.tasks.filter((t) => visited.includes(t.pr!));
-  visited.length = 0;
-  await tick(1, [failed]);
-  expect(visited).toHaveLength(1);
-  expect(batchState(s.db, project, "w")?.turn?.map((m) => m.pr)).toEqual(visited);
-});
-
-test.each([false, true])(
-  "an incomplete diff yields to another PR unless a check is live (pending %s)",
-  async (pending) => {
-    const s = parallelFixture(2);
-    registeredProject(s.db, repo, "w", false);
-    if (pending) {
-      const group = new ProjectBatch(s.db, new LoopEffects(s.db), repo, "w", 1, () => true);
-      await group.select([{ pr: 8, sha: head }], s.cycle.client!, false);
-      group.setPending(8, head, "sourceCI", true);
-    }
-    const client = s.cycle.client!;
-    const cycle = new LoopCycle(s.db, {
-      ...s.cycle,
-      batchSize: () => 1,
-      client: (r, n, h) => async (path, method, data) => {
-        const response = await client(r, n, h)(path, method, data);
-        if (n === 8 && path === "compare/" + base + "..." + head + "?per_page=1")
-          return {
-            ...response,
-            files: response.files.map((f: object) => ({ ...f, patch: undefined })),
-          };
-        return response;
-      },
-    });
-    const rows = new Metrics(s.db).rowsForRepos([repo]);
-    await cycle.advance({
-      repo,
-      rows,
-      board: s.board,
-      tasks: s.board.tasks,
-      history: [],
-      current: () => true,
-      claimReview: () => true,
-    });
-    expect(s.board.tasks.find((t) => t.pr === 8)?.progress).toContain("verificar el diff");
-    expect(cycle.admitted(s.board, repo, 8, head, base)).toBeFalse();
-    expect(s.fired).toEqual(pending ? [] : [9]);
-    expect(batchState(s.db, repo, "w")?.turn?.map((m) => m.pr)).toEqual([pending ? 8 : 9]);
+test.each([0, 8, 9])(
+  "a failed selection splits after restart even when PR %s changes",
+  async (changed) => {
+    const { project, s, rows, retain, visited, tick } = selectionRotation();
+    retain();
+    await tick(4);
+    expect(visited).toEqual([8, 9, 10, 11]);
+    const failed: Batch = {
+      id: "failed",
+      repo: project,
+      base_sha: base,
+      attempt: 1,
+      started: Date.now(),
+      state: "superseded",
+      pr: 42,
+      selected: true,
+      reviewVerdict: "ok",
+      message: "Falló el CI del lote. Se requiere una corrección.",
+      items: visited.map((pr) => ({
+        pr,
+        head_sha: rows.find((r) => r.num === pr)!.sha,
+        paths: ["src/" + pr + ".ts"],
+      })),
+      recovery: visited.map((pr) => ({ pr, status: "skipped", reason: "split" })),
+    };
+    s.board.tasks = s.board.tasks.filter((t) => visited.includes(t.pr!));
+    if (changed) rows.find((r) => r.num === changed)!.sha = "d".repeat(40);
+    visited.length = 0;
+    await tick(1, [failed]);
+    expect(visited).toHaveLength(1);
+    expect(batchState(s.db, project, "w")?.turn?.map((m) => m.pr)).toEqual(visited);
   },
 );
+
+test.each(["patch", "ancestry", "error"])(
+  "an incomplete diff yields to another PR unless a check is live (%s)",
+  async (mode) => {
+    for (const pending of [false, true]) {
+      const s = parallelFixture(2);
+      registeredProject(s.db, repo, "w", false);
+      if (pending) {
+        const group = new ProjectBatch(s.db, new LoopEffects(s.db), repo, "w", 1, () => true);
+        await group.select([{ pr: 8, sha: head }], s.cycle.client!, false);
+        group.setPending(8, head, "sourceCI", true);
+      }
+      const client = s.cycle.client!;
+      const cycle = new LoopCycle(s.db, {
+        ...s.cycle,
+        batchSize: () => 1,
+        client: (r, n, h) => async (path, method, data) => {
+          const old = "c".repeat(40);
+          if (
+            n === 8 &&
+            mode !== "patch" &&
+            path === "compare/" + old + "..." + base + "?per_page=1"
+          ) {
+            if (mode === "error") throw new GitHubError(422, "GET", path);
+            return {};
+          }
+          const response = await client(r, n, h)(path, method, data);
+          if (n === 8 && mode !== "patch" && path === "pulls/8")
+            return { ...response, base: { ...response.base, sha: old } };
+          if (
+            n === 8 &&
+            mode === "patch" &&
+            path === "compare/" + base + "..." + head + "?per_page=1"
+          )
+            return {
+              ...response,
+              files: response.files.map((f: object) => ({ ...f, patch: undefined })),
+            };
+          return response;
+        },
+      });
+      const rows = new Metrics(s.db).rowsForRepos([repo]);
+      await cycle.advance({
+        repo,
+        rows,
+        board: s.board,
+        tasks: s.board.tasks,
+        history: [],
+        current: () => true,
+        claimReview: () => true,
+      });
+      expect(s.board.tasks.find((t) => t.pr === 8)?.progress).toContain("verificar el diff");
+      expect(cycle.admitted(s.board, repo, 8, head, base)).toBeFalse();
+      expect(s.fired).toEqual(pending ? [] : [9]);
+      expect(batchState(s.db, repo, "w")?.turn?.map((m) => m.pr)).toEqual([pending ? 8 : 9]);
+    }
+  },
+);
+
+test("an unanswered read-only hosted check leaves other selections available", async () => {
+  const { s, project, row, tick, retain, visited } = selectionRotation();
+  requestChecks(
+    s.db,
+    { repo: project, pr: 8, head: row(8).sha, base, branch: "stitch/task-8" },
+    { run: 11, attempt: 1, job: 22, hosted: true },
+  );
+  row(16).ciPassedHead = row(16).sha;
+  retain();
+  await tick(1);
+  expect(visited).toEqual([16]);
+  expect(pendingChecks(s.db, [project])[0].pr).toBe(8);
+});

@@ -10,6 +10,7 @@ import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
+import type { HostedJob } from "./loop-checks";
 import { managedJobs, managedWorkflow, trustedWorkflow } from "./managed-ci";
 import { nativeRequest, nativeResult, pushOnly } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
@@ -32,7 +33,7 @@ type Gate =
       pc?: PCRequest;
       pendingJobVerified?: boolean;
       replacement?: { run: number; job: number };
-      hosted?: { run: number; attempt: number; job: number };
+      hosted?: HostedJob;
     }
   | { state: "failed"; failures: FailedJob[]; thermal?: PCRequest["thermal"] };
 const blocked: Gate = { state: "blocked" };
@@ -56,7 +57,14 @@ export async function dependencyCI(
   x: Dependency,
   previous?: PCRequest,
   floor: RetryCursor[] = [],
-  policy = ciRequirements(x.repo),
+  policy:
+    | { workflow: string; jobs: readonly string[]; inferred?: boolean }
+    | undefined = ciRequirements(x.repo),
+  matchRequired?: (
+    workflow: string,
+    run: number,
+    job: { id: number; name: string; conclusion: string },
+  ) => boolean,
 ): Promise<Gate> {
   const { repo, pr, head, base, branch } = x;
   const required = new Map<string, readonly string[]>();
@@ -64,7 +72,7 @@ export async function dependencyCI(
     for (const [path, name] of orchestratorJobs) required.set(".github/workflows/" + path, [name]);
   } else if (policy) required.set(".github/workflows/" + policy.workflow, policy.jobs);
   let replacement: { run: number; job: number } | undefined;
-  let hosted: { run: number; attempt: number; job: number } | undefined;
+  let hosted: HostedJob | undefined;
   const failures: FailedJob[] = [];
   let thermal: PCRequest["thermal"];
   const runs = await api(prRunsPath(head));
@@ -271,6 +279,12 @@ export async function dependencyCI(
         !j.name ||
         j.name === "Await integration" ||
         !["success", "failure"].includes(j.conclusion)
+      )
+        return blocked;
+      if (
+        matchRequired &&
+        required.get(r.path)?.includes(j.name) &&
+        !matchRequired(r.path, r.id, j)
       )
         return blocked;
       if (shared) {

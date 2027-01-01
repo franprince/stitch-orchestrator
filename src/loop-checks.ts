@@ -6,9 +6,10 @@ import { rolloutLocked } from "./rollout-guard";
 import { hasTable } from "./schema";
 
 type Target = { repo: string; pr: number; branch: string; head: string; base: string };
+export type HostedJob = { run: number; attempt: number; job: number };
 export type LoopCheck =
   | { refresh: number }
-  | { hosted: true; run: number; attempt: number; job: number }
+  | ({ hosted: true } & HostedJob)
   | { original: PCRequest; run: number; job: number };
 const lifetime = 180_000;
 // Only reading an already completed job may wait behind a long VM run.

@@ -74,9 +74,9 @@ La plantilla comprueba si existen Go, Cargo, Rust, Make y el compilador de C cua
 
 ### Confirmar un job de GitHub
 
-Actualizá el agente junto con el worker. Si GitHub deniega al worker el resumen de checks de un PR privado con CI administrado, la PC puede verificar el job exitoso de GitHub desde la cola `loopChecks`. La cuenta de `gh` necesita lectura de Actions, checks, estados, contenido y PRs. Esta operación solo consulta GitHub y confirma la solicitud al worker. No usa una VM ni cambia etiquetas.
+Actualizá el agente junto con el worker. Si GitHub deniega al worker el resumen de checks por GraphQL y al menos una lectura de checks o estados por REST en un PR privado con CI administrado, la PC puede verificar el job exitoso de GitHub desde la cola `loopChecks`. La cuenta de `gh` necesita lectura de Actions, checks, estados, contenido y PRs. Esta operación solo consulta GitHub y confirma la solicitud al worker. No usa una VM ni cambia etiquetas.
 
-El agente verifica la plantilla, el PR, la rama, ambos commits y el primer intento del run y job en `ubuntu-24.04`. Exige que haya corrido `Run project checks` y que todos los checks y estados estén completos y en verde. La confirmación dura tres minutos y solo vale para esa solicitud. Un job omitido, un cambio de base o una lectura incompleta impiden integrar. El worker vuelve a validar la selección antes del merge.
+El agente verifica la plantilla, el PR, la rama, ambos commits y el primer intento del run y job en `ubuntu-24.04`. Exige que haya corrido `Run project checks` y que todos los checks y estados estén completos y en verde. Verifica también que el estado combinado corresponda al commit y concuerde con los estados individuales. GitHub informa `pending` cuando no hay estados. La confirmación dura tres minutos y solo vale para esa solicitud. Mientras espera la lectura, un PR individual puede ceder el turno. Un lote en integración conserva su reserva. Un job omitido, un cambio de base o una lectura incompleta impiden integrar. El worker vuelve a validar la selección antes del merge.
 
 ### PRs de Loop anteriores a la instalación
 

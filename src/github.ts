@@ -321,6 +321,7 @@ const REVIEW_ASSOCIATIONS = new Set([
 const DEFAULT_MAX_REVIEW_PAGES = 10;
 
 export type ReviewCheckOptions = {
+  blockPending?: boolean;
   ownerId?: string | number;
   maxPages?: number;
 };
@@ -375,6 +376,7 @@ export async function changesRequested(
           : null;
 
       if (!REVIEW_ASSOCIATIONS.has(review.author_association)) return true;
+      if (options.blockPending && review.state === "PENDING") return true;
       if (!DECISIVE_STATES.has(review.state)) {
         if (review.state === "COMMENTED" || review.state === "PENDING") continue;
         return true;
@@ -456,7 +458,7 @@ export function selectionAPI(repo: string): API {
 
 export type LoopPullAPI = API & {
   confirmNoChecks?: (base: string, branch: string) => Promise<boolean>;
-  confirmGreen?: (base: string, branch: string) => Promise<boolean | "restricted">;
+  confirmGreen?: (base: string, branch: string, onRestricted?: () => void) => Promise<boolean>;
 };
 
 // This is a capability for one artifact of a selected Loop workspace. It
@@ -532,7 +534,12 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     if (method === "PATCH" && path === pull) return api(path, method, { state: "closed" });
     throw Error("Invalid Loop operation");
   };
-  const confirm = async (base: string, branch: string, green: boolean) => {
+  const confirm = async (
+    base: string,
+    branch: string,
+    green: boolean,
+    onRestricted?: () => void,
+  ) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token || githubRetryAt()) return false;
     const res = await request("https://api.github.com/graphql", {
@@ -585,7 +592,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
         commit.statusCheckRollup === null &&
         (commit.status === null || commit.status?.state === "SUCCESS")
       )
-        return "restricted" as const;
+        onRestricted?.();
       return false;
     }
     return green
@@ -593,8 +600,8 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
           commit.statusCheckRollup?.state === "SUCCESS"
       : commit.status === null && commit.statusCheckRollup === null;
   };
-  scoped.confirmNoChecks = async (base, branch) => (await confirm(base, branch, false)) === true;
-  scoped.confirmGreen = (base, branch) => confirm(base, branch, true);
+  scoped.confirmNoChecks = (base, branch) => confirm(base, branch, false);
+  scoped.confirmGreen = (base, branch, onRestricted) => confirm(base, branch, true, onRestricted);
   return scoped;
 }
 

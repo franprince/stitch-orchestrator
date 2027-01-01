@@ -407,14 +407,17 @@ export class LoopReview {
       target !== base && !protectedPR ? verifyBase() : Promise.resolve(true),
       readProposal(api, repo, base, item),
     ]);
-    if (baseResult.status === "rejected") throw baseResult.reason;
-    if (!baseResult.value) return hold("Falta verificar el historial de develop.");
     // A missing diff says nothing about an outstanding check or write.
     const incomplete = () =>
       (group?.retainedTurn(num) ? retain : hold)(
         "No se pudo verificar el diff. Se volverá a consultar.",
       );
-    if (proposalResult.status === "rejected") return incomplete();
+    if (
+      baseResult.status === "rejected" ||
+      !baseResult.value ||
+      proposalResult.status === "rejected"
+    )
+      return incomplete();
     const proposal = proposalResult.value;
     // Never forward a screened patch, including its context. Only the
     // submitted change can justify a request to narrow the original PR.
@@ -487,13 +490,11 @@ export class LoopReview {
     }
     if (admissionOnly?.base !== undefined && base !== admissionOnly.base)
       return hold("Cambió la base del reintento de CI.");
-    const {
-      context: regression,
-      defect,
-      missedEvidence,
-    } = await regressionReview(proposal.files, sha, priorRegression, (rejected, kind) =>
+    const checked = await regressionReview(proposal.files, sha, priorRegression, (rejected, kind) =>
       rejectedCheckFiles(api, base, rejected, kind),
-    );
+    ).catch(() => undefined);
+    if (!checked) return incomplete();
+    const { context: regression, defect, missedEvidence } = checked;
     // The reviewer retains the historical diagnosis to assess relevance.
     // A reminder to the writer must not resurrect a verified withdrawn edit.
     const withdrawn =

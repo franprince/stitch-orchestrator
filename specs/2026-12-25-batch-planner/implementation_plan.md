@@ -156,4 +156,4 @@ Reuse the durable scope receipt for unavailable evidence. Preserve verdicts and 
 
 ## Recover project capacity
 
-Reproduce stalled turns from a failed combined CI, an incomplete comparison and a task started over a selection. Guard the shared scheduler, separate branch synchronization from review, reconcile the exact failed integration and persist its individual queue. Test concurrent projects, changed evidence and restart boundaries.
+Reproduce stalled turns from a failed combined CI, an incomplete comparison and a task started over a selection. Guard the shared scheduler, separate branch synchronization from review, reconcile the exact failed integration and persist its individual queue. Verify the required jobs and the live integration again if CI recovers. Retry an explicitly refused close only after backoff. Test concurrent projects, manual orders, changed heads, missing checks, pending reviews, ambiguous writes and restart boundaries.
