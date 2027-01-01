@@ -256,7 +256,7 @@ function renderEvents(events: [number, string][], now: number) {
 function clientScript(updated: number, local: boolean) {
   const safeUpdated = Number.isFinite(updated) ? updated : 0;
   if (local) {
-    return `const updated=${safeUpdated};document.getElementById("refresh").onclick=()=>location.reload();setInterval(()=>{if(updated&&Date.now()-updated>${STALE_MS})document.getElementById("stale").hidden=false;},45000);`;
+    return `const updated=${safeUpdated};document.getElementById("refresh").onclick=()=>location.reload();setInterval(()=>{if(updated&&Date.now()-updated>${STALE_MS})document.getElementById("stale").hidden=false;if(!document.hidden&&!document.querySelector("details:not(:first-of-type)[open]")&&!window.scrollY&&!String(getSelection()||""))location.reload();},${REFRESH_MS});`;
   }
   return `(() => {
   const TIME_ZONE = ${JSON.stringify(TIME_ZONE)};

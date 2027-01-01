@@ -392,3 +392,136 @@ test("formats Buenos Aires timestamps with Hoy, Ayer, and dd/MM date context and
   expect(localHtml).not.toContain("/dashboard/ci/data");
   expect(localHtml).toContain("Actualizado Hoy 14:28:15");
 });
+
+test("local CI view reloads periodically when visible and idle without calling /dashboard/ci/data", () => {
+  const now = Date.now();
+  const staleUpdated = now - 180_000;
+  const localHtml = ciPage(
+    {
+      updated: staleUpdated,
+      events: [[staleUpdated, "stitch-1234567890abcdef · end"]],
+      jobs: [
+        {
+          repo: "o/r",
+          target: "stitch-pc-1",
+          runner: "pc-01",
+          started: new Date(staleUpdated).toISOString(),
+          host: "returned",
+          conclusion: "success",
+        },
+        {
+          repo: "o/r",
+          target: "stitch-pc-2",
+          runner: "pc-01",
+          started: new Date(staleUpdated - 60_000).toISOString(),
+          host: "returned",
+          conclusion: "failure",
+        },
+      ],
+    },
+    "local",
+    true,
+    now,
+  );
+  expect(localHtml).not.toContain("/dashboard/ci/data");
+
+  const match = /<script nonce="local">([\s\S]*?)<\/script>/.exec(localHtml);
+  expect(match).not.toBeNull();
+  const script = match![1];
+
+  const refreshBtn: { onclick: null | (() => void) } = { onclick: null };
+  const staleEl = { hidden: true };
+  let hidden = false;
+  let openExtraDetails = false;
+  let scrollY = 0;
+  let selection = "";
+  let reloads = 0;
+  const fetchCalls: unknown[][] = [];
+  const intervals: (() => void)[] = [];
+
+  const doc = {
+    get hidden() {
+      return hidden;
+    },
+    getElementById(id: string) {
+      if (id === "refresh") return refreshBtn;
+      if (id === "stale") return staleEl;
+      return null;
+    },
+    querySelector(selector: string) {
+      if (selector === "details:not(:first-of-type)[open]" && openExtraDetails) return {};
+      return null;
+    },
+  };
+  const win = {
+    get scrollY() {
+      return scrollY;
+    },
+  };
+  const loc = {
+    reload() {
+      reloads += 1;
+    },
+  };
+  const getSelection = () => selection;
+  const fakeSetInterval = (fn: () => void) => {
+    intervals.push(fn);
+    return intervals.length;
+  };
+  const fakeFetch = (...args: unknown[]) => {
+    fetchCalls.push(args);
+    throw Error("local view must not call private endpoint");
+  };
+
+  new Function("document", "window", "location", "getSelection", "setInterval", "fetch", script)(
+    doc,
+    win,
+    loc,
+    getSelection,
+    fakeSetInterval,
+    fakeFetch,
+  );
+
+  expect(intervals.length).toBeGreaterThan(0);
+  const tick = intervals[0];
+
+  // Visible and idle: reloads locally and marks stale badge without calling fetch.
+  tick();
+  expect(staleEl.hidden).toBe(false);
+  expect(reloads).toBe(1);
+  expect(fetchCalls).toHaveLength(0);
+
+  // Hidden tab: skips reload.
+  hidden = true;
+  tick();
+  expect(reloads).toBe(1);
+  hidden = false;
+
+  // User opened another job card: skips reload.
+  openExtraDetails = true;
+  tick();
+  expect(reloads).toBe(1);
+  openExtraDetails = false;
+
+  // User scrolled down: skips reload.
+  scrollY = 120;
+  tick();
+  expect(reloads).toBe(1);
+  scrollY = 0;
+
+  // User selected text: skips reload.
+  selection = "Fallido";
+  tick();
+  expect(reloads).toBe(1);
+  selection = "";
+
+  // Back to visible and idle: reloads again without touching private endpoints.
+  tick();
+  expect(reloads).toBe(2);
+  expect(fetchCalls).toHaveLength(0);
+
+  // Manual refresh button still triggers local reload without fetch.
+  refreshBtn.onclick?.();
+  expect(reloads).toBe(3);
+  expect(fetchCalls).toHaveLength(0);
+});
