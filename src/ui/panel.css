@@ -94,10 +94,13 @@ nav a[aria-current]::after {
   color: var(--purple);
   animation: receive 3s steps(2) infinite;
 }
-#worker:is(.limited, .offline) {
+#worker:is(.limited, .offline, .rollout-orange) {
   color: var(--orange);
 }
-#worker:is(.limited, .offline) .signal {
+#worker.rollout-pink {
+  color: var(--pink);
+}
+#worker:is(.limited, .offline, .rollout-orange, .rollout-pink) .signal {
   animation: none;
   color: currentColor;
 }
@@ -909,21 +912,8 @@ main.wrap:has(.hero.overview) {
 }
 @media (max-width: 900px) {
   .project-cards {
-    display: flex;
-    align-items: flex-start;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
-    overflow-x: auto;
-    scroll-snap-type: x mandatory;
-    scrollbar-width: thin;
-    scrollbar-color: var(--border) transparent;
-    padding-bottom: 4px;
-  }
-  .project-cards > * {
-    flex: 0 0 47%;
-    scroll-snap-align: start;
-  }
-  .project-cards > :only-child {
-    flex-basis: 100%;
   }
   #overview .board-sub {
     display: flex;
@@ -937,8 +927,24 @@ main.wrap:has(.hero.overview) {
   }
 }
 @media (max-width: 690px) {
+  .project-cards {
+    display: flex;
+    align-items: flex-start;
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+    padding-bottom: 4px;
+  }
+  .project-cards:has(> :nth-child(2)) {
+    mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  }
   .project-cards > * {
-    flex-basis: 89%;
+    flex: 0 0 89%;
+    scroll-snap-align: start;
+  }
+  .project-cards > :only-child {
+    flex-basis: 100%;
   }
   .project-head .project {
     grid-area: 1 / 1 / 2 / -1;
@@ -955,7 +961,6 @@ main.wrap:has(.hero.overview) {
   }
   #summary > button {
     font-size: 11.5px;
-    min-height: 27px;
   }
   #summary {
     padding-top: 0;
@@ -2444,6 +2449,8 @@ body:has(dialog[open]) {
   overflow-x: hidden;
   padding: 18px var(--dialog-pad-x) var(--dialog-pad-y);
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
 }
 .dialog-body > :first-child {
   margin-top: 0;
@@ -2573,6 +2580,25 @@ dialog a .icon {
   overflow-x: hidden;
   padding: 16px var(--dialog-pad-x) var(--dialog-pad-y);
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.dialog-body:not(:has(.resolution-panel .dialog-actions))::after,
+.service-panel:not([hidden]):not(:has(.review-controls))::after {
+  content: "";
+  display: block;
+  position: sticky;
+  bottom: calc(var(--dialog-pad-y, 28px) * -1);
+  z-index: 1;
+  height: 40px;
+  margin: -12px calc(var(--dialog-pad-x, 28px) * -1) calc(var(--dialog-pad-y, 28px) * -1);
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in srgb, var(--dialog-surface, var(--panel)) 85%, transparent) 60%,
+    var(--dialog-surface, var(--panel))
+  );
+  pointer-events: none;
 }
 .service-panel:has(.review-controls):not([hidden]) {
   display: flex;
@@ -2763,12 +2789,14 @@ dialog a .icon {
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  align-items: start;
   gap: 14px;
 }
 .settings-grid .setting {
   margin: 0;
   gap: 6px;
   min-width: 0;
+  align-content: start;
 }
 .setting small,
 dialog .settings-note {
@@ -3804,6 +3832,9 @@ dialog .pink {
   .top .wrap {
     gap: 4vw;
   }
+  nav a .icon {
+    display: none;
+  }
   .project-info strong {
     font-size: 13px;
   }
@@ -4375,7 +4406,6 @@ dialog .pink {
     padding-inline: 10px;
     font-size: 12px;
     gap: 6px;
-    height: 38px;
     border-radius: 8px;
   }
   .picker .icon,
@@ -5071,6 +5101,10 @@ dialog .selector-consent:has(input:disabled) {
   dialog .dialog-body .resolution-panel .dialog-actions {
     position: static;
   }
+  dialog .dialog-body:not(:has(.resolution-panel .dialog-actions))::after,
+  dialog .service-panel:not([hidden]):not(:has(.review-controls))::after {
+    display: none;
+  }
 }
 
 .service-tabs:has(#service-tab-projects) {
@@ -5284,12 +5318,8 @@ dialog .selector-consent:has(input:disabled) {
     }
     .dependabot-chip {
       font-size: 11px;
-      padding-inline: 6px;
-      gap: 4px;
-    }
-    .workspace-heading .quiet {
-      width: 26px;
-      min-width: 26px;
+      padding-inline: 10px;
+      gap: 6px;
     }
     .merge-row {
       padding-block: 6px;
@@ -5318,6 +5348,18 @@ dialog .selector-consent:has(input:disabled) {
   border-inline-start: 3px solid currentColor;
   padding-inline-start: 1rem;
   overflow-wrap: anywhere;
+}
+.rollout-controls.rollout-pink {
+  border-inline-start-color: var(--pink);
+}
+.rollout-controls.rollout-pink h3 {
+  color: var(--pink);
+}
+.rollout-controls.rollout-orange {
+  border-inline-start-color: var(--orange);
+}
+.rollout-controls.rollout-orange h3 {
+  color: var(--orange);
 }
 .rollout-actions {
   flex-wrap: wrap;
@@ -5367,6 +5409,12 @@ dialog .selector-consent:has(input:disabled) {
 }
 .task-alert-copy p {
   color: var(--soft);
+}
+.task-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
 }
 .task-totals {
   display: grid;
@@ -5471,6 +5519,11 @@ dialog .selector-consent:has(input:disabled) {
 .task-source .icon {
   width: 15px;
   color: var(--purple);
+}
+.task-count {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
 }
 .task-merge {
   flex: none;
@@ -5594,5 +5647,76 @@ dialog .selector-consent:has(input:disabled) {
   }
   .task-flow li + li::before {
     width: 8px;
+  }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  :root {
+    --touch-min: 44px;
+  }
+  .home,
+  nav a,
+  #account summary,
+  #refresh,
+  .text-link,
+  .integrated-sources a,
+  .pr-info a,
+  .association,
+  .deployment-branch,
+  .deployment-link,
+  .deployment-refresh,
+  #map-waits summary {
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+  #account summary {
+    justify-content: center;
+  }
+  #refresh {
+    align-items: center;
+  }
+  #refresh .icon {
+    margin-top: 0;
+  }
+  .actions .btn,
+  #summary > button,
+  #pr-overview .queue-count,
+  .dependabot-chip,
+  .policy-edit,
+  .policy-settings,
+  .task-source {
+    height: auto;
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+  .search,
+  .sort-picker,
+  .tools summary {
+    height: auto;
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+  .search input {
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+    font-size: 16px;
+  }
+  .search-clear {
+    width: var(--touch-min);
+    height: var(--touch-min);
+    min-width: var(--touch-min);
+    min-height: var(--touch-min);
+    margin-right: -8px;
+  }
+  .pagination .btn {
+    width: var(--touch-min);
+    height: var(--touch-min);
+    min-width: var(--touch-min);
+    min-height: var(--touch-min);
+  }
+  .integrated-sources a,
+  .pr-info a,
+  .deployment-branch,
+  .deployment-link {
+    align-items: center;
   }
 }

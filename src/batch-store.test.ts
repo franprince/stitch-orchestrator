@@ -543,3 +543,34 @@ test("listForPRs uses one read snapshot so concurrent cross-connection PR update
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("BatchStore.findPendingForRepos fetches newest pending batch per repo in a single query", () => {
+  const q = new Queue();
+  const worker = new Worker(q);
+  const store = new BatchStore(q.db);
+
+  worker.save(makeBatch("a-old-pending", 1, "retryQueued", "repo-a"), "retryQueued");
+  worker.save(makeBatch("a-new-pending", 2, "requeued", "repo-a"), "requeued");
+  worker.save(makeBatch("b-active", 3, "checking", "repo-b"), "checking");
+  worker.save(makeBatch("c-pending", 4, "retryQueued", "repo-c"), "retryQueued");
+  worker.save(makeBatch("d-done", 5, "done", "repo-d"), "done");
+
+  expect(store.findPendingForRepos([]).size).toBe(0);
+
+  let queryCount = 0;
+  const origQuery = q.db.query.bind(q.db);
+  q.db.query = ((sql: string) => {
+    queryCount++;
+    return origQuery(sql);
+  }) as typeof q.db.query;
+
+  const byRepo = store.findPendingForRepos(["repo-a", "repo-b", "repo-c", "repo-d", "repo-a"]);
+  q.db.query = origQuery;
+
+  expect(queryCount).toBe(1);
+  expect(byRepo.size).toBe(2);
+  expect(byRepo.get("repo-a")?.id).toBe("a-new-pending");
+  expect(byRepo.get("repo-b")).toBeUndefined();
+  expect(byRepo.get("repo-c")?.id).toBe("c-pending");
+  expect(byRepo.get("repo-d")).toBeUndefined();
+});

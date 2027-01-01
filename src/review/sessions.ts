@@ -250,7 +250,7 @@ export async function routineReview(
         config,
         request,
         payload: { mode: "loop-review", purpose, ...job, ...target, context },
-        meta: { pr: item.pr, sha: item.head_sha, refreshBase, proof, autonomous: true },
+        meta: { pr: item.pr, sha: item.head_sha, base, refreshBase, proof, autonomous: true },
         offer,
         signal,
       });
@@ -268,6 +268,7 @@ export async function routineReview(
     provider?: string;
     pr?: number;
     sha?: string;
+    base?: string;
     failed?: boolean;
     id: string;
     session: string;
@@ -284,6 +285,13 @@ export async function routineReview(
         ? "Revisión de Codex sin confirmar. No se repetirá."
         : "Esperando la revisión de Codex en la PC.",
     };
+  const matchesClaudeReview =
+    purpose === "review" &&
+    !task.provider &&
+    task.pr === item.pr &&
+    task.sha === item.head_sha &&
+    !!task.session &&
+    !!task.id;
   const reply = task.vote
     ? { body: JSON.stringify(task.vote) }
     : fired
@@ -292,14 +300,9 @@ export async function routineReview(
   if (
     !reply &&
     !collectOnly &&
-    purpose === "review" &&
+    matchesClaudeReview &&
     !fired &&
-    !task.provider &&
-    task.pr === item.pr &&
-    task.sha === item.head_sha &&
     !task.empty &&
-    task.session &&
-    task.id &&
     Date.now() - task.started >= 3600000 &&
     offer &&
     effects.timeoutReview(repo, subject, revision, offer, receipt.result)
@@ -322,7 +325,13 @@ export async function routineReview(
     };
   }
   const vote = routineVote(reply.body, item.paths, purpose === "review" && !!proof && !!context);
-  if (!task.vote && !confirmRoutine(effects, receiptKey, receipt.result, { vote }))
+  // The receipt key includes the base, head and review evidence. Only an
+  // exact replay can fill a legacy Claude receipt, never a lookup by PR.
+  const restoreBase = matchesClaudeReview && task.base === undefined;
+  if (
+    (!task.vote || restoreBase) &&
+    !confirmRoutine(effects, receiptKey, receipt.result, restoreBase ? { vote, base } : { vote })
+  )
     return { note: "Revalidando la respuesta de Claude." };
   return { vote, note: vote.reason, proof: task.proof, codex };
 }
