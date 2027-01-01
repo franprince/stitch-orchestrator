@@ -86,7 +86,7 @@ function setup() {
   }) as typeof fetch;
   const verify = () =>
     loopCI(loopPullAPI("imported", 52, sha, request), "imported", 52, sha, base, branch);
-  return { commit, pr, repository, result, cfg, verify };
+  return { commit, pr, repository, result, cfg, verify, request };
 }
 
 test("restricted REST check reads require a complete, clean GitHub PR summary at the reviewed head and live base", async () => {
@@ -844,7 +844,7 @@ test("CI gate control modules stay free of memoization and speculative concurren
   expect(pushOnlyCalls).toEqual([`contents/.github/workflows/ci.yml?ref=${base}`]);
 });
 
-test.each(["bookmark-save", "garden"])("%s verifies the direct job and PR", async (repo) => {
+async function managedJob(repo: string) {
   const subject = { repo, head: sha, base, branch, pr: 17 };
   const yaml = await Bun.file(new URL("./review/pc/stitch-ci.yml", import.meta.url)).text();
   const run = {
@@ -892,6 +892,66 @@ test.each(["bookmark-save", "garden"])("%s verifies the direct job and PR", asyn
       };
     throw Error(path);
   };
+  return { subject, api, run, job };
+}
+
+test("only a restricted rollup on a verified hosted job can request read-only PC confirmation", async () => {
+  const repo = "imported";
+  const { api, run, job } = await managedJob(repo);
+  run.status = job.status = "completed";
+  run.conclusion = job.conclusion = "success";
+  job.labels = ["ubuntu-24.04"];
+  job.runner_id = 123;
+  job.steps = [{ name: "Run project checks", conclusion: "success" }];
+  const s = setup();
+  run.pull_requests[0].number = 52;
+  const db = new Database(":memory:");
+  const live = loopPullAPI(repo, 52, sha, s.request);
+  const client = Object.assign(
+    async (path: string) => (path.startsWith("commits/") ? live(path) : api(path)),
+    { confirmGreen: live.confirmGreen },
+  );
+  const inspect = () =>
+    loopCI(client, repo, 52, sha, base, branch, loopFallback(db, repo, 52, branch, sha, base));
+  const denied = {
+    type: "FORBIDDEN",
+    path: ["repository", "pullRequest", "commits", "nodes", 0, "commit", "statusCheckRollup"],
+  };
+  Object.assign(s.result, { errors: [denied] });
+  s.pr.mergeStateStatus = "UNSTABLE";
+  expect(await inspect()).toBe("blocked");
+  s.pr.mergeStateStatus = "CLEAN";
+  denied.type = "OTHER";
+  expect(await inspect()).toBe("blocked");
+  denied.type = "FORBIDDEN";
+  s.cfg.checks = true;
+  expect(await inspect()).toBe("blocked");
+  s.cfg.checks = false;
+  expect(pendingChecks(db, [repo])).toEqual([]);
+  expect(await inspect()).toBe("blocked");
+  const [request] = pendingChecks(db, [repo]);
+  expect(request).toMatchObject({
+    hosted: true,
+    run: 87,
+    attempt: 1,
+    job: 97,
+    base,
+    head: sha,
+    pr: 52,
+  });
+  expect(confirmChecks(db, request.id)).toBeTrue();
+  expect(await inspect()).toBe("passed");
+  s.pr.headRefOid = base;
+  expect(await inspect()).toBe("blocked");
+  s.pr.headRefOid = sha;
+  job.id = 98;
+  expect(await inspect()).toBe("blocked");
+  expect(pendingChecks(db, [repo])[0].id).not.toBe(request.id);
+  db.close();
+});
+
+test.each(["bookmark-save", "garden"])("%s verifies the direct job and PR", async (repo) => {
+  const { subject, api, run, job } = await managedJob(repo);
   expect(await canUpgradeCI(api, subject, sha, base)).toBeTrue();
   expect(await canUpgradeCI(api, subject, sha, sha)).toBeFalse();
   expect(

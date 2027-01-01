@@ -456,7 +456,7 @@ export function selectionAPI(repo: string): API {
 
 export type LoopPullAPI = API & {
   confirmNoChecks?: (base: string, branch: string) => Promise<boolean>;
-  confirmGreen?: (base: string, branch: string) => Promise<boolean>;
+  confirmGreen?: (base: string, branch: string) => Promise<boolean | "restricted">;
 };
 
 // This is a capability for one artifact of a selected Loop workspace. It
@@ -549,8 +549,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     const p = project?.pullRequest;
     const nodes = p?.commits?.nodes;
     const commit = nodes?.[0]?.commit;
-    return (
-      (json?.errors === undefined || (Array.isArray(json.errors) && !json.errors.length)) &&
+    const current =
       project?.nameWithOwner === fullName(repo) &&
       project.ref?.target?.oid === base &&
       p?.number === pr &&
@@ -563,14 +562,38 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
       p.mergeStateStatus === "CLEAN" &&
       Array.isArray(nodes) &&
       nodes.length === 1 &&
-      commit?.oid === sha &&
-      (green
-        ? (commit.status === null || commit.status?.state === "SUCCESS") &&
+      commit?.oid === sha;
+    if (!current) return false;
+    // Only the rollup itself may be hidden. Other errors or an explicit
+    // negative result are never a substitute for the exact PR snapshot.
+    if (json.errors !== undefined && !(Array.isArray(json.errors) && !json.errors.length)) {
+      const path = [
+        "repository",
+        "pullRequest",
+        "commits",
+        "nodes",
+        0,
+        "commit",
+        "statusCheckRollup",
+      ];
+      if (
+        green &&
+        Array.isArray(json.errors) &&
+        json.errors.length === 1 &&
+        json.errors[0]?.type === "FORBIDDEN" &&
+        JSON.stringify(json.errors[0].path) === JSON.stringify(path) &&
+        commit.statusCheckRollup === null &&
+        (commit.status === null || commit.status?.state === "SUCCESS")
+      )
+        return "restricted" as const;
+      return false;
+    }
+    return green
+      ? (commit.status === null || commit.status?.state === "SUCCESS") &&
           commit.statusCheckRollup?.state === "SUCCESS"
-        : commit.status === null && commit.statusCheckRollup === null)
-    );
+      : commit.status === null && commit.statusCheckRollup === null;
   };
-  scoped.confirmNoChecks = (base, branch) => confirm(base, branch, false);
+  scoped.confirmNoChecks = async (base, branch) => (await confirm(base, branch, false)) === true;
   scoped.confirmGreen = (base, branch) => confirm(base, branch, true);
   return scoped;
 }

@@ -172,8 +172,29 @@ export async function loopCI(
     if (gate.state !== "passed") return "blocked";
     // A green rollup alone cannot authorize a thermal replacement.
     const thermal = gate.replacement && fallback.previous?.thermal?.run === gate.replacement.run;
-    if (!thermal && !requireReplacement && (await api.confirmGreen?.(base, branch)))
-      return "passed";
+    if (!thermal && !requireReplacement) {
+      const summary = await api.confirmGreen?.(base, branch);
+      if (summary === true) return "passed";
+      // The PC can read the independent checks hidden from a fine-grained
+      // token. Only request confirmation of the exact verified hosted job.
+      if (
+        summary === "restricted" &&
+        gate.hosted &&
+        !invalidRun &&
+        (checksForHead === denied || statuses === denied) &&
+        (statuses === denied || (Array.isArray(statuses) && statuses.length < 100)) &&
+        (checksForHead === denied ||
+          (Array.isArray(checksForHead?.check_runs) &&
+            checksForHead.total_count === checksForHead.check_runs.length &&
+            checksForHead.check_runs.every(
+              (c: { head_sha: string; status: string; conclusion: string }) =>
+                c?.head_sha === head && c.status === "completed" && c.conclusion === "success",
+            )))
+      ) {
+        if (fallback.confirm({ hosted: true, ...gate.hosted })) return "passed";
+        fallback.onPending?.();
+      }
+    }
     if (
       gate.replacement &&
       fallback.previous &&

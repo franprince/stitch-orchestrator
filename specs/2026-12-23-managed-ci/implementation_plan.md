@@ -76,3 +76,7 @@ Compare two new imports with empty inventories. A batch candidate without a conf
 ## Managed refresh and configured Loop batches
 
 Check both snapshots against the pinned run and live branch in the PC agent. Share the size window across Loop discovery, grouping and publication, limit parallel reads and prune incompatible combinations.
+
+## Hosted confirmation
+
+Distinguish an explicit rollup permission denial on the current PR. Forward the verified hosted job to the existing short-lived confirmation queue and recheck the workflow, job and independent results on the PC. Exercise the worker and dispatcher independently with positive and negative fixtures.

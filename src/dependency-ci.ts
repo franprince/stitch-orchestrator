@@ -32,6 +32,7 @@ type Gate =
       pc?: PCRequest;
       pendingJobVerified?: boolean;
       replacement?: { run: number; job: number };
+      hosted?: { run: number; attempt: number; job: number };
     }
   | { state: "failed"; failures: FailedJob[]; thermal?: PCRequest["thermal"] };
 const blocked: Gate = { state: "blocked" };
@@ -63,6 +64,7 @@ export async function dependencyCI(
     for (const [path, name] of orchestratorJobs) required.set(".github/workflows/" + path, [name]);
   } else if (policy) required.set(".github/workflows/" + policy.workflow, policy.jobs);
   let replacement: { run: number; job: number } | undefined;
+  let hosted: { run: number; attempt: number; job: number } | undefined;
   const failures: FailedJob[] = [];
   let thermal: PCRequest["thermal"];
   const runs = await api(prRunsPath(head));
@@ -306,6 +308,15 @@ export async function dependencyCI(
         )
           replacement = { run: r.id, job: j.id };
         if (!directJob && !pc && j.labels[0] !== "ubuntu-24.04") return blocked;
+        if (
+          store &&
+          j.labels[0] === "ubuntu-24.04" &&
+          r.run_attempt === 1 &&
+          Number.isSafeInteger(j.id) &&
+          j.id > 0 &&
+          j.conclusion === "success"
+        )
+          hosted = { run: r.id, attempt: r.run_attempt, job: j.id };
         // The worker only asks for inspection. The local dispatcher must
         // separately prove the stop, annotations and exact guest identity.
         const ended = Date.parse(j.completed_at);
@@ -389,5 +400,5 @@ export async function dependencyCI(
       return { state: "failed", failures, thermal };
     return { state: "failed", failures: failures.sort((a, b) => a.id - b.id) };
   }
-  return { state: "passed", ...(replacement && { replacement }) };
+  return { state: "passed", ...(replacement && { replacement }), ...(hosted && { hosted }) };
 }

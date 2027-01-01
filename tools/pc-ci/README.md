@@ -72,6 +72,12 @@ El respaldo privado funciona con las plantillas verificadas de CI administrado. 
 
 La plantilla comprueba si existen Go, Cargo, Rust, Make y el compilador de C cuando el repositorio los necesita. Instala las herramientas que falten dentro del runner descartable. Si un proyecto requiere otra versión o bibliotecas adicionales, la instalación queda pendiente hasta que pase su CI.
 
+### Confirmar un job de GitHub
+
+Actualizá el agente junto con el worker. Si GitHub deniega al worker el resumen de checks de un PR privado con CI administrado, la PC puede verificar el job exitoso de GitHub desde la cola `loopChecks`. La cuenta de `gh` necesita lectura de Actions, checks, estados, contenido y PRs. Esta operación solo consulta GitHub y confirma la solicitud al worker. No usa una VM ni cambia etiquetas.
+
+El agente verifica la plantilla, el PR, la rama, ambos commits y el primer intento del run y job en `ubuntu-24.04`. Exige que haya corrido `Run project checks` y que todos los checks y estados estén completos y en verde. La confirmación dura tres minutos y solo vale para esa solicitud. Un job omitido, un cambio de base o una lectura incompleta impiden integrar. El worker vuelve a validar la selección antes del merge.
+
 ### PRs de Loop anteriores a la instalación
 
 Para actualizar una rama anterior al alta, el worker exige una aprobación contra la punta vigente, un ancestro verificado y la incorporación de la plantilla conocida en `develop`. Comprueba que el archivo esté ausente en el commit revisado, que la plantilla sea el único workflow y esté activo, y que no haya ejecuciones de PR para ese commit o haya una sola rechazada sin empezar en la base anterior. La actualización queda reservada por PR, base y commit. No inicia una VM ni transfiere la aprobación al commit nuevo.

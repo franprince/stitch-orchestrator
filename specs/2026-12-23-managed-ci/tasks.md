@@ -97,3 +97,9 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 ## Managed refresh and configured Loop batches
 
 - [x] Test stale base refresh, changed inputs, five and fifteen members, capacity and individual selection.
+
+## Hosted confirmation
+
+- [x] Reproduce restricted hosted CI and bind its confirmation to the exact job.
+- [x] Check complete independent results on the PC without dispatching work.
+- [x] Verify expiry, negative evidence and operator instructions.

@@ -807,6 +807,10 @@ def loop_check(request, get, *, pull=None):
             or not re.fullmatch("[0-9a-f]{64}", q["id"])):
         return
     pr = pull if pull is not None else get("/pulls/%d" % q["pr"])
+    hosted = "hosted" in q
+    if hosted and (q["hosted"] is not True or "original" in q or "refresh" in q
+                   or q.get("attempt") != 1):
+        return
     # A refresh can still show the base of the previous run on the PR.
     # Bind that snapshot to the latest run below. Confirmation stays exact.
     snapshot = pr["base"]["sha"]
@@ -835,13 +839,16 @@ def loop_check(request, get, *, pull=None):
                     and snapshot in (base, q["base"]) and same_run(dict(q, base=base), latest)):
                 return "refresh"
         return
-    retry = q["original"].get("thermal")
+    original = {} if hosted else q["original"]
+    retry = original.get("thermal")
     if (not same_run(q, latest) or latest["id"] != q["run"] or latest["run_attempt"] != (2 if retry else 1)
             or latest["conclusion"] != "success" or pr["mergeable_state"] != "clean"):
         return
-    original = q["original"]
     direct = original.get("direct") is True
-    if retry:
+    if hosted:
+        if not direct_run(q, latest):
+            return
+    elif retry:
         previous = dict(q, **original)
         if (not thermal_target(previous, history, base64.b64decode(candidate["content"]), get)
                 or not thermal_receipt(previous).is_file() or retry["job"] == q["job"]):
@@ -859,7 +866,7 @@ def loop_check(request, get, *, pull=None):
     if jobs["total_count"] != 1 or len(jobs["jobs"]) != 1:
         return
     job = jobs["jobs"][0]
-    expected = ("stitch-direct-%d" if direct else "stitch-pc-%d") % latest["id"]
+    expected = "ubuntu-24.04" if hosted else ("stitch-direct-%d" if direct else "stitch-pc-%d") % latest["id"]
     if (job["id"] != q["job"] or job["labels"] != [expected]
             or not green(latest, job, direct=direct)):
         return
@@ -879,6 +886,11 @@ def loop_check(request, get, *, pull=None):
     if any(c["conclusion"] not in ("success", "failure") for c in items):
         return
     failed = {c["id"] for c in items if c["conclusion"] == "failure"}
+    if hosted:
+        # No replacement or exception applies to a hosted success.
+        if not failed and get("/branches/develop")["commit"]["sha"] == q["base"]:
+            return "confirm"
+        return
     if retry:
         # GitHub may omit superseded attempts. Only the proven timeout is exempt.
         failed.discard(retry["job"])
