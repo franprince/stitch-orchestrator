@@ -2,12 +2,14 @@ import {
   autonomousHold,
   canYieldRetry,
   groupableRecovery,
+  idleRecovery,
   projectOwner,
   reservations,
 } from "./auto-recovery";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
+import { liveSelections } from "./project-evidence";
 import { reviewMessages } from "./review/contract";
 import {
   blocked,
@@ -114,10 +116,28 @@ export function projectRetry(batches: Batch[], worker: Worker) {
   });
 }
 
+// Read the selections at most once for all projects in a snapshot.
+export function liveSelectionReader(worker: Worker) {
+  let selections: ReturnType<typeof liveSelections> | undefined;
+  return () => {
+    selections ??= liveSelections(worker.q.db);
+    return selections;
+  };
+}
+
 // A queued replacement normally has project priority. Only a confirmed
 // admission wait lets the planner consider unrelated PRs in this cycle.
-export function displayReservation(reserved: Map<number, Batch>, worker: Worker) {
-  const owner = projectOwner(reserved);
+export function displayReservation(
+  reserved: Map<number, Batch>,
+  worker: Worker,
+  selections = liveSelectionReader(worker),
+) {
+  const first = projectOwner(reserved);
+  // Only an idle recovery can yield, so other snapshots read no selection.
+  const owner =
+    first && idleRecovery(first)
+      ? worker.projectOwner(first.repo, reserved, selections().get(first.repo) ?? [])
+      : first;
   if (owner?.state === "recovering" && owner.items.length === 1) {
     const next = owner.recovery?.find((r) => r.pr === owner.items[0].pr && r.status === "queued");
     if (next?.sha) {
@@ -144,6 +164,7 @@ export function processingFor({
 }: Context) {
   const occupied =
     (quota.usedTurns ?? quota.activeRepos.length) + (quota.reservedRepos?.length ?? 0);
+  const selections = liveSelectionReader(worker);
   const byId = new Map(history.map((b) => [b.id, b]));
   const byRepo = Map.groupBy(history, (batch) => batch.repo);
   const projects = new Map(
@@ -171,7 +192,7 @@ export function processingFor({
         {
           stop,
           active,
-          retry: retry ?? displayReservation(held, worker).owner,
+          retry: retry ?? displayReservation(held, worker, selections).owner,
           pc,
           pcReason,
           limit: reviewLimit(repo, quota),

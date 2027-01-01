@@ -43,7 +43,7 @@ import {
 import { PostMergeChecks } from "./post-merge";
 import { prBlocks, savePRBlock, uncertainWriteMs } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
-import { displayReservation, processingFor, projectRetry } from "./processing";
+import { displayReservation, liveSelectionReader, processingFor, projectRetry } from "./processing";
 import {
   liveSelection,
   liveSelections,
@@ -226,12 +226,13 @@ function batchProgress(
     rows.filter((r) => r.state === "OPEN" && !r.integrated),
     (r) => r.repo,
   );
+  const selections = liveSelectionReader(worker);
   return turns.flatMap<BatchProgress>((turn) => {
     const { repo, eligible } = turn;
     const batches = projects.get(repo) ?? [];
     const pending = projectRetry(batches, worker);
     const reserved = reservations(batches, repo);
-    const { owner: project, loopWait } = displayReservation(reserved, worker);
+    const { owner: project, loopWait } = displayReservation(reserved, worker, selections);
     const owner = pending ?? project;
     if (!eligible && !owner && !loopWait && turn.status !== "pc") return [];
     const current = pulls.get(repo) ?? [];
@@ -1590,9 +1591,10 @@ export class Dashboard {
     const paused = (repo: Repo) => stopped.includes("*") || stopped.includes(repo);
     const held = this.worker.findHeld(this.batchRepos);
     const active = this.worker.findActive();
+    const selections = liveSelectionReader(this.worker);
     const reservedByRepo = this.batchRepos.map((repo) => {
       const reserved = reservations(held, repo);
-      return { repo, reserved, ...displayReservation(reserved, this.worker) };
+      return { repo, reserved, ...displayReservation(reserved, this.worker, selections) };
     });
     const pc = this.batchRepos.flatMap((repo) => {
       const wait = this.worker.projectCIWait(repo, held);

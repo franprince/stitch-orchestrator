@@ -909,21 +909,8 @@ main.wrap:has(.hero.overview) {
 }
 @media (max-width: 900px) {
   .project-cards {
-    display: flex;
-    align-items: flex-start;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
-    overflow-x: auto;
-    scroll-snap-type: x mandatory;
-    scrollbar-width: thin;
-    scrollbar-color: var(--border) transparent;
-    padding-bottom: 4px;
-  }
-  .project-cards > * {
-    flex: 0 0 47%;
-    scroll-snap-align: start;
-  }
-  .project-cards > :only-child {
-    flex-basis: 100%;
   }
   #overview .board-sub {
     display: flex;
@@ -937,8 +924,24 @@ main.wrap:has(.hero.overview) {
   }
 }
 @media (max-width: 690px) {
+  .project-cards {
+    display: flex;
+    align-items: flex-start;
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+    padding-bottom: 4px;
+  }
+  .project-cards:has(> :nth-child(2)) {
+    mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  }
   .project-cards > * {
-    flex-basis: 89%;
+    flex: 0 0 89%;
+    scroll-snap-align: start;
+  }
+  .project-cards > :only-child {
+    flex-basis: 100%;
   }
   .project-head .project {
     grid-area: 1 / 1 / 2 / -1;

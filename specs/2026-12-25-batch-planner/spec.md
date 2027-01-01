@@ -57,6 +57,10 @@ Verify actual dispatch, persisted ownership and [dashboard counts](../2026-12-24
 
 A recovery waiting for another commit reserves its source PR. It must not block selecting or starting an unrelated task. Preserve active CI, explicit retries, unresolved dispatches, live integration ownership and limits.
 
+A recovery that only has reviews left to queue also reserves its source PR without holding the project against a live selection of other PRs. Loop alone releases a selection, so the batch writer must be able to advance it. The recovery keeps the project while it has pending CI, a selected or replacement integration, a scope repair, an unconfirmed dispatch or a publication under two minutes old, or when the selection includes its own PR. The dashboard names the same owner as the planner.
+
+**Acceptance scenario.** Project A has a recovering batch for #3 whose only outstanding row is a queued review, and Loop selects #1. A starts #1 and leaves the #3 batch recovering. With pending CI on #3, or with #3 itself selected, A starts nothing else.
+
 ## Independent PR review and evidence renewal
 
 Keep one writer per project. Allow one additional read-only Codex PR review beside a confirmed Stitch task when there is a free turn. Use the same policy in every verified import. Require independent task ownership and a fresh board, enforce the global limit and prioritize distinct projects. Never grant a concurrent selection, change, release, CI start or merge.
