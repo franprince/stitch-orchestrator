@@ -9,7 +9,7 @@ type Job = {
   runner: string;
   started: string;
   host: string;
-  job?: string;
+  job?: string | null;
   job_id?: number;
   conclusion?: string | null;
   queue_s?: number;
@@ -152,6 +152,7 @@ function isValidJob(value: unknown): value is Job {
     typeof value.runner !== "string" ||
     typeof value.started !== "string" ||
     typeof value.host !== "string" ||
+    !isOptionalString(value.job) ||
     !isOptionalString(value.conclusion)
   )
     return false;

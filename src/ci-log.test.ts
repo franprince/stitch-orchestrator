@@ -141,7 +141,7 @@ test("malformed or truncated ci-log.json falls back cleanly with Spanish error b
   }
 });
 
-test("non-string job conclusion and step result are rejected as invalid report without throwing", async () => {
+test("non-string job name, conclusion, and step result are rejected as invalid report without throwing", async () => {
   const dir = mkdtempSync(join(tmpdir(), "stitch-ci-log-types-"));
   try {
     const baseJob = {
@@ -194,7 +194,29 @@ test("non-string job conclusion and step result are rejected as invalid report w
     expect(badStepHtml).not.toContain('id="report-error" class="banner bad" role="alert" hidden');
     expect(badStepHtml).toContain("No se pudo leer el último informe de CI");
 
-    // In-progress reports from pc-ci can serialize conclusion/result as null.
+    const badJobNamePath = join(dir, "bad-job-name.json");
+    writeFileSync(
+      badJobNamePath,
+      JSON.stringify({
+        updated: 1_700_000_000_000,
+        jobs: [{ ...baseJob, job: { toString: null } }],
+        events: [],
+      }),
+    );
+    expect(await loadCiReport(badJobNamePath)).toEqual({
+      updated: 0,
+      jobs: [],
+      events: [],
+      error: true,
+    });
+    const badJobNameHtml = await ciDashboard("nonce-bad-job-name", badJobNamePath);
+    expect(badJobNameHtml).toContain('id="report-error"');
+    expect(badJobNameHtml).not.toContain(
+      'id="report-error" class="banner bad" role="alert" hidden',
+    );
+    expect(badJobNameHtml).toContain("No se pudo leer el último informe de CI");
+
+    // In-progress reports from pc-ci can serialize job/conclusion/result as null.
     const nullablePath = join(dir, "nullable.json");
     writeFileSync(
       nullablePath,
@@ -203,6 +225,7 @@ test("non-string job conclusion and step result are rejected as invalid report w
         jobs: [
           {
             ...baseJob,
+            job: null,
             host: "running",
             conclusion: null,
             steps: [{ name: "Paso pendiente", result: null }],
@@ -217,6 +240,7 @@ test("non-string job conclusion and step result are rejected as invalid report w
     const nullableHtml = await ciDashboard("nonce-null", nullablePath);
     expect(nullableHtml).toContain('id="report-error" class="banner bad" role="alert" hidden');
     expect(nullableHtml).toContain("En curso");
+    expect(nullableHtml).toContain("stitch-pc-1");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
