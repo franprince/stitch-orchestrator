@@ -5910,10 +5910,11 @@ function healthDetail(options = {}) {
   const alert = onboarding.some(([, info]) => info.error) || retryAt > 0 || !!degradedRollout;
   const workerLabel = $("worker-label").textContent;
   const workerValue =
-    (retryAt > 0 && workerLabel === "Límite de GitHub") ||
-    (degradedRollout && workerLabel === degradedRollout.label)
+    retryAt > 0 && workerLabel === "Límite de GitHub"
       ? span("orange", workerLabel)
-      : workerLabel;
+      : degradedRollout && workerLabel === degradedRollout.label
+        ? span(degradedRollout.color, workerLabel)
+        : workerLabel;
   const statusPanel = [
     fields(["Worker", workerValue], ["Último ciclo", date(data.worker.updated)]),
     ...(data.rollout ? [rolloutStatus(data.rollout)] : []),

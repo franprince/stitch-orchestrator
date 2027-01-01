@@ -393,3 +393,48 @@ test("healthDetail keeps normal rollout phases free of alert dots and severity c
   )[0];
   expect(rolloutForm.className).toBe("rollout-controls");
 });
+
+test("healthDetail colors the Worker label using each degraded rollout alert severity", () => {
+  for (const [phase, expectedColor, expectedLabel] of [
+    ["reverted", "pink", "Actualización revertida"],
+    ["offline", "orange", "Controlador sin respuesta"],
+  ] as const) {
+    const h = createRolloutPanelHarness(baseSnapshot({ rollout: sampleRollout(phase) }));
+    h.api.healthDetail();
+    const statusPanel = collectNodes(
+      h.elements.get("detail-content"),
+      (n) => n.id === "service-panel-status",
+    )[0];
+    const fieldsList = collectNodes(
+      statusPanel,
+      (n) => n.tagName === "DL" && n.className === "fields",
+    )[0];
+    const workerDtIndex = fieldsList.children.findIndex(
+      (n: any) => n.tagName === "DT" && n.children[0]?.textContent === "Worker",
+    );
+    expect(workerDtIndex).toBeGreaterThanOrEqual(0);
+    const workerDd = fieldsList.children[workerDtIndex + 1];
+    expect(workerDd?.tagName).toBe("DD");
+    const badge = workerDd.children[0];
+    expect(badge?.tagName).toBe("SPAN");
+    expect(badge?.className).toBe(expectedColor);
+    expect(badge?.children[0]?.textContent).toBe(expectedLabel);
+  }
+
+  const normal = createRolloutPanelHarness(baseSnapshot({ rollout: sampleRollout("draining") }));
+  normal.api.healthDetail();
+  const statusPanel = collectNodes(
+    normal.elements.get("detail-content"),
+    (n) => n.id === "service-panel-status",
+  )[0];
+  const fieldsList = collectNodes(
+    statusPanel,
+    (n) => n.tagName === "DL" && n.className === "fields",
+  )[0];
+  const workerDtIndex = fieldsList.children.findIndex(
+    (n: any) => n.tagName === "DT" && n.children[0]?.textContent === "Worker",
+  );
+  const workerDd = fieldsList.children[workerDtIndex + 1];
+  expect(workerDd?.children[0]?.tagName).toBeUndefined();
+  expect(workerDd?.children[0]?.textContent).toBe("Actualización del worker");
+});
