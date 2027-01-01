@@ -1598,6 +1598,12 @@ export class Dashboard {
       const wait = this.worker.projectCIWait(repo, held);
       return wait ? [{ repo, pr: wait.pr, until: wait.until, paused: paused(repo) }] : [];
     });
+    const inactiveRepos = reservedByRepo
+      .filter(
+        ({ repo }) => !active.some((b) => b.repo === repo) && !pc.some((p) => p.repo === repo),
+      )
+      .map(({ repo }) => repo);
+    const pendingByRepo = this.worker.findPendingForRepos(inactiveRepos);
     return {
       ...this.worker.activity.snapshot(),
       ...(this.worker.turns.planner && { usage: projectUsage(this.worker.q.db) }),
@@ -1639,7 +1645,7 @@ export class Dashboard {
       ),
       reservations: reservedByRepo.flatMap(({ repo, reserved, owner: currentOwner }) => {
         if (active.some((b) => b.repo === repo) || pc.some((p) => p.repo === repo)) return [];
-        const pending = this.worker.findPending(repo);
+        const pending = pendingByRepo.get(repo);
         const owner = pending ?? currentOwner;
         if (!owner) return [];
         const prs = owner.items
@@ -1698,7 +1704,9 @@ export class Dashboard {
     const session = this.sessions.get(sid);
     if (req.method === "GET" && path === "/dashboard/activity") {
       if (!session) return respond("", 401);
-      return json(this.activitySnapshot());
+      const snapshot = this.activitySnapshot();
+      const { now: _now, ...stable } = snapshot;
+      return conditionalJson(weakEtag(path, JSON.stringify(stable)), () => snapshot);
     }
     if (req.method === "GET" && path === "/dashboard/ci") {
       if (!session) return respond("", 401);
