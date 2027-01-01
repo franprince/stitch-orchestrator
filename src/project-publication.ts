@@ -1,10 +1,12 @@
 import type { Database } from "bun:sqlite";
+import { inspectConcurrency, maxBatchSize } from "./batch-limits";
 import { changesRequested, writablePR } from "./candidate";
+import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type API, publicationAccess } from "./github";
 import { singlePRWorkflow } from "./onboard";
 import { createVerifiedCommit, mergeTree } from "./original-pr";
-import { combinedTree, compatible } from "./project-batch";
+import { checkBatchSources, combinedTree, compatible } from "./project-batch";
 import { currentProject, projectMap } from "./project-registry";
 import { fullName, targets } from "./queue";
 import { LoopEffects } from "./review/receipts";
@@ -74,12 +76,7 @@ export async function publishSelection(
     base,
     ...sources.map(({ item }) => item.head_sha),
   ]);
-  if (
-    !head ||
-    !(await Promise.all(sources.map((s) => s.check()))).every(Boolean) ||
-    !(await live())
-  )
-    return;
+  if (!head || !(await checkBatchSources(sources)) || !(await live())) return;
   const ref = "refs/heads/" + branch;
   beforeRef();
   const tip = await api("git/refs", "POST", { ref, sha: head });
@@ -134,7 +131,7 @@ export async function absentSelection(api: API, b: Batch, branch: string) {
     !Number.isSafeInteger(b.started) ||
     Date.now() - b.started < 300000 ||
     !b.items.length ||
-    b.items.length > 4 ||
+    b.items.length > maxBatchSize ||
     b.items.some((i) => i.queuedReview || !i.branch?.startsWith("stitch/") || !oid.test(i.head_sha))
   )
     return false;
@@ -143,7 +140,7 @@ export async function absentSelection(api: API, b: Batch, branch: string) {
     api("pulls?state=all&head=" + GITHUB_OWNER + ":" + branch),
   ]);
   if (!Array.isArray(refs) || refs.length || !Array.isArray(prs) || prs.length) return false;
-  const pulls = await Promise.all(b.items.map((i) => api("pulls/" + i.pr)));
+  const pulls = await mapWithConcurrency(b.items, inspectConcurrency, (i) => api("pulls/" + i.pr));
   return (
     pulls.every((p, index) => {
       const item = b.items[index];

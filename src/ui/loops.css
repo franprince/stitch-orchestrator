@@ -1027,7 +1027,7 @@
   width: 14px;
   height: 14px;
 }
-@media (max-width: 1180px) {
+@media (max-width: 1320px) {
   .top .wrap {
     gap: 2.4vw;
   }
@@ -1037,6 +1037,8 @@
   .top .brand span {
     display: none;
   }
+}
+@media (max-width: 1180px) {
   .loop-row {
     gap: 10px;
   }
@@ -1071,8 +1073,17 @@
     min-width: 0;
     text-overflow: ellipsis;
   }
-  nav a .icon {
-    display: none;
+  nav {
+    gap: 10px;
+  }
+}
+@media (min-width: 761px) and (max-width: 860px) {
+  .top .wrap {
+    gap: 10px;
+  }
+  nav {
+    gap: 6px;
+    font-size: 12.5px;
   }
 }
 @media (max-width: 760px) {
