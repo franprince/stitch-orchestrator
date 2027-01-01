@@ -1370,14 +1370,23 @@ export class Metrics {
     stopped: (r: Repo) => boolean = () => false,
     request: typeof fetch = fetch,
     mode: "standard" | "loop" = "standard",
+    onTick?: () => Promise<void> | void,
   ) {
     if (this.stopping) return;
     const targets = typeof repos === "function" ? repos() : repos;
     const work = () => this.refresh(targets, stopped, request);
     await (this.activity ? this.activity.poll("Actualizar PRs y checks de GitHub", work) : work());
     if (this.stopping) return;
+    if (onTick) {
+      try {
+        await onTick();
+      } catch (error) {
+        console.warn("Scheduled sync hook deferred", sanitizeSyncError(error));
+      }
+    }
+    if (this.stopping) return;
     const delay =
       mode === "standard" ? 300_000 : this.idleInventory(targets, stopped) ? 120_000 : 60_000;
-    this.pollTimer = setTimeout(() => void this.poll(repos, stopped, request, mode), delay);
+    this.pollTimer = setTimeout(() => void this.poll(repos, stopped, request, mode, onTick), delay);
   }
 }

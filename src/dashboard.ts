@@ -33,6 +33,13 @@ import { batchSummaries, classify, Metrics, oldestPullFirst, type Row } from "./
 import type { GitHubLogin, ReturnPath } from "./oauth";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { dashboardPage, errorPage, loginPage } from "./page";
+import {
+  BillingRouteCache,
+  billingRepo,
+  bookmarkGroupStatus,
+  type PCStatusSnapshot,
+  pcQueueStatus,
+} from "./pc-status";
 import { PostMergeChecks } from "./post-merge";
 import { prBlocks, savePRBlock, uncertainWriteMs } from "./pr-blocks";
 import { integrationRows } from "./pr-maintenance";
@@ -378,6 +385,8 @@ export class Dashboard {
   wake = () => {};
   deploymentSource?: () => string;
   postMerge = new PostMergeChecks();
+  billingRoute = new BillingRouteCache();
+  pcQueueSeen = new Map<string, number>();
   onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
   loopApps?: LoopApps;
@@ -1484,6 +1493,38 @@ export class Dashboard {
       releases,
     };
   }
+  refreshBillingRoute(now = Date.now()) {
+    const scopes = this.scopes;
+    pcQueueStatus(this.worker.q.db, this.pcQueueSeen, scopes, now);
+    const controls = this.worker.controls.read();
+    return this.billingRoute.refresh({
+      repos: scopes,
+      policy: controls.projects?.[billingRepo]?.ci ?? "auto",
+      stopped: this.worker.controls.stopped(billingRepo),
+      now,
+    });
+  }
+  private bookmarkGroupWorkspace(): string {
+    if (!this.scopes.includes(billingRepo)) return "";
+    return this.loopApps?.workspaceFor(billingRepo) || this.loops?.workspaceFor(billingRepo) || "";
+  }
+  private pcStatusSnapshot(now = Date.now()): PCStatusSnapshot {
+    const scopes = this.scopes;
+    const inScope = scopes.includes(billingRepo);
+    const hasBillingState =
+      inScope && (this.billingRoute.hasActive(now) || this.billingRoute.isUnauthorized());
+    const policy = hasBillingState
+      ? (this.worker.controls.read().projects?.[billingRepo]?.ci ?? "auto")
+      : "";
+    const billing = hasBillingState ? this.billingRoute.snapshot(policy, now) : null;
+    const billingUnauthorized = hasBillingState && this.billingRoute.isUnauthorized(policy);
+    return {
+      billing,
+      ...(billingUnauthorized ? { billingUnauthorized: true as const } : {}),
+      queue: pcQueueStatus(this.worker.q.db, this.pcQueueSeen, scopes, now),
+      bookmarkGroup: bookmarkGroupStatus(this.worker.q.db, this.bookmarkGroupWorkspace()),
+    };
+  }
   private snapshotState() {
     // Deployments and post-merge checks are independent of the SQLite snapshot and its query cache.
     return {
@@ -1492,6 +1533,7 @@ export class Dashboard {
       deployments: directDeployments(this.scopes, this.deploymentSource),
       postMerge: this.postMerge.snapshot(this.scopes),
       dependabot: dependencyStatus(this.worker.q.db, this.repos, this.batchRepos),
+      pcStatus: this.pcStatusSnapshot(),
     };
   }
   snapshot(csrf: string, state = this.snapshotState()) {
@@ -1525,6 +1567,7 @@ export class Dashboard {
       deployments: state.deployments,
       postMerge: Object.keys(state.postMerge).length ? state.postMerge : undefined,
       dependabot: state.dependabot,
+      pcStatus: state.pcStatus,
       apiQuotas: apiQuotas.snapshot(),
       githubRetryAt: githubRetryAt(),
       csrf,
@@ -1762,6 +1805,7 @@ export class Dashboard {
           JSON.stringify(state.deployments ?? null),
           JSON.stringify(state.postMerge),
           JSON.stringify(state.dependabot),
+          JSON.stringify(state.pcStatus),
           String(apiQuotas.revision),
           String(githubRetryAt()),
           session.csrf,

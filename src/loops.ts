@@ -310,6 +310,10 @@ export class Loops {
   private retryAt(now = Date.now()) {
     return stitchBackoffUntil(this.db, now);
   }
+  workspaceFor(repo: string): string {
+    if (!this.repos.includes(repo)) return "";
+    return this.boards.get(repo)?.board.workspace || "";
+  }
   private unseen() {
     return this.activeOrdersStmt
       .all()

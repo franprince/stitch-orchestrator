@@ -719,3 +719,13 @@ export function batchPublisher(repo: string, id: string, request = fetch): API {
     throw Error("Invalid integration operation");
   };
 }
+
+// Read-only Actions variable lookup for a repository's 1-hour direct PC billing window.
+export function billingVariableAPI(repo: Repo, request = fetch): API {
+  const api = repository(repo, request, true);
+  return (path, method = "GET", body) => {
+    if (method !== "GET" || body || path !== "actions/variables/STITCH_PC_BILLING")
+      throw Error("Invalid billing variable read");
+    return api(path);
+  };
+}

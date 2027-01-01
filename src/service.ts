@@ -454,7 +454,13 @@ if (cmd === "refresh-release") {
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Discover PRs for every import, regardless of integration capabilities.
     panel.metrics.activity = worker.activity;
-    void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? "loop" : "standard");
+    void panel.metrics.poll(
+      () => panel.scopes,
+      stopped,
+      fetch,
+      panel.loops ? "loop" : "standard",
+      () => panel.refreshBillingRoute(),
+    );
   }
   const releaseHistory =
     process.env.GITHUB_TOKEN && panel.login.ready

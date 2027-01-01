@@ -6711,6 +6711,45 @@ test("a freshly reviewed individual keeps its handoff ahead of a different repai
   }
 });
 
+test("an active integration group does not admit queued separate PRs for inspection or repair", async () => {
+  const { s, effects, insert, tick, review } = bookmarkCodexRotation();
+  const now = Date.now();
+  new ProjectBatch(s.db, effects, "bookmark-save", "w", 4, () => true);
+  s.db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    "bookmark-save",
+    "w",
+    JSON.stringify({
+      active: {
+        id: "g1",
+        base,
+        pr: 20,
+        head: "d".repeat(40),
+        members: [{ pr: 8, sha: head }],
+        created: now,
+      },
+      separate: [{ pr: 9, sha: head }],
+    }),
+  ]);
+  insert(8, "approve");
+  insert(9, "repair");
+  const inspected: number[] = [];
+  let advanced = false;
+  review.inspect = async (_repo, _board, t, _row, _block, _current, _verified, { group }) => {
+    inspected.push(t.pr!);
+    if (group) {
+      group.advance = async () => {
+        advanced = true;
+      };
+    }
+    if (t.pr === 9) return { action: "repair", note: "fix", verified: true };
+    return { action: "hold", note: "active group member" };
+  };
+  await tick(1);
+  expect(inspected).toEqual([8]);
+  expect(s.messages).toHaveLength(0);
+  expect(advanced).toBeTrue();
+});
+
 test("an unrelated repair cannot discard a ready single source or verified individual check", async () => {
   for (const mode of ["ready", "billing", "early", "new-base", "missing", "lost"]) {
     const { s, effects, insert, tick, review } = bookmarkCodexRotation();

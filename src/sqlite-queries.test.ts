@@ -590,6 +590,11 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     githubOwner: "franprince",
     repoSlugs: { "brave-video-downloader": "video-downloader-plugin" },
     dependabot: { active: [], recent: [], deferredRepos: [] },
+    pcStatus: {
+      billing: null,
+      queue: { count: 0, oldestSince: null, items: [] },
+      bookmarkGroup: null,
+    },
     apiQuotas: apiQuotas.snapshot(),
     githubRetryAt: 0,
     csrf: "csrf-token",

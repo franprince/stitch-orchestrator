@@ -462,7 +462,7 @@ export class LoopCycle {
         ? independentReviews(board).map((t) => t.id)
         : [],
     );
-    if (group?.integrating) relevant = relevant.filter((t) => t.pr && group.description(t.pr));
+    if (group?.integrating) relevant = relevant.filter((t) => t.pr && group.activeMember(t.pr));
     else if (selected) relevant = [selected, ...relevant.filter((t) => peers.has(t.id))];
     else if (owner !== undefined) return;
     const now = Date.now();
