@@ -356,8 +356,6 @@ test.each([
   const green = mode === "recheck" || mode.startsWith("green-");
   const conclusion = green ? "success" : "failure";
   pulls[0].base.sha = base;
-  if (mode === "source-hold") pulls[0].labels.push({ name: "hold" });
-  if (mode === "source-review") pulls[1].requested_reviewers = ["owner"];
   held.items.pop();
   held.recovery!.pop();
   held.message = selectedCIFailure;
@@ -368,7 +366,7 @@ test.each([
   if (mode === "manual") held.manual = true;
   if (mode === "pending") held.publication = "sending";
   const p = {
-    ...pulls[1],
+    ...structuredClone(pulls[1]),
     number: 42,
     user: { login: mode === "other" ? "other" : "franprince" },
     head: {
@@ -381,11 +379,17 @@ test.each([
     mergeable_state: green ? "clean" : "unstable",
   };
   if (mode === "review") state.changes = true;
+  if (mode === "source-hold") pulls[0].labels.push({ name: "hold" });
+  if (mode === "source-review") pulls[1].requested_reviewers = ["owner"];
   if (mode === "requested") p.requested_reviewers = ["owner"];
   if (mode === "fork") p.head.repo.full_name = "elsewhere/fork";
   if (mode === "merged") p.merged = true;
   if (mode === "removed") q.db.run("UPDATE project_registry SET status='removed'");
   const pcRun = mode.startsWith("green-pc") || mode === "prior-pc" || mode === "same-run";
+  if (pcRun) {
+    Object.assign(p.base.repo, { private: true });
+    p.labels.push({ name: "stitch-ci-pc" });
+  }
   if (pcRun && mode !== "green-pc-receipt")
     held.pc = { run: mode === "same-run" ? 77 : 76, attempt: 1, checkIds: [75] };
   const run = {
