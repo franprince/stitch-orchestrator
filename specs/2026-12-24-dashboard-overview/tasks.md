@@ -226,9 +226,22 @@ Verified locally with strict Biome checks (`bun run check`), TypeScript (`bun ru
 - [x] Verify held dependency PRs, reason changes, interrupted pagination, concurrent reconciliation, job ordering and incomplete workflow evidence (47).
 - [x] Verify Loop failures, accepted manual actions and release wait transitions. Align dashboard and operator guidance (48).
 
-## PC backup, billing window, and Bookmark Save batching visibility (49–50)
+## Task view grouping and navigation (43)
 
-- [x] Add read-only `billingVariableAPI` (`src/github.ts`), `BillingRouteCache`, `pcQueueStatus`, and `bookmarkGroupStatus` (`src/pc-status.ts`), wire scheduled polling via `Metrics.poll` `onTick` (`src/metrics.ts`, `src/service.ts`), expose `pcStatus` in `Dashboard.snapshot()` and `/dashboard/data` ETag (`src/dashboard.ts`), and distinguish `waiting`, `active`, `reviewUntil`, and `separate` states in `ProjectBatch.description(pr)` (`src/project-batch.ts`) (49).
-- [x] Render **Respaldo en PC y lotes** in **Estado del servicio** and the inline billing-window callout in **Configuración → Proyectos → CI de pull requests** (`src/ui/panel.js`), including an in-dialog timer (`schedulePcStatusRefresh` / `clearPcStatusTimer`) that updates queue age, the 5-minute warning transition, billing expiry, and batching/solo countdowns while the dialog stays open and cleans up on close or replacement (50).
-- [x] Update `README.md`, `tools/pc-ci/README.md`, `src/page.ts` dashboard `#help`, and Chōwa specifications (`specs/2026-12-24-dashboard-overview/` and `specs/2026-12-23-managed-ci/`) while keeping `tools/pc-ci/` host scripts and systemd units untouched (49, 50).
+- [x] Join only the PRs of an active batch into one path. List other PRs held by the same reason in one row without a shared path (43).
+- [x] Verify separate owners, live reasons, unlinked tasks and expanding and collapsing PR lists (43).
+- [x] Add the **Tareas** tab to the main navigation and the help entry (43).
+- [x] Keep the header within the window with five tabs from 360 to 1440 px (43).
+
+Strict Biome and TypeScript checks and the full Bun suite passed locally. In Chromium with the sample preview, an active batch of four PRs kept its joined path, nine groups of waiting PRs showed their count without lines or a path, and the **Tareas** tab was marked as current. The page had no horizontal overflow at 360, 760, 762, 768, 860, 861, 1024, 1181, 1320 and 1321 px. Not checked against production data or with a signed-in session.
+
+## Loop history across planning passes
+
+- [x] Verify the same remote board through planning, recovery and an actual task change on both roles.
+
+## PC backup, billing window, and Bookmark Save batching visibility (50–51)
+
+- [x] Add read-only `billingVariableAPI` (`src/github.ts`), `BillingRouteCache`, `pcQueueStatus`, and `bookmarkGroupStatus` (`src/pc-status.ts`), wire scheduled polling via `Metrics.poll` `onTick` (`src/metrics.ts`, `src/service.ts`), expose `pcStatus` in `Dashboard.snapshot()` and `/dashboard/data` ETag (`src/dashboard.ts`), and distinguish `waiting`, `active`, `reviewUntil`, and `separate` states in `ProjectBatch.description(pr)` (`src/project-batch.ts`) (50).
+- [x] Render **Respaldo en PC y lotes** in **Estado del servicio** and the inline billing-window callout in **Configuración → Proyectos → CI de pull requests** (`src/ui/panel.js`), including an in-dialog timer (`schedulePcStatusRefresh` / `clearPcStatusTimer`) that updates queue age, the 5-minute warning transition, billing expiry, and batching/solo countdowns while the dialog stays open and cleans up on close or replacement (51).
+- [x] Update `README.md`, `tools/pc-ci/README.md`, `src/page.ts` dashboard `#help`, and Chōwa specifications (`specs/2026-12-24-dashboard-overview/` and `specs/2026-12-23-managed-ci/`) while keeping `tools/pc-ci/` host scripts and systemd units untouched (50, 51).
 - [x] Verify unit, snapshot, and live-timer regression tests, strict Biome and TypeScript checks, and local preview rendering (distinct from production rollout, which remains a separate manual step after CI and merge to `develop`).

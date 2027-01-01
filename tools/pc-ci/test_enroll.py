@@ -92,6 +92,44 @@ class Managed(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_loop_refresh_accepts_only_the_latest_runs_old_base_once(self):
+        self.pr["head"]["ref"] = self.run["head_branch"] = "stitch/import"
+        self.pr["base"]["sha"] = "d" * 40
+        self.run["pull_requests"] = [dict(self.pr, base=dict(self.pr["base"]))]
+        q = dict(repo=self.repo, pr=13, head=self.head, base=self.base, branch="stitch/import",
+                 refresh=76, id="c" * 64)
+        self.assertFalse(agent.current(q, self.pr))
+        self.assertEqual(agent.loop_check(q, self.get), "refresh")
+        for obj, key, value in [
+            (self.pr["base"], "sha", "e" * 40), (self.pr["head"], "sha", "f" * 40),
+            (self.pr, "labels", [{"name": "hold"}]), (q, "refresh", 75),
+            (self.run, "status", "in_progress"), (self.run, "head_branch", "stitch/other"),
+            (self.data["/branches/develop"]["commit"], "sha", "f" * 40),
+            (self.data["/contents/" + enroll.WORKFLOW + "?ref=" + self.base], "sha", "changed"),
+        ]:
+            with self.subTest(key=key, value=value), patch.dict(obj, {key: value}):
+                self.assertIsNone(agent.loop_check(q, self.get))
+
+        directory = dict(projects=[self.repo], loopChecks=[q])
+        self.data["/labels?per_page=100"] = [dict(name="stitch-ci")]
+
+        def moved(repo, path):
+            if path == "/labels?per_page=100":
+                self.data["/branches/develop"]["commit"]["sha"] = "f" * 40
+            return self.api(repo, path)
+
+        with patch.object(agent, "HOME", pathlib.Path(self.home.name)), patch.object(
+                agent, "queue", return_value=directory):
+            with patch.object(agent, "api", side_effect=moved):
+                self.assertFalse(agent.process_loop(q))
+            self.data["/branches/develop"]["commit"]["sha"] = self.base
+            with patch.object(agent, "api", side_effect=self.api):
+                self.assertTrue(agent.process_loop(q))
+            with patch.object(agent, "api") as api:
+                self.assertFalse(agent.process_loop(q))
+                api.assert_not_called()
+        self.assertEqual(self.writes, [("POST", "/issues/13/labels", {"labels": ["stitch-ci"]})])
+
     def test_loop_confirmation_requires_exact_refusal_and_full_clean_replacement(self):
         branch = "stitch/import"
         self.pr["head"]["ref"] = self.run["head_branch"] = branch
@@ -139,6 +177,8 @@ class Managed(unittest.TestCase):
         if method == "GET":
             return self.get(path)
         self.writes.append((method, path, data))
+        if path == "/issues/13/labels":
+            return {}
         if path == "/git/refs":
             self.assertEqual(data, dict(ref="refs/heads/" + enroll.SETUP, sha=self.base))
             return {}

@@ -38,6 +38,7 @@ const compact = (html: string) => html.replace(/>\n[ \t]+</g, "><").replace(/\n[
 
 const navigation = compact(`<nav aria-label="Panel">
   <a href="#resumen">${icon("dashboard")}Resumen</a>
+  <a href="#tareas">${icon("layers")}Tareas</a>
   <a href="#loops">${icon("loops")}Loops</a>
   <a href="#prs">${icon("pull")}Pull requests</a>
   <a href="#releases">${icon("rocket")}Releases</a>
@@ -317,8 +318,8 @@ const help = compact(`<dialog id="help" aria-labelledby="guide">
             <p>En la PC, <code>python3 ~/.local/share/stitch-ci/timings.py --actions</code> muestra los tiempos por job y las pausas del monitor.</p>
             <div class="help-details-body">
               <p>Con el monitor activo, la PC espera un minuto seguido por debajo de 76 °C antes de iniciar cada VM. Ajusta la VM entre 2 y 6 GiB según la memoria libre, espera para iniciarla si hay menos de 4 GiB disponibles y pausa el trabajo a los 80 °C. En PRs y lotes de Loop con CI administrado, si solo fallan pruebas de Vitest por timeout durante una pausa térmica comprobada, Stitch puede repetir el CI una vez. Espera un minuto por debajo de 76 °C y exige que el nuevo intento pase. Si la PC descarta el reintento, Stitch procesa el fallo en el ciclo siguiente. Si falta información, espera hasta diez minutos desde el fallo.</p>
-              <p>Loop agrupa hasta cuatro PRs compatibles en la misma etapa. Si puede formar lote, solo espera hasta cinco minutos por otro PR cuando el primero aún no pasó la revisión ni el CI. Conserva el plazo para el mismo PR, commit y base.</p>
-              <p>El CI conjunto exige aprobación de todo el lote sobre la misma base. El plazo es de una hora desde la última espera confirmada de la PC y de 24 horas en total.</p>
+              <p>Loop agrupa PRs compatibles en la misma etapa según el límite (1 a 15). Si puede formar lote y aún no pasó revisión ni CI, espera hasta cinco minutos por otro PR. Conserva el plazo por PR, commit y base. Si falla la rutina de alcance, reintenta a los cinco minutos.</p>
+              <p>El CI conjunto exige todo el lote aprobado sobre la misma base. Plazos de una hora desde la última espera confirmada de la PC y 24 horas en total.</p>
               <p>Si Stitch actualiza el PR individual con develop, reserva su turno hasta 15 minutos para la nueva revisión. El commit requiere aprobación y CI propios. Un rechazo de facturación verificado habilita el CI directo en la PC durante una hora para PRs de Loop, salvo en <strong>Solo GitHub</strong>.</p>
               <p>Si falta evidencia en una tarea fallida o sigue pendiente una prueba tras la aclaración, el worker puede pedir cambios a la tarea original después de 15 minutos. Comprueba la entrega del pedido anterior y registra cada envío por commit. Si la tarea terminó con la revisión en espera, puede recordar una vez una prueba pendiente. Si se retira una edición ajena en pruebas, verifica la reversión y exige cobertura de la tarea original. Un fallo al instalar dependencias impide integrar hasta que pasen las pruebas.</p>
               <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
@@ -374,12 +375,12 @@ const help = compact(`<dialog id="help" aria-labelledby="guide">
         <header class="help-panel-head">
           <span class="help-topic-badge" aria-hidden="true">PRs e integración</span>
           <h3>PRs e integración</h3>
-          <p class="help-lead">Seguí el recorrido de cada PR desde la cola hasta develop y la release a main.</p>
+          <p class="help-lead">Seguí cada PR hasta develop y main. En Tareas solo se unen PRs de un lote activo.</p>
         </header>
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad en vivo</h4>
-            <p>La actividad se actualiza cada 5 segundos y los merges cada minuto. En <strong>Proyectos</strong>, usá <strong>Mostrar detalle</strong> u <strong>Ocultar detalle</strong>. Se recuerda tu elección. Abrí un proyecto para ver sus operaciones. <strong>Registro</strong> muestra consultas en curso y omite ciclos sin novedades. Al bajar aparece <strong>Pausado</strong>. Usá <strong>Ir al inicio</strong> para retomar las novedades. Sin conexión queda la última lectura.</p>
+            <p>Actividad cada 5 segundos y merges cada minuto. <strong>Proyectos</strong> recuerda si elegís Mostrar detalle u Ocultar detalle. Abrí uno para ver sus operaciones. <strong>Registro</strong> muestra consultas en curso y omite ciclos sin novedades. Al bajar aparece <strong>Pausado</strong>. Usá <strong>Ir al inicio</strong> para retomar las novedades. Sin conexión queda la última lectura.</p>
             ${reviewHelp.parallel}
           </article>
           <article class="help-card" data-help-item>

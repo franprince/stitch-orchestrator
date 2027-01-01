@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
+import { inspectConcurrency, maxBatchSize } from "./batch-limits";
 import { type Item, inspectSource, reviewable, screenedBlob, writablePR } from "./candidate";
+import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type API, batchPublisher, loopPullAPI } from "./github";
 import { loopCI } from "./loop-ci";
@@ -13,7 +15,10 @@ import { fingerprint, type LoopEffects } from "./review/receipts";
 import { batchExclusion, inspectionOnly, largeChange } from "./review/review-model";
 import { oid } from "./review-patch";
 
-export const reviewWindow = 4;
+// Keep some lookahead for overlapping files even in small batches.
+export function reviewWindow(size: number) {
+  return Math.min(maxBatchSize, Math.max(4, size));
+}
 export const collectMs = 5 * 60000;
 const individualMs = 45 * 60000;
 export const separateMs = individualMs;
@@ -48,6 +53,11 @@ export type Approved = {
   check: () => Promise<unknown>;
   refresh?: (previous: string) => Promise<boolean>;
 };
+export async function checkBatchSources(sources: Approved[]) {
+  return (await mapWithConcurrency(sources, inspectConcurrency, (source) => source.check())).every(
+    Boolean,
+  );
+}
 type Member = { pr: number; sha: string };
 type Individual = Member & { reviewUntil?: number };
 type Group = {
@@ -123,47 +133,52 @@ export function hasIndividualTurn(
 }
 
 type Candidate = Pick<Approved, "item" | "base">;
-// Run the same compatibility check on inventory and on approved inputs. Try each
-// subset so one large or overlapping change cannot strand a compatible set.
+// Prefer earlier peers on ties. Skip incompatible prefixes and stop once
+// no remaining combination can improve the best selection.
 export function compatible<T extends Candidate>(offers: T[], size: number, anchorFirst = false) {
-  const candidates = offers.slice(0, reviewWindow);
+  const candidates = offers.slice(0, reviewWindow(size));
+  const group: T[] = [];
   let best: T[] = [];
-  for (let mask = 1; mask < 1 << candidates.length; mask++) {
-    if (anchorFirst && !(mask & 1)) continue;
-    const subset = candidates.filter((_, i) => mask & (1 << i));
-    if (subset.length > best.length && subset.length <= size && fits(subset)) best = subset;
+  function search(start: number) {
+    if (group.length > best.length) best = group.slice();
+    for (let i = start; i < candidates.length; i++) {
+      if (best.length >= size || group.length + candidates.length - i <= best.length) break;
+      if (anchorFirst && !group.length && i > 0) break;
+      const candidate = candidates[i];
+      if (!canAppend(group, candidate)) continue;
+      group.push(candidate);
+      search(i + 1);
+      group.pop();
+    }
   }
+  search(0);
   return best;
 }
-function fits(offers: Candidate[]) {
-  const group: Candidate[] = [];
-  for (const candidate of offers) {
-    const { item, base } = candidate;
-    if (
-      !item.paths.length ||
-      item.incomplete ||
-      item.conflict ||
-      item.exampleBlobs ||
-      inspectionOnly(item) ||
-      item.paths.some((p) => !reviewable(p) && !screenedBlob(item, p)) ||
-      !Number.isSafeInteger(item.lines) ||
-      item.lines! < 0 ||
-      !item.branch?.startsWith("stitch/") ||
-      item.branch.startsWith("stitch/integration-")
-    )
-      return false;
-    if (
-      group.length &&
-      (group[0].base !== base ||
-        group.some((x) => x.item.pr === item.pr || x.item.head_sha === item.head_sha) ||
-        batchExclusion(
-          group.map((x) => x.item),
-          item,
-        ))
-    )
-      return false;
-    group.push(candidate);
-  }
+function canAppend(group: Candidate[], candidate: Candidate) {
+  const { item, base } = candidate;
+  if (
+    !item.paths.length ||
+    item.incomplete ||
+    item.conflict ||
+    item.exampleBlobs ||
+    inspectionOnly(item) ||
+    item.paths.some((p) => !reviewable(p) && !screenedBlob(item, p)) ||
+    !Number.isSafeInteger(item.lines) ||
+    item.lines! < 0 ||
+    !item.branch?.startsWith("stitch/") ||
+    item.branch.startsWith("stitch/integration-")
+  )
+    return false;
+  if (
+    group.length &&
+    (group[0].base !== base ||
+      group.some((x) => x.item.pr === item.pr || x.item.head_sha === item.head_sha) ||
+      batchExclusion(
+        group.map((x) => x.item),
+        item,
+      ))
+  )
+    return false;
   return true;
 }
 
@@ -198,7 +213,10 @@ export async function combinedTree(api: API, offers: Approved[]) {
     if (merged.base !== base) return { offer, previous: merged.base };
     return tree(api, merged.tree);
   };
-  const [origin, ...incomingTrees] = await Promise.all([baseTree(), ...offers.map(offerTree)]);
+  const [origin, incomingTrees] = await Promise.all([
+    baseTree(),
+    mapWithConcurrency(offers, inspectConcurrency - 1, offerTree),
+  ]);
   if (incomingTrees.some((t) => !t)) return;
   const stale = incomingTrees.flatMap((t) => (t && "offer" in t ? [t] : []));
   if (stale.length) return stale;
@@ -366,7 +384,7 @@ export class ProjectBatch {
       this.setTurn(next);
   }
 
-  // Read at most four sources. Only metadata is used to choose the group.
+  // Use only source metadata to choose the group.
   // Review and publication independently verify the live inputs.
   async select(
     candidates: Member[],
@@ -395,8 +413,10 @@ export class ProjectBatch {
     if (!this.current() || signal?.aborted) return "stale";
     const selection = [first];
     if (this.multiple && (candidates.length > 1 || collect)) {
-      const inputs = await Promise.all(
-        candidates.slice(0, reviewWindow).map(async ({ pr, sha }) => {
+      const inputs = await mapWithConcurrency(
+        candidates.slice(0, reviewWindow(this.size)),
+        inspectConcurrency,
+        async ({ pr, sha }) => {
           try {
             const source = await inspectSource(client(this.repo, pr, sha), this.repo, pr, sha, {
               signal,
@@ -406,7 +426,8 @@ export class ProjectBatch {
           } catch {
             // A failed speculative read cannot admit a peer or start its review.
           }
-        }),
+        },
+        () => !this.current() || !!signal?.aborted,
       );
       if (!this.current() || signal?.aborted) return "stale";
       if (inputs[0]) {
@@ -548,7 +569,7 @@ export class ProjectBatch {
       );
     // Do not let a stream of smaller pairs displace an older solo source.
     // An unusable source cannot anchor a batch.
-    const start = offers.findIndex((o) => fits([o]));
+    const start = offers.findIndex((o) => canAppend([], o));
     return start < 0
       ? []
       : compatible(offers.slice(start), this.size, !this.state.separate?.length);
@@ -702,12 +723,7 @@ export class ProjectBatch {
       // Decide once, before handing the selected sources to a writer. A
       // previous combined PR always stays with the publisher that opened it.
       if (admit && (chosen.length > 1 || this.collected(first))) {
-        if (
-          !this.current() ||
-          !(await Promise.all(chosen.map((o) => o.check()))).every(Boolean) ||
-          !this.current()
-        )
-          return;
+        if (!this.current() || !(await checkBatchSources(chosen)) || !this.current()) return;
         if (chosen.length === 1) {
           state.separate = [member(first)];
           state.since = this.now;
@@ -815,9 +831,7 @@ export class ProjectBatch {
     }
     const head = g.head!;
     const checkSources = async () =>
-      complete &&
-      (await Promise.all(offered.map((o) => o.check()))).every(Boolean) &&
-      (await current());
+      complete && (await checkBatchSources(offered)) && (await current());
     if (!g.pr) {
       if (!(await checkSources()) || !(await trustedCI(api, g.base, head)) || !this.current())
         return;

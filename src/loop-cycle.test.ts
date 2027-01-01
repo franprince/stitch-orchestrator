@@ -6585,7 +6585,7 @@ function bookmarkCodexRotation(
       board: s.board,
       tasks: s.board.tasks,
       history,
-      claimReview: () => ++claims <= 4,
+      claimReview: () => ++claims <= Math.max(4, batchSize),
       current: () => true,
     });
     expect(claims).toBe(expected);
@@ -6789,6 +6789,7 @@ test("an unrelated repair cannot discard a ready single source or verified indiv
 test("a compatible group reaches selection before an unrelated repair can take the turn", async () => {
   const scenarios = [
     { mode: "ready", claims: 4, expected: [8, 9, 11, 12] },
+    { mode: "five", claims: 5, expected: [8, 9, 11, 12, 13] },
     { mode: "changed", claims: 3, expected: [8, 9] },
     { mode: "overlap", claims: 1, expected: [8] },
     { mode: "missing", claims: 4, expected: [8, 11, 12] },
@@ -6797,7 +6798,7 @@ test("a compatible group reaches selection before an unrelated repair can take t
   for (const { mode, claims, expected } of scenarios) {
     const { s, effects, insert, tick, rows, review } = bookmarkCodexRotation(
       "bookmark-save",
-      4,
+      mode === "five" ? 5 : 4,
       (n) => "src/" + (mode === "overlap" ? 8 : n) + ".ts",
     );
     const sha = (n: number) => n.toString(16).padStart(40, "0");
@@ -6806,9 +6807,10 @@ test("a compatible group reaches selection before an unrelated repair can take t
     insert(9, "approve", sha(9));
     insert(10, mode === "changed" ? "approve" : "repair", sha(10));
     if (mode === "changed") s.board.tasks = s.board.tasks.filter((t) => t.pr! <= 10);
-    // The fixed group must start with four peers at the same stage even
+    // The fixed group must start with peers at the same stage even
     // when one of them later fails to offer a fresh approval.
-    if (mode === "ready" || mode === "missing") {
+    if (mode === "five") insert(13, "approve", sha(13));
+    if (mode === "ready" || mode === "missing" || mode === "five") {
       insert(11, "approve", sha(11));
       insert(12, "approve", sha(12));
     }

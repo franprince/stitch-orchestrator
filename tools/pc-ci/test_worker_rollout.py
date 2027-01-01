@@ -24,14 +24,14 @@ class Evidence(unittest.TestCase):
     @patch("agent.current", return_value=True)
     def test_reservation_during_loop_refresh_prevents_label_dispatch(self, current, check):
         repo = agent.OWNER + "/garden"
-        q = dict(repo=repo, pr=12, id=HEAD)
+        q = dict(repo=repo, pr=12, id=BEFORE, refresh=76)
         directory = dict(projects=[repo], loopChecks=[q])
         with tempfile.TemporaryDirectory() as root, patch("agent.HOME", Path(root)), \
                 patch("agent.queue", side_effect=[directory, dict(unavailable=True)]), \
                 patch("agent.api", side_effect=[[dict(name="stitch-ci")], dict(mergeable=True, labels=[])]) as api:
             self.assertFalse(agent.process_loop(q))
             self.assertEqual(api.call_count, 2)
-            self.assertFalse((Path(root) / "dispatched" / ("refresh-" + HEAD)).exists())
+            self.assertFalse((Path(root) / "dispatched" / ("refresh-" + q["id"])).exists())
 
     @patch("agent.MANAGED", set())
     @patch("agent.NATIVE", set())

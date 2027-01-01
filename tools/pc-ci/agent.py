@@ -800,14 +800,18 @@ def postmerge_step(schedule):
 
 
 
-def loop_check(request, get):
+def loop_check(request, get, *, pull=None):
     """Verify only the pinned Loop workflow. Refuse partial or unrelated results."""
     q = dict(request, loop=True, workflow=WORKFLOW, jobs=VERIFY)
     if (q["repo"] not in MANAGED or target_base(q) != "develop"
             or not re.fullmatch("[0-9a-f]{64}", q["id"])):
         return
-    pr = get("/pulls/%d" % q["pr"])
-    if (not current(q, pr) or pr["mergeable"] is not True
+    pr = pull if pull is not None else get("/pulls/%d" % q["pr"])
+    # A refresh can still show the base of the previous run on the PR.
+    # Bind that snapshot to the latest run below. Confirmation stays exact.
+    snapshot = pr["base"]["sha"]
+    expected = dict(q, base=snapshot) if "refresh" in q else q
+    if (not current(expected, pr) or pr["mergeable"] is not True
             or get("/branches/develop")["commit"]["sha"] != q["base"]):
         return
     path = "/contents/" + WORKFLOW + "?ref="
@@ -827,7 +831,8 @@ def loop_check(request, get):
         old = latest["pull_requests"]
         if len(old) == 1 and latest["id"] == q["refresh"]:
             base = old[0]["base"]["sha"]
-            if base != q["base"] and same_run(dict(q, base=base), latest):
+            if (base != q["base"] and re.fullmatch("[0-9a-f]{40}", base)
+                    and snapshot in (base, q["base"]) and same_run(dict(q, base=base), latest)):
                 return "refresh"
         return
     retry = q["original"].get("thermal")
@@ -902,6 +907,11 @@ def loop_check(request, get):
 
 def process_loop(request):
     repo = request["repo"]
+    if not re.fullmatch("[0-9a-f]{64}", request["id"]):
+        return False
+    receipt = HOME / "dispatched" / ("refresh-" + request["id"])
+    if "refresh" in request and receipt.exists():
+        return False
     action = loop_check(request, lambda path: api(repo, path))
     if not action:
         return False
@@ -917,15 +927,13 @@ def process_loop(request):
         return True
     # Trigger the ordinary hosted workflow once per new base. Only the
     # existing verified billing path can request a runner.
-    folder = HOME / "dispatched"
-    folder.mkdir(mode=0o700, exist_ok=True)
-    receipt = folder / ("refresh-" + request["id"])
+    receipt.parent.mkdir(mode=0o700, exist_ok=True)
     if receipt.exists():
         return False
     label = "stitch-ci"
     exists = any(entry["name"] == label for entry in api(repo, "/labels?per_page=100"))
     pr = api(repo, "/pulls/%d" % request["pr"])
-    if not current(request, pr) or pr["mergeable"] is not True or not offered():
+    if loop_check(request, lambda path: api(repo, path), pull=pr) != "refresh" or not offered():
         return False
     if not exists:
         api(repo, "/labels", {"name": label, "color": "2451a4"}, "POST")

@@ -80,7 +80,7 @@ type DisplayTask = LoopTask & {
   readyForReview?: boolean;
   prStatus?: LoopPRStatus;
 };
-type Snapshot = { board: Board; at: number; error?: string; readFailed?: boolean };
+type Snapshot = { board: Board; work?: string; at: number; error?: string; readFailed?: boolean };
 
 const manualEvents = {
   archived: "Tareas archivadas",
@@ -1340,13 +1340,15 @@ export class Loops {
         }
         if (!repoDismissalErrors.size) this.dismissalErrors.delete(repo);
       }
-      this.boards.set(repo, { board, at: Date.now() });
+      // Planning annotates the board in place after sync.
+      const work = boardWork(board);
+      this.boards.set(repo, { board, at: Date.now(), work });
       this.syncRevision++;
       if (previous?.readFailed)
         this.activity?.record(repo + " · Sincronización de Loop restablecida");
       if (
-        previous
-          ? boardWork(previous.board) !== boardWork(board)
+        previous?.work !== undefined
+          ? previous.work !== work
           : board.tasks.length || board.solutions.length || board.waiting?.length
       ) {
         this.activity?.record(repo + " · Tareas de Loop actualizadas");
@@ -1378,6 +1380,7 @@ export class Loops {
       this.boards.set(repo, {
         board: previous?.board ?? { workspace: "", goals: [], solutions: [], tasks: [] },
         at: previous?.at ?? 0,
+        work: previous?.work,
         readFailed: true,
         error:
           err instanceof WrongProject

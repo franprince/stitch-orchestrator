@@ -70,7 +70,7 @@ An active group owns the repository until its CI and integration finish. Only it
 
 A queued PC review must wait while its own task is active, or while ownership cannot be verified, including after restart. Independent read-only reviews share the global capacity limit.
 
-Revalidate the members selected for review before handing the batch to CI. Keep the one-project turn, all current-source checks and the limit of four reviewed sources. An old approval or an overlapping pair cannot defer a repair on its own.
+Revalidate the members selected for review before handing the batch to CI. Keep the one-project turn, all current-source checks and the configured batch limit. An old approval or an overlapping pair cannot defer a repair on its own.
 
 An individual CI reservation with fresh approval after a worker sync must reach selection before any other task can take the turn. Do not start another task on the same repository while an individual reservation is live or after dispatching feedback until a successful board read. Other repositories remain eligible. A reservation alone never authorizes CI or a merge.
 
@@ -91,6 +91,12 @@ Resolve the authorized integration path and required checks before interpreting 
 3. Only an independently authorized direct Loop merge outside batch integration can use [verified absence of CI](../2026-12-22-loops-to-great/spec.md#acceptance) under criteria 4 and 15. The worker default does not apply to this path. If the path, requirements or evidence are unknown, wait.
 
 The reviewed workflow determines managed PC eligibility. A pinned fallback, direct execution, release verification or preparation privilege requires its own authorization.
+
+## Managed refresh and configured Loop batches
+
+When the latest managed run still names the older develop SHA shown on the PR, allow only a hosted CI refresh for that exact head, branch and run. Require the live develop tip, trusted identical workflow, current offer and all PR safety checks again before dispatch. Never confirm the old run for the new base. Keep one refresh per request.
+
+Use the configured batch size through 15 for compatible same-stage sources. Keep the prioritized anchor, validation of the full selection, review capacity, per-project turn, file and line limits. Keep the orchestrator on individual PRs.
 
 ## Dashboard visibility for Bookmark Save batching and billing routing
 

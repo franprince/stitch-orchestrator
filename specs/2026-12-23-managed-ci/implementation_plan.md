@@ -73,6 +73,10 @@ Resolve workflow, gate and required jobs through [project profiles](../../src/pr
 
 Compare two new imports with empty inventories. A batch candidate without a configured profile or override waits for `ci.yml` and `Verify`. An authorized direct Loop PR can satisfy Loop criterion 15 only with complete proof of absence. Repeat with a configured job or required branch check and verify that both wait for success.
 
+## Managed refresh and configured Loop batches
+
+Check both snapshots against the pinned run and live branch in the PC agent. Share the size window across Loop discovery, grouping and publication, limit parallel reads and prune incompatible combinations.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Read `STITCH_PC_BILLING` through a least-privilege read-only GitHub client (`billingVariableAPI`) cached by `BillingRouteCache` on scheduled `Metrics.poll` ticks, query `loop_pc` (tracking `firstSeen` wait duration) and `bookmark_groups` (including `reviewUntil`) in `src/pc-status.ts`, distinguish `BookmarkGroup.description(pr)` states in `src/bookmark-group.ts`, expose `pcStatus` in `Dashboard.snapshot()` and ETag, and render live-updating **Respaldo en PC y lotes** and inline **CI de pull requests** billing status in `src/ui/panel.js` with updated operator docs and help.

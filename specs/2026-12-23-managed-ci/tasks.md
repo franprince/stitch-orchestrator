@@ -94,6 +94,10 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 
 - [x] Verify that an old line exclusion cannot trigger a reduction request and that a large PR missing evidence can still receive one scoped reminder.
 
+## Managed refresh and configured Loop batches
+
+- [x] Test stale base refresh, changed inputs, five and fifteen members, capacity and individual selection.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 - [x] Verify read-only `STITCH_PC_BILLING` polling (`auto` only, ETag, 404/expiry clearing, rate-limit respect), `loop_pc` `firstSeen` wait tracking, `bookmark_groups` / `reviewUntil` status descriptions, live in-dialog timer refresh, and zero changes to `tools/pc-ci/`.
