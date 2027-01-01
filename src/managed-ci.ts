@@ -53,12 +53,19 @@ async function trustedBlob(
     return cached;
   }
   const source = await api(workflowPath + base);
-  let result: WorkflowBlob | undefined;
-  if (source?.type === "file" && source.encoding === "base64" && source.content && source.sha) {
-    const hash = createHash("sha256").update(Buffer.from(source.content, "base64")).digest("hex");
-    if (managedHashes.has(hash))
-      result = { sha: source.sha as string, direct: routedHashes.has(hash) };
-  }
+  if (
+    source?.type !== "file" ||
+    source.encoding !== "base64" ||
+    typeof source.content !== "string" ||
+    !source.content ||
+    typeof source.sha !== "string" ||
+    !source.sha
+  )
+    return;
+  const hash = createHash("sha256").update(Buffer.from(source.content, "base64")).digest("hex");
+  const result = managedHashes.has(hash)
+    ? { sha: source.sha, direct: routedHashes.has(hash) }
+    : undefined;
   if (cacheKey && cache) {
     cache.delete(cacheKey);
     while (cache.size >= maxWorkflowBlobCacheEntries) {

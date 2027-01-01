@@ -1004,3 +1004,62 @@ test("workspaceBranch errors or mismatches absorb parallel managedProject reject
   expect(githubCalls).toBeGreaterThan(0);
   expect([...apps.projects.keys()]).toEqual([original]);
 });
+
+test("incomplete workflow blob responses are not cached and recover on a subsequent valid response for the same SHA", async () => {
+  const validSha = "b".repeat(40);
+  const validContent = Buffer.from(template).toString("base64");
+  const incompleteResponses: unknown[] = [
+    null,
+    {},
+    { type: "file", sha: validSha, encoding: "base64" },
+    { type: "file", sha: validSha, encoding: "base64", content: "" },
+    { type: "file", sha: validSha, content: validContent },
+    { type: "file", sha: validSha, encoding: "none", content: validContent },
+    { type: "file", encoding: "base64", content: validContent },
+    { type: "dir", sha: validSha, encoding: "base64", content: validContent },
+  ];
+
+  for (const [index, incomplete] of incompleteResponses.entries()) {
+    const cache: WorkflowBlobCache = new Map();
+    const commitSha = (index + 1).toString(16).padStart(40, "0");
+    let blobReads = 0;
+    const api: API = async (path) => {
+      if (path === "")
+        return {
+          full_name: fullName(original),
+          private: true,
+          fork: false,
+          archived: false,
+          disabled: false,
+        };
+      if (path === "actions/workflows?per_page=100")
+        return { total_count: 1, workflows: [{ path: workflow, state: "active" }] };
+      if (path === "branches/develop") return { name: "develop", commit: { sha: commitSha } };
+      if (path === "contents/" + workflow + "?ref=" + commitSha) {
+        blobReads++;
+        if (blobReads === 1) return incomplete;
+        return {
+          type: "file",
+          sha: validSha,
+          encoding: "base64",
+          content: validContent,
+        };
+      }
+      throw Error(path);
+    };
+
+    // First call gets an incomplete blob response: returns undefined and must not cache it
+    expect(await managedProject(api, original, cache)).toBeUndefined();
+    expect(blobReads).toBe(1);
+    expect(cache.size).toBe(0);
+
+    // Second call for the same SHA retries and recovers when a valid blob is returned
+    expect(await managedProject(api, original, cache)).toEqual({ sha: validSha, direct: true });
+    expect(blobReads).toBe(2);
+    expect(cache.size).toBe(1);
+
+    // Third call for the same SHA hits the cache populated by the validated response
+    expect(await managedProject(api, original, cache)).toEqual({ sha: validSha, direct: true });
+    expect(blobReads).toBe(2);
+  }
+});
