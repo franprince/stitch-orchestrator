@@ -8,6 +8,7 @@ import {
   canYieldRetry,
   failedOriginal,
   groupableRecovery,
+  idleRecovery,
   integrationReady,
   projectOwner,
   type Resolution,
@@ -1556,12 +1557,27 @@ export class Worker {
     if (b.items.some((item) => reserved.has(item.pr))) throw Error("Source reserved for CI retry");
   }
 
+  // Loop alone releases a selection. An idle recovery outside it would
+  // otherwise hold the project while the selection excludes its own PR.
+  projectOwner(r: Repo, reserved: Map<number, Batch>, selected = liveSelection(this.q.db, r)) {
+    return projectOwner(
+      reserved,
+      (b) =>
+        selected.length > 0 &&
+        idleRecovery(b) &&
+        !(
+          b.publishingSince !== undefined && this.controls.elapsed(r, b.publishingSince) < 120000
+        ) &&
+        !selected.some((m) => reserved.get(m.pr) === b),
+    );
+  }
+
   private async nextPlan(r: Repo, held = this.findHeld([r])): Promise<Plan | undefined> {
     // Unfinished work owns the project, but only active work uses a global slot.
     const reserved = reservations(held, r);
-    const owner = projectOwner(reserved);
-    const retrySources = this.retrySources(r);
     const selected = liveSelection(this.q.db, r);
+    const owner = this.projectOwner(r, reserved, selected);
+    const retrySources = this.retrySources(r);
     const allowed = (pr: number, sha: string) =>
       selectionAllows(selected, pr, sha) &&
       !retrySources.has(pr) &&

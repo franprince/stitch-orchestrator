@@ -253,3 +253,10 @@ Strict Biome and TypeScript checks, 1,846 Bun tests and 177 offline PC CI tests 
 - [x] Verify workflow identity, matching optional skips across APIs, denied state fallback and positive and negative selection controls for both roles (20, 24).
 
 The follow-up passed strict Biome, TypeScript, 1,848 Bun tests and 177 offline PC CI tests. Replayed the four GitHub responses with pull request events and workflow paths. Both workers still require a production deployment.
+
+## Idle recovery and live selection
+
+- [x] Let a recovery that only has reviews to queue yield the project to a live selection of other PRs, in the planner and the dashboard reservation (Independent task selection).
+- [x] Cover the idle owner, pending CI and an owner inside the selection, and run the repository checks.
+
+Strict Biome and TypeScript checks, 1,852 Bun tests and the offline PC CI tests passed. The new scheduling test failed on `eca776fb` before the change. A local replay of a production snapshot with writes blocked showed asaichi-coffee and nihongo-renshuu no longer held by batches `8c35eb46` and `5f75a98b`, and asaichi-coffee started a review of #509. The replay could not renew Loop approvals, so the selected groups #547 to #549 and #416 were not observed starting. Production verification remains pending deployment.
