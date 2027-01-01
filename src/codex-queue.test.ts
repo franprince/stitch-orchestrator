@@ -298,7 +298,7 @@ test("claimCodex caches branches/develop per repo for initial filtering, skips i
     "branches/develop",
   ]);
   // Hoisted schema probes keep registry, capacity and selection queries constant across offers.
-  expect(readinessQueries).toBe(22);
+  expect(readinessQueries).toBe(21);
 });
 
 test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opinion and revalidates before claiming", async () => {

@@ -5,11 +5,14 @@ import { LoopApps } from "./loop-apps";
 import {
   activeProjectBatch,
   activeProjectBatches,
+  importedBatchState,
+  liveSelection,
   runningRoutine,
   runningRoutines,
 } from "./project-evidence";
 import { busyProjects, occupiedSlots, projectUsage, reserveProject } from "./project-planner";
 import { fullName, Queue } from "./queue";
+import { tableNames } from "./schema";
 
 const names = [
   "nihongo-renshuu",
@@ -104,7 +107,7 @@ import { Dashboard } from "./dashboard";
 import { GitHubLogin } from "./oauth";
 import { recordTasks } from "./project-planner";
 import { Releases } from "./releases";
-import { RepoTurns } from "./repo-turns";
+import { pcReviewBlocked, RepoTurns } from "./repo-turns";
 import { LoopEffects } from "./review/receipts";
 import { claimCodex, completeCodex } from "./review/workstation";
 import { Worker } from "./worker";
@@ -617,4 +620,82 @@ test("EXPLAIN QUERY PLAN uses idx_releases_active and idx_loop_effects_active_cr
   );
   expect(routinesPlan).toContain("idx_loop_effects_active_created");
   expect(routinesPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+});
+
+test("liveSelection and pcReviewBlocked do not re-query importedBatchState when a repo has no imported batch state", () => {
+  const q = new Queue();
+  const { db } = q;
+  new LoopEffects(db);
+  new Releases(db);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS loop_imports(repo TEXT PRIMARY KEY,workspace TEXT NOT NULL UNIQUE);
+    CREATE TABLE IF NOT EXISTS project_registry(
+      repo TEXT PRIMARY KEY,workspace TEXT NOT NULL,status TEXT NOT NULL,
+      last_turn INTEGER DEFAULT 0,tasks INTEGER DEFAULT 0,task_pr INTEGER,
+      ci_at INTEGER,ci_pr INTEGER,observed INTEGER DEFAULT 0,lease INTEGER DEFAULT 0,
+      flow TEXT,removed_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS project_batch_state(repo TEXT NOT NULL,workspace TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(repo,workspace));
+    CREATE TABLE IF NOT EXISTS project_selection_idle(repo TEXT NOT NULL,workspace TEXT NOT NULL,since INTEGER NOT NULL,PRIMARY KEY(repo,workspace));
+  `);
+  const repoWithoutState = "repo-no-batch-state";
+  const repoWithState = "repo-with-batch-state";
+  db.run("INSERT INTO loop_imports VALUES(?,?)", [repoWithoutState, "ws-none"]);
+  db.run("INSERT INTO loop_imports VALUES(?,?)", [repoWithState, "ws-some"]);
+  db.run("INSERT INTO project_registry(repo,workspace,status,last_turn) VALUES(?,?,'ready',1)", [
+    repoWithoutState,
+    "ws-none",
+  ]);
+  db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [
+    repoWithState,
+    "ws-some",
+    JSON.stringify({ turn: [{ pr: 7, sha: "abc" }] }),
+  ]);
+
+  const now = Date.now();
+  const tables = tableNames(db);
+
+  const executed: string[] = [];
+  const origQuery = db.query.bind(db);
+  db.query = ((sql: string) => {
+    executed.push(sql);
+    return origQuery(sql);
+  }) as typeof db.query;
+
+  try {
+    const state = importedBatchState(db, repoWithoutState, tables);
+    expect(state).toBeUndefined();
+    expect(executed).toHaveLength(1);
+
+    executed.length = 0;
+    expect(liveSelection(db, repoWithoutState, now, state, tables)).toEqual([]);
+    expect(executed).toHaveLength(0);
+
+    executed.length = 0;
+    expect(liveSelection(db, repoWithoutState, now, undefined)).toEqual([]);
+    expect(executed).toHaveLength(0);
+
+    // Omitting the state argument still loads imported batch state by default.
+    executed.length = 0;
+    expect(liveSelection(db, repoWithState, now)).toEqual([{ pr: 7, sha: "abc" }]);
+    expect(executed.some((sql) => sql.includes("project_batch_state"))).toBeTrue();
+
+    // pcReviewBlocked should query single-repo project_batch_state only once and avoid sqlite_master probes after tableNames().
+    executed.length = 0;
+    expect(pcReviewBlocked(db, repoWithoutState, 12)).toBeFalse();
+    const singleRepoBatchQueries = executed.filter(
+      (sql) => sql.includes("project_batch_state") && sql.includes("WHERE repo=?"),
+    );
+    expect(singleRepoBatchQueries).toHaveLength(1);
+    const lastTableNamesIdx = executed.findLastIndex((sql) =>
+      sql.includes("SELECT name FROM sqlite_master WHERE type='table'"),
+    );
+    expect(lastTableNamesIdx).toBeGreaterThanOrEqual(0);
+    const schemaProbesAfterTableNames = executed
+      .slice(lastTableNamesIdx + 1)
+      .filter((sql) => sql.includes("sqlite_master"));
+    expect(schemaProbesAfterTableNames).toHaveLength(0);
+  } finally {
+    db.query = origQuery;
+  }
 });

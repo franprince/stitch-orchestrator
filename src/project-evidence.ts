@@ -175,9 +175,10 @@ export function liveSelection(
   db: Database,
   repo: string,
   now = Date.now(),
-  state = importedBatchState(db, repo),
-  tables?: Set<string>,
+  ...rest: [state?: BatchState, tables?: Set<string>]
 ) {
+  const state = rest.length > 0 ? rest[0] : importedBatchState(db, repo);
+  const tables = rest[1];
   const members = selectedMembers(state);
   if (
     state?.active ||
