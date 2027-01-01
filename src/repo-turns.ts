@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { activeSql, hasTable } from "./schema";
+import { activeSql, tableNames } from "./schema";
 
 // A single worker replica runs independent timers. Claim synchronously before
 // the first await. Persisted workflow state protects work between callbacks.
@@ -100,8 +100,10 @@ export function pcReviewBlocked(
 ) {
   const independent = !!(pr && identity && independentReview(db, repo, pr, identity));
   if (!pcCapacity(db, repo, offered, independent, kind)) return true;
-  const state = importedBatchState(db, repo);
-  const selected = liveSelection(db, repo, Date.now(), state);
+  const tables = tableNames(db);
+  const now = Date.now();
+  const state = importedBatchState(db, repo, tables);
+  const selected = liveSelection(db, repo, now, state, tables);
   if (state?.active && independent) return true;
   if (state && kind === "routine-review" && !selected.length) return true;
   if (
@@ -112,41 +114,41 @@ export function pcReviewBlocked(
     return true;
   if (
     !independent &&
-    hasTable(db, "loop_busy") &&
+    tables.has("loop_busy") &&
     db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo)
   )
     return true;
   if (
-    hasTable(db, "loop_orders") &&
+    tables.has("loop_orders") &&
     db.query("SELECT 1 FROM loop_orders WHERE repo=? AND state='UNKNOWN' LIMIT 1").get(repo)
   )
     return true;
-  if (runningRoutine(db, repo)) return true;
+  if (runningRoutine(db, repo, tables)) return true;
   if (
-    hasTable(db, "batches") &&
+    tables.has("batches") &&
     db
       .query(`SELECT 1 FROM batches
     WHERE json_extract(data,'$.repo')=? AND (json_extract(data,'$.state') IN (${activeSql})
     OR (json_extract(data,'$.state') IN ('hold','waiting') AND json_extract(data,'$.pc') IS NOT NULL
       AND json_extract(data,'$.started')>?)) LIMIT 1`)
-      .get(repo, Date.now() - 7200000)
+      .get(repo, now - 7200000)
   )
     return true;
   if (
-    hasTable(db, "releases") &&
+    tables.has("releases") &&
     db
       .query(
-        "SELECT 1 FROM releases WHERE repo=? AND json_extract(data,'$.state') IN ('creating','checking','merging','monitoring') LIMIT 1",
+        "SELECT 1 FROM releases WHERE repo=? AND json_extract(data,'$.state') NOT IN ('done','skipped','failed','blocked') AND json_extract(data,'$.state') IN ('creating','checking','merging','monitoring') LIMIT 1",
       )
       .get(repo)
   )
     return true;
   return (
-    hasTable(db, "loop_pc") &&
+    tables.has("loop_pc") &&
     !!db
       .query(
         "SELECT 1 FROM loop_pc WHERE repo=? AND updated>? AND NOT coalesce(json_extract(pc,'$.inactive'),0)",
       )
-      .get(repo, Date.now() - 180000)
+      .get(repo, now - 180000)
   );
 }
