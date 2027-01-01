@@ -3,9 +3,10 @@ import { join } from "node:path";
 import { Dashboard } from "./dashboard";
 import { billingVariableAPI, GitHubError } from "./github";
 import { Loops } from "./loops";
-import { loopFallback } from "./managed-ci";
+import { loopFallback, managedWorkflow } from "./managed-ci";
 import { GitHubLogin } from "./oauth";
 import { dashboardPage } from "./page";
+import { pcRequestRunning } from "./pc-ci";
 import {
   BillingRouteCache,
   billingRepo,
@@ -350,6 +351,129 @@ test("dashboard tracks loop_pc wait age across worker loopFallback updates witho
       .all()
       .map((c) => c.name);
     expect(legacyCols).toEqual(["repo", "pr", "branch", "head", "base", "pc", "updated"]);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("pcRequestRunning distinguishes queued/refused requests from executing workflow runs", () => {
+  const direct = { run: 87, attempt: 1, checkIds: [97], direct: true as const };
+  expect(
+    pcRequestRunning(direct, new Map([[managedWorkflow, { id: 87, status: "queued" }]]), {
+      workflow: managedWorkflow,
+    }),
+  ).toBe(false);
+  expect(
+    pcRequestRunning(direct, new Map([[managedWorkflow, { id: 87, status: "pending" }]]), {
+      workflow: managedWorkflow,
+      pendingJobVerified: true,
+    }),
+  ).toBe(false);
+  expect(
+    pcRequestRunning(direct, new Map([[managedWorkflow, { id: 87, status: "pending" }]]), {
+      workflow: managedWorkflow,
+    }),
+  ).toBe(true);
+  expect(
+    pcRequestRunning(direct, new Map([[managedWorkflow, { id: 87, status: "in_progress" }]]), {
+      workflow: managedWorkflow,
+    }),
+  ).toBe(true);
+  expect(
+    pcRequestRunning(
+      direct,
+      new Map([
+        [managedWorkflow, { id: 87, status: "queued" }],
+        [".github/workflows/other.yml", { id: 99, status: "in_progress" }],
+      ]),
+      { workflow: managedWorkflow },
+    ),
+  ).toBe(false);
+
+  const fallback = { run: 40, attempt: 1, checkIds: [50] };
+  expect(
+    pcRequestRunning(fallback, new Map([[managedWorkflow, { id: 40, status: "completed" }]]), {
+      workflow: managedWorkflow,
+    }),
+  ).toBe(false);
+  expect(
+    pcRequestRunning(fallback, new Map([[managedWorkflow, { id: 41, status: "queued" }]]), {
+      workflow: managedWorkflow,
+    }),
+  ).toBe(false);
+  expect(
+    pcRequestRunning(fallback, new Map([[managedWorkflow, { id: 41, status: "in_progress" }]]), {
+      workflow: managedWorkflow,
+    }),
+  ).toBe(true);
+
+  const custom = {
+    run: 10,
+    attempt: 1,
+    checkIds: [1],
+    custom: [
+      { workflow: ".github/workflows/a.yml", run: 10, attempt: 1, checkIds: [1], jobs: ["a"] },
+      { workflow: ".github/workflows/b.yml", run: 20, attempt: 1, checkIds: [2], jobs: ["b"] },
+    ],
+  };
+  expect(
+    pcRequestRunning(
+      custom,
+      new Map([
+        [".github/workflows/a.yml", { id: 11, status: "in_progress" }],
+        [".github/workflows/b.yml", { id: 20, status: "completed" }],
+      ]),
+    ),
+  ).toBe(false);
+  expect(
+    pcRequestRunning(
+      custom,
+      new Map([
+        [".github/workflows/a.yml", { id: 11, status: "in_progress" }],
+        [".github/workflows/b.yml", { id: 21, status: "queued" }],
+      ]),
+    ),
+  ).toBe(false);
+  expect(
+    pcRequestRunning(
+      custom,
+      new Map([
+        [".github/workflows/a.yml", { id: 11, status: "in_progress" }],
+        [".github/workflows/b.yml", { id: 21, status: "in_progress" }],
+      ]),
+    ),
+  ).toBe(true);
+});
+
+test("pcQueueStatus excludes running checks and stops accumulating runner-wait age while executing", () => {
+  const realNow = Date.now;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  try {
+    const { db } = new Queue();
+    const seen = new Map<string, number>();
+    const head = "a".repeat(40);
+    const base = "b".repeat(40);
+    const req = { run: 87, attempt: 1, checkIds: [97], direct: true as const };
+
+    // Queued at T = 0: counted in queue
+    loopFallback(db, "bookmark-save", 17, "stitch/fix", head, base).save(req, false);
+    const queued = pcQueueStatus(db, seen, ["bookmark-save"], now);
+    expect(queued.count).toBe(1);
+    expect(queued.oldestSince).toBe(now);
+
+    // Transitions to running at T = +2m and runs past 5m: excluded from queue and wait age cleared
+    now += 2 * 60_000;
+    loopFallback(db, "bookmark-save", 17, "stitch/fix", head, base).save(req, true);
+    expect(loopFallback(db, "bookmark-save", 17, "stitch/fix", head, base).previous).toEqual(req);
+    const runningEarly = pcQueueStatus(db, seen, ["bookmark-save"], now);
+    expect(runningEarly).toEqual({ count: 0, oldestSince: null, items: [] });
+    expect(seen.size).toBe(0);
+
+    now += 5 * 60_000;
+    loopFallback(db, "bookmark-save", 17, "stitch/fix", head, base).save(req, true);
+    const runningLong = pcQueueStatus(db, seen, ["bookmark-save"], now);
+    expect(runningLong).toEqual({ count: 0, oldestSince: null, items: [] });
   } finally {
     Date.now = realNow;
   }

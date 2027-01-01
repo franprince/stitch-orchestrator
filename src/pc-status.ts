@@ -183,7 +183,7 @@ export function pcQueueStatus(
     } catch {
       continue;
     }
-    if (!isRecord(parsed) || parsed.inactive) continue;
+    if (!isRecord(parsed) || parsed.inactive || parsed.running === true) continue;
     const key = pcQueueKey(row.repo, row.pr, row.head, row.base, parsed.run, parsed.attempt);
     liveKeys.add(key);
     const prev = firstSeen.get(key);

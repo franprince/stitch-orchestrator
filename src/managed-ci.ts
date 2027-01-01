@@ -193,6 +193,13 @@ export function loopFallback(
       "SELECT pc FROM loop_pc WHERE repo=? AND pr=? AND branch=? AND head=? AND base=?",
     )
     .get(repo, pr, branch, head, base);
+  const previous = row
+    ? (() => {
+        const parsed = JSON.parse(row.pc) as PCRequest & { running?: boolean };
+        delete parsed.running;
+        return parsed as PCRequest;
+      })()
+    : undefined;
   return {
     observe: (running: boolean) => {
       if (!hasTable(db, "project_registry")) return;
@@ -207,8 +214,8 @@ export function loopFallback(
     confirm: (check: LoopCheck) => requestChecks(db, { repo, pr, branch, head, base }, check),
     declined: (pc: PCRequest) =>
       thermalDeclined(db, thermalId({ repo, pr, branch, head, base }, pc)),
-    previous: row ? (JSON.parse(row.pc) as PCRequest) : undefined,
-    save: (pc?: PCRequest) => {
+    previous,
+    save: (pc?: PCRequest, running = false) => {
       // Release the runner immediately but retain the original job set for
       // a later rollup check of the same PR, branch and commit pair.
       if (!pc) db.run("UPDATE loop_pc SET updated=0 WHERE repo=? AND pr=?", [repo, pr]);
@@ -219,7 +226,7 @@ export function loopFallback(
           branch,
           head,
           base,
-          JSON.stringify(pc),
+          JSON.stringify(running ? { ...pc, running: true } : pc),
           Date.now(),
         ]);
     },

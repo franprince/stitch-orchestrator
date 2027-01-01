@@ -141,3 +141,41 @@ export function pcTarget(b: Batch, p: any, run: any) {
     matchesRunPR(run, b.pr, b.base_sha, b.head)
   );
 }
+
+const queuedStatuses = new Set(["queued", "pending", "waiting", "requested"]);
+
+export function pcRequestRunning(
+  pc: PCRequest,
+  latest: ReadonlyMap<string, { id: number; status: string }>,
+  options?: { workflow?: string; pendingJobVerified?: boolean },
+): boolean {
+  if (pc.custom?.length) {
+    let hasRunning = false;
+    for (const flow of pc.custom) {
+      const run = latest.get(flow.workflow);
+      if (!run) return false;
+      if (run.status === "in_progress") {
+        hasRunning = true;
+        continue;
+      }
+      if (queuedStatuses.has(run.status) || (run.status === "completed" && run.id === flow.run))
+        return false;
+    }
+    return hasRunning;
+  }
+  const managed = options?.workflow ? latest.get(options.workflow) : undefined;
+  const candidates = managed ? [managed] : [...latest.values()];
+  for (const run of candidates) {
+    if (run.id > pc.run || (pc.direct && run.id === pc.run)) {
+      if (run.status === "in_progress") return true;
+      if (
+        pc.direct &&
+        run.id === pc.run &&
+        run.status === "pending" &&
+        !options?.pendingJobVerified
+      )
+        return true;
+    }
+  }
+  return false;
+}
