@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { passiveReservation, reservations, resultTimedOut } from "./auto-recovery";
 import { checks, inferredCI, workflows } from "./ci-config";
-import { ciDashboard } from "./ci-log";
+import { ciDashboard, loadCiReport } from "./ci-log";
 import { DASHBOARD_ORIGIN, GITHUB_OWNER, REPO_SLUGS } from "./config";
 import { ConflictFixes } from "./conflict-fixes";
 import { dashboardCookie as cookie, dashboardHeaders, dashboardSession } from "./dashboard-http";
@@ -30,7 +30,7 @@ import { loopBatches } from "./loop-map";
 import { createLoopTargets, type LoopTargetsDeps } from "./loop-targets";
 import { type Loops, validLoopLimit } from "./loops";
 import { batchSummaries, classify, Metrics, oldestPullFirst, type Row } from "./metrics";
-import type { GitHubLogin } from "./oauth";
+import type { GitHubLogin, ReturnPath } from "./oauth";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { dashboardPage, errorPage, loginPage } from "./page";
 import {
@@ -1718,7 +1718,7 @@ export class Dashboard {
       return conditionalJson(weakEtag(path, JSON.stringify(stable)), () => snapshot);
     }
     if (req.method === "GET" && path === "/dashboard/ci") {
-      if (!session) return respond("", 401);
+      if (!session) return respond(loginPage(false, undefined, "/dashboard/ci"));
       headers.set(
         "Content-Security-Policy",
         headers
@@ -1726,6 +1726,10 @@ export class Dashboard {
           .replace("style-src 'self'", `style-src 'nonce-${nonce}'`),
       );
       return respond(await ciDashboard(nonce));
+    }
+    if (req.method === "GET" && path === "/dashboard/ci/data") {
+      if (!session) return respond("", 401);
+      return json(await loadCiReport());
     }
     if (req.method === "GET" && path === "/dashboard/loops/apps") {
       if (!session) return respond("", 401);
@@ -1833,24 +1837,26 @@ export class Dashboard {
       return respond(dashboardPage(data, nonce));
     }
     if (req.method === "GET" && path === "/dashboard/login")
-      return redirect(this.login.begin(headers));
+      return redirect(this.login.begin(headers, u.searchParams.get("next")));
     if (req.method === "GET" && path === "/dashboard/callback") {
       headers.set(
         "Set-Cookie",
         "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
       );
+      let next: ReturnPath | null;
       try {
-        if (!(await this.login.finish(req))) return respond(loginPage(true), 403);
+        next = await this.login.finish(req);
       } catch {
         return respond(loginPage(true), 502);
       }
+      if (!next) return respond(loginPage(true), 403);
       const id = random();
       this.sessions.set(id, { csrf: random(), expires: now + 43200000 });
       headers.append(
         "Set-Cookie",
         cookie + "=" + id + "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=43200",
       );
-      return redirect("/dashboard");
+      return redirect(next);
     }
     if (req.method !== "POST") return respond("", 405);
     const forbidden = (

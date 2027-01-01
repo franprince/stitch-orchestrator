@@ -1,5 +1,4 @@
 import type { Item } from "../candidate";
-import { sensitivePatch } from "../eligibility";
 import type { API } from "../github";
 import type { RegressionContext } from "../loop-regression";
 import { sendReview } from "./claude";
@@ -7,6 +6,7 @@ import { routineResult } from "./cloud-review";
 import { reviewOffer } from "./codex";
 import { decision } from "./primary-review";
 import { fingerprint, type LoopEffects, pcOfferCutoff } from "./receipts";
+import { isSafeVerdictReason } from "./verdict-safety";
 
 type Env = Record<string, string | undefined>;
 export type Review = {
@@ -37,9 +37,7 @@ export function routineVote(body: string, paths: string[], allowObsolete: boolea
   const vote = decision(body, ["approve", "repair", "wait", "obsolete"] as const, paths);
   if (
     (vote.verdict === "obsolete" && !allowObsolete) ||
-    vote.reason.length > 500 ||
-    sensitivePatch(vote.reason) ||
-    /[<>\x60]|https?:|[\r\n]/i.test(vote.reason) ||
+    !isSafeVerdictReason(vote.reason) ||
     (vote.verdict !== "repair" && vote.path) ||
     (vote.verdict === "repair" && !vote.path)
   )

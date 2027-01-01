@@ -98,6 +98,10 @@ When the latest managed run still names the older develop SHA shown on the PR, a
 
 Use the configured batch size through 15 for compatible same-stage sources. Keep the prioritized anchor, validation of the full selection, review capacity, per-project turn, file and line limits. Keep the orchestrator on individual PRs.
 
+## Hosted checks with restricted visibility
+
+When a private project passes the pinned hosted workflow but GitHub denies the worker access both to the GraphQL rollup and to REST checks or statuses, the PC can independently confirm the exact successful hosted job using read-only access. Bind confirmation to the repository, PR, branch, head, develop, run, attempt and job. Require clean complete checks and statuses. Reject stale, skipped, missing, ambiguous or contradictory evidence. Preserve the existing receipt lifetime and all final merge checks. An individual PR may yield its turn during this read-only wait. Active integrations retain their reservation. This path cannot request a runner, relabel a PR or excuse failed checks.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Surface `bookmark_groups` batching/solo/pending-review states, active `loop_pc` queue wait age, and the active `STITCH_PC_BILLING` direct PC window in the private dashboard without changing `tools/pc-ci/` scripts or systemd units. Poll `STITCH_PC_BILLING` read-only with ETag revalidation only during scheduled sync ticks when `bookmark-save` is active, unpaused, in `auto` mode, and outside REST rate limits, clearing on HTTP 404 or expiry. Warn operators in orange when a PC queue wait reaches 5 minutes while explicitly stating that host temperature and memory are not reported directly, and refresh time-derived values live while **Estado del servicio** stays open.

@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
+import { selectedCIFailure } from "./auto-recovery";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { registeredProject } from "./fixtures/project";
-import type { API } from "./github";
+import { type API, GitHubError } from "./github";
+import type { IntegrationGate } from "./integration-ci";
 import { selectionProof } from "./pc-ci";
 import { fullName, Queue } from "./queue";
 import { LoopEffects } from "./review/receipts";
@@ -24,11 +26,11 @@ function fixture(count = 1) {
     created_at: new Date(0).toISOString(),
     head: { ref: "stitch/pr-" + i, repo: { full_name: fullName(repo) }, sha: sha(i + 1) },
     base: { ref: "develop", sha: i ? base : old, repo: { full_name: fullName(repo) } },
-    labels: [],
+    labels: [] as { name: string }[],
     mergeable: true,
     mergeable_state: "clean",
     requested_reviewers: [] as string[],
-    requested_teams: [],
+    requested_teams: [] as string[],
     additions: 1,
     deletions: 0,
     changed_files: 1,
@@ -98,13 +100,13 @@ function fixture(count = 1) {
     if (path.startsWith("pulls/")) return pulls[Number(path.split("/")[1]) - 1];
     throw Error(path);
   };
-  const boot = () => {
-    const w = new ApprovedWorker(q, () => api);
+  const boot = (client: API = api, gate?: IntegrationGate) => {
+    const w = new ApprovedWorker(q, () => client, undefined, {}, undefined, gate);
     w.turns.planner = { db: q.db, limit: () => 4 };
     w.loopAdmission = w.loopSelected = () => state.approved;
     return w;
   };
-  return { q, held, pulls, state, writes, boot };
+  return { q, held, pulls, state, writes, boot, api };
 }
 
 test("unpublished legacy selections return all sources to ordinary admission after restart", async () => {
@@ -294,5 +296,297 @@ test("only obsolete pre-publication backend holds re-enter normal selection afte
     if (expected) expect(q.list().every((j) => j.state === "queued")).toBeTrue();
     if (mode === "newer") expect(q.list()[0].state).toBe("done");
     expect(writes).toEqual([]);
+  }
+});
+
+test.each([
+  "failed",
+  "lost",
+  "manual",
+  "changed",
+  "review",
+  "requested",
+  "paused",
+  "fork",
+  "merged",
+  "proof",
+  "other",
+  "recheck",
+  "green-partial",
+  "green-head",
+  "green-job",
+  "green-late",
+  "green-hold",
+  "green-pending",
+  "green-moved",
+  "green-requested",
+  "green-auto",
+  "green-merge",
+  "green-pc",
+  "green-pc-actor",
+  "green-pc-workflow",
+  "green-pc-label",
+  "green-pc-receipt",
+  "green-source-hold",
+  "green-source-review",
+  "green-source-pending",
+  "green-source-team",
+  "green-source-base",
+  "green-source-branch",
+  "source-hold",
+  "source-review",
+  "newer",
+  "pending",
+  "removed",
+  "moved",
+  "reopened",
+  "retry",
+  "pending-review",
+  "prior-pc",
+  "same-run",
+  "mismatched-check",
+  "partial",
+  "other-pending",
+  "other-base",
+  "skipped",
+  "lost-merge",
+  "closing",
+])("failed selected integration recovery (%s)", async (mode) => {
+  const { q, held, pulls, state, boot, api } = fixture(3);
+  const green = mode === "recheck" || mode.startsWith("green-");
+  const conclusion = green ? "success" : "failure";
+  pulls[0].base.sha = base;
+  held.items.pop();
+  held.recovery!.pop();
+  held.message = selectedCIFailure;
+  held.pr = 42;
+  held.head = sha(42);
+  held.reviewVerdict = "ok";
+  held.selectionProof = mode === "proof" ? "bad" : selectionProof(held);
+  if (mode === "manual") held.manual = true;
+  if (mode === "pending") held.publication = "sending";
+  const p = {
+    ...structuredClone(pulls[1]),
+    number: 42,
+    user: { login: mode === "other" ? "other" : "franprince" },
+    head: {
+      ref: "claude/stitch-" + held.id,
+      sha: held.head,
+      repo: { full_name: fullName(repo) },
+    },
+    labels: [] as { name: string }[],
+    auto_merge: null as object | null,
+    mergeable_state: green ? "clean" : "unstable",
+  };
+  if (mode === "review") state.changes = true;
+  if (mode === "source-hold") pulls[0].labels.push({ name: "hold" });
+  if (mode === "source-review") pulls[1].requested_reviewers = ["owner"];
+  if (mode === "requested") p.requested_reviewers = ["owner"];
+  if (mode === "fork") p.head.repo.full_name = "elsewhere/fork";
+  if (mode === "merged") p.merged = true;
+  if (mode === "removed") q.db.run("UPDATE project_registry SET status='removed'");
+  const pcRun = mode.startsWith("green-pc") || mode === "prior-pc" || mode === "same-run";
+  if (pcRun) {
+    Object.assign(p.base.repo, { private: true });
+    p.labels.push({ name: "stitch-ci-pc" });
+  }
+  if (pcRun && mode !== "green-pc-receipt")
+    held.pc = { run: mode === "same-run" ? 77 : 76, attempt: 1, checkIds: [75] };
+  const run = {
+    id: 77,
+    run_attempt: 1,
+    event: "pull_request",
+    path: ".github/workflows/ci.yml",
+    status: "completed",
+    conclusion,
+    created_at: new Date().toISOString(),
+    head_repository: { full_name: fullName(repo), private: true },
+    actor: { login: mode === "green-pc-actor" ? "other" : "franprince" },
+    head_sha: held.head,
+    head_branch: p.head.ref,
+    pull_requests: [
+      {
+        number: 42,
+        base: { ref: "develop", sha: mode === "other-base" ? old : base },
+        head: { sha: held.head, ref: p.head.ref },
+      },
+    ],
+  };
+  const job = {
+    id: 88,
+    app: { id: 15368 },
+    run_id: run.id,
+    run_attempt: 1,
+    name: "Verify",
+    head_sha: held.head,
+    status: "completed",
+    conclusion: mode === "skipped" ? "skipped" : conclusion,
+    runner_id: 7,
+    labels: pcRun
+      ? [mode === "green-pc-label" ? "stitch-pc-78" : "stitch-pc-77"]
+      : ["ubuntu-latest"],
+    steps: [
+      {
+        name: "Test",
+        conclusion,
+        started_at: "2027-01-01T10:00:00Z",
+        completed_at: "2027-01-01T10:05:00Z",
+      },
+    ],
+  };
+  let writes = 0;
+  let late = false;
+  let pending = mode === "pending-review";
+  let pendingSource = false;
+  const client: API = async (path, method = "GET", body) => {
+    if (path.startsWith("contents/" + run.path + "?ref=")) {
+      const runner =
+        "$" +
+        "{{ github.event_name == 'pull_request'" +
+        " && github.event.action == 'labeled'" +
+        " && github.event.label.name == 'stitch-ci-pc'" +
+        " && github.event.repository.private == true" +
+        " && github.actor == github.repository_owner" +
+        " && github.base_ref == 'develop'" +
+        " && github.event.pull_request.head.repo.full_name == github.repository" +
+        " && (startsWith(github.head_ref, 'stitch/') || startsWith(github.head_ref, 'claude/stitch-'))" +
+        " && format('stitch-pc-{0}', github.run_id) || 'ubuntu-24.04' }}";
+      return {
+        type: "file",
+        sha: mode === "green-pc-workflow" && path.endsWith(base) ? old : sha(81),
+        encoding: "base64",
+        content: btoa(
+          JSON.stringify({
+            on: { pull_request: { types: ["labeled"] } },
+            jobs: { Verify: { "runs-on": runner, steps: [{ run: "test" }] } },
+          }),
+        ),
+      };
+    }
+    if (path.startsWith("actions/runs?")) return { total_count: 1, workflow_runs: [run] };
+    if (path.startsWith("actions/workflows?"))
+      return { total_count: 1, workflows: [{ path: run.path, state: "active" }] };
+    if (path.startsWith("actions/runs/77/")) return { total_count: 1, jobs: [job] };
+    if (path.includes("/check-runs?")) {
+      const list = [
+        {
+          ...job,
+          id: mode === "mismatched-check" || mode === "green-job" ? 89 : 88,
+          head_sha: mode === "green-head" || late ? sha(81) : job.head_sha,
+          conclusion,
+        },
+      ];
+      if (mode === "other-pending") list.push({ ...job, id: 90, status: "queued" });
+      return {
+        total_count: mode === "partial" || mode === "green-partial" ? 2 : list.length,
+        check_runs: list,
+      };
+    }
+    if (
+      (path.startsWith("pulls/42/reviews?") && pending) ||
+      (path.startsWith("pulls/1/reviews?") && pendingSource)
+    )
+      return [{ state: "PENDING", author_association: "OWNER", user: { id: 1 } }];
+    if (path === "pulls/42/merge") {
+      writes++;
+      if (mode === "recheck" || mode === "green-pc") return { merged: true };
+      throw Error("lost merge");
+    }
+    if (path === "pulls/42") {
+      if (method === "GET") return structuredClone(p);
+      expect([method, body]).toEqual(["PATCH", { state: "closed" }]);
+      writes++;
+      if (mode === "retry" && writes === 1) throw new GitHubError(409, "PATCH", path);
+      if (mode === "lost" || mode === "reopened") throw Error("lost response");
+      p.state = "closed";
+      return structuredClone(p);
+    }
+    if (path === "branches/develop" && mode === "moved") return { commit: { sha: old } };
+    return api(path, method, body);
+  };
+  const verify: IntegrationGate = async () => {
+    if (mode === "changed") p.head.sha = sha(99);
+    if (mode === "paused")
+      boot().controls.change(new URLSearchParams("action=stop&scope=*&revision=0"), [repo]);
+    return { state: "failed" };
+  };
+  const start = () => boot(client, ["changed", "paused"].includes(mode) ? verify : undefined);
+  const initial = start();
+  if (mode === "lost-merge" || mode === "closing") {
+    const phase = mode === "closing" ? "closing" : "merging";
+    initial.save(held, phase);
+    await start().tick([repo]);
+    await start().tick([repo]);
+    expect(start().findById(held.id)?.state, mode).toBe(phase);
+    expect(writes).toBe(0);
+    return;
+  }
+  initial.save(held, "waiting", selectedCIFailure);
+  if (mode === "newer") initial.save({ ...held, id: "new", recovery: undefined }, "done");
+  await start().tick([repo]);
+  const result = () => start().findById(held.id);
+  if (green) {
+    expect(writes).toBe(0);
+    const ready = pcRun
+      ? mode === "green-pc"
+      : !["green-partial", "green-head", "green-job"].includes(mode);
+    expect(result()?.state, mode).toBe(ready ? "checking" : "waiting");
+    late = mode === "green-late";
+    pending = mode === "green-pending";
+    pendingSource = mode === "green-source-pending";
+    if (mode === "green-source-hold") pulls[0].labels.push({ name: "do-not-merge" });
+    if (mode === "green-source-review") pulls[1].requested_reviewers = ["owner"];
+    if (mode === "green-source-team") pulls[1].requested_teams = ["reviewers"];
+    if (mode === "green-source-base") pulls[0].base.sha = old;
+    if (mode === "green-source-branch") pulls[0].head.ref = "stitch/changed";
+    if (mode === "green-hold") p.labels.push({ name: "hold" });
+    if (mode === "green-requested") p.requested_reviewers = ["owner"];
+    if (mode === "green-auto") p.auto_merge = {};
+    if (mode === "green-moved") p.base.sha = old;
+    if (mode === "green-merge") await expect(start().tick([repo])).rejects.toThrow("lost merge");
+    else await start().tick([repo]);
+    expect(writes, mode).toBe(["green-merge", "recheck", "green-pc"].includes(mode) ? 1 : 0);
+    if (writes) {
+      expect(result()?.state).toBe(mode === "green-merge" ? "merging" : "closing");
+      await start().tick([repo]);
+      expect(writes).toBe(1);
+    }
+    return;
+  }
+  const closes = ["failed", "prior-pc", "retry", "lost", "reopened"].includes(mode);
+  expect(writes, mode).toBe(closes ? 1 : 0);
+  expect(result()?.state === "superseded", mode).toBe(
+    ["failed", "prior-pc", "newer"].includes(mode),
+  );
+  if (mode === "failed") {
+    expect(
+      q
+        .list()
+        .filter((j) => j.num <= 2)
+        .map((j) => j.state),
+    ).toEqual(["queued", "queued"]);
+    expect(start().findHeld([repo])).toHaveLength(0);
+    expect(pulls.map((pr) => pr.state)).toEqual(["open", "open", "open"]);
+  }
+  if (mode === "lost" || mode === "reopened" || mode === "retry") {
+    const retry = async () => {
+      start().save({ ...result()!, recoveryChecked: 0 }, "waiting", selectedCIFailure);
+      await start().tick([repo]);
+    };
+    await retry();
+    expect(result()?.state).toBe("waiting");
+    if (mode === "retry") {
+      expect(writes).toBe(1);
+      q.db.run("UPDATE loop_effects SET created=0 WHERE kind='failed-selection-close'");
+      await retry();
+      expect(writes).toBe(2);
+      expect(result()?.state).toBe("superseded");
+      return;
+    }
+    p.state = "closed";
+    if (mode === "reopened") p.head.sha = sha(93);
+    await retry();
+    expect(result()?.state).toBe(mode === "reopened" ? "waiting" : "superseded");
+    expect(writes).toBe(1);
   }
 });

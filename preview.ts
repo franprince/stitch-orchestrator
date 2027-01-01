@@ -9,6 +9,7 @@ import {
 // Loopback-only UI fixture. No worker loop, OAuth, GitHub or persistent storage.
 
 import { sourceScope } from "./src/candidate";
+import { ciPage } from "./src/ci-log";
 import { Dashboard } from "./src/dashboard";
 import { statusResponse } from "./src/health";
 import { type Board, ownRepo } from "./src/loop-api";
@@ -822,6 +823,147 @@ panel.loops = loops;
 loops.wake = () => void loops.tick();
 await loops.tick();
 const csrf = crypto.randomUUID();
+function previewCiReport() {
+  const now = Date.now();
+  const primaryRepo = fullName(repos[0] ?? "nihongo-renshuu");
+  const secondaryRepo = fullName(repos[1] ?? ownRepo);
+  const tertiaryRepo = fullName(repos[2] ?? "bookmark-save");
+  const yesterday = now - 16 * 60 * minute;
+  return {
+    updated: now - 18_000,
+    jobs: [
+      {
+        repo: primaryRepo,
+        target: "stitch-pc-4812",
+        runner: "pc-escritorio-01",
+        started: new Date(now - 4 * minute).toISOString(),
+        host: "returned",
+        job: "test-and-build",
+        job_id: 984210,
+        conclusion: "failure",
+        queue_s: 4.2,
+        jit_s: 2.1,
+        vm_to_job_s: 6.8,
+        job_s: 134,
+        vm_s: 151,
+        cleanup_s: 3.5,
+        vm_overlap_s: { throttled: 12.4, paused: 0 },
+        steps: [
+          {
+            name: "Checkout",
+            result: "success",
+            duration_s: 3.1,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+          {
+            name: "Setup Node",
+            result: "success",
+            duration_s: 8.4,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+          {
+            name: "Instalar dependencias",
+            result: "success",
+            duration_s: 41.2,
+            overlap_s: { throttled: 4.8, paused: 0 },
+          },
+          {
+            name: "Ejecutar tests",
+            result: "failure",
+            duration_s: 81,
+            overlap_s: { throttled: 7.6, paused: 0 },
+          },
+          { name: "Compilar proyecto", result: "skipped" },
+        ],
+      },
+      {
+        repo: fullName(ownRepo),
+        target: "stitch-pc-4813",
+        runner: "pc-escritorio-01",
+        started: new Date(now - 37 * minute).toISOString(),
+        host: "running",
+        job: "lint-and-typecheck",
+        job_id: 984215,
+        queue_s: 2.4,
+        jit_s: 1.9,
+        vm_to_job_s: 5.1,
+        vm_s: 78,
+        vm_overlap_s: { throttled: 0, paused: 0 },
+        steps: [
+          {
+            name: "Checkout",
+            result: "success",
+            duration_s: 2.8,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+          {
+            name: "Verificar formato y tipos",
+            result: "in_progress",
+            duration_s: 42.3,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+        ],
+      },
+      {
+        repo: secondaryRepo,
+        target: "stitch-pc-4809",
+        runner: "pc-escritorio-01",
+        started: new Date(now - 134 * minute).toISOString(),
+        host: "returned",
+        job: "deploy-preview",
+        job_id: 984190,
+        conclusion: "success",
+        queue_s: 3.0,
+        jit_s: 2.0,
+        vm_to_job_s: 5.4,
+        job_s: 95,
+        vm_s: 109,
+        cleanup_s: 3.1,
+        vm_overlap_s: { throttled: 0, paused: 0 },
+        steps: [
+          {
+            name: "Checkout",
+            result: "success",
+            duration_s: 2.5,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+          {
+            name: "Compilar vista previa",
+            result: "success",
+            duration_s: 92.5,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+        ],
+      },
+      {
+        repo: tertiaryRepo,
+        target: "stitch-pc-4798",
+        runner: "pc-escritorio-01",
+        started: new Date(yesterday).toISOString(),
+        host: "returned",
+        job: "integration-suite",
+        queue_s: 5.1,
+        jit_s: 2.4,
+        vm_to_job_s: 7.2,
+        vm_s: 185,
+        cleanup_s: 4.0,
+        vm_overlap_s: { throttled: 3.2, paused: 1.5 },
+      },
+    ],
+    events: [
+      [
+        now - 2 * minute,
+        "[pc-escritorio-01] Limpieza de workspace completada para stitch-pc-4812 (3.5s)",
+      ],
+      [
+        now - 4 * minute,
+        `[pc-escritorio-01] Job asignado: ${primaryRepo.split("/").at(-1)} · test-and-build (Run #4812)`,
+      ],
+      [yesterday + 2 * minute, "[pc-escritorio-01] VM stitch-pc-4798 finalizada por inactividad"],
+    ] as [number, string][],
+    error: false,
+  };
+}
 const server = Bun.serve({
   port: Number(process.env.PREVIEW_PORT || 3181),
   hostname: "127.0.0.1",
@@ -1037,6 +1179,18 @@ const server = Bun.serve({
           ? panel.prDetail(repo, Number(rawNum))
           : null;
       return Response.json(detail, { status: detail ? 200 : 404 });
+    }
+    if (pathname === "/dashboard/ci/data") return Response.json(previewCiReport());
+    if (pathname === "/dashboard/ci") {
+      const nonce = crypto.randomUUID();
+      return new Response(ciPage(previewCiReport(), nonce), {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "same-origin",
+          "Content-Security-Policy": `default-src 'none'; style-src 'nonce-${nonce}'; connect-src 'self'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+        },
+      });
     }
     const data = panel.snapshot(csrf);
     if (pathname === "/dashboard/data") return Response.json(data);

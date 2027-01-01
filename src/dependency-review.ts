@@ -15,7 +15,7 @@ import { ReviewControls } from "./quota";
 import { pcReviewBlocked } from "./repo-turns";
 import { workstationProvider } from "./review/contract";
 import { fingerprint, LoopEffects, pcOfferCutoff } from "./review/receipts";
-import { rejectionLabel } from "./review/review-report";
+import { holdLabel } from "./review/review-report";
 import { oid, type Patch } from "./review-patch";
 
 export type Dependency = { repo: string; pr: number; branch: string; base: string; head: string };
@@ -60,11 +60,7 @@ export function candidate(p: any, repo: string) {
     p.requested_reviewers?.length === 0 &&
     p.requested_teams?.length === 0 &&
     Array.isArray(p.labels) &&
-    !p.labels.some(
-      (l: { name: string }) =>
-        rejectionLabel(l) ||
-        /^(?:do[- ]not[- ]merge|hold|blocked|wip|ignore|invalid)$/i.test(l.name),
-    )
+    !p.labels.some(holdLabel)
   );
 }
 export async function current(api: API, x: Dependency) {

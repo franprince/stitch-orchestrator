@@ -10,7 +10,7 @@ import {
   type Approved,
   combinedTree,
   compatible,
-  hasIndividualTurn,
+  hasReviewTurn,
   ProjectBatch,
   separateMs,
 } from "./project-batch";
@@ -966,14 +966,14 @@ test("description reports an expired individual turn once reviewUntil is reached
   await s.tick(0, receipt.created + 60_000);
 
   // Still reserved immediately before the deadline.
-  expect(hasIndividualTurn(s.db, repo, "w", reviewUntil - 1)).toBeTrue();
+  expect(hasReviewTurn(s.db, repo, "w", reviewUntil - 1)).toBeTrue();
   expect(s.boot(reviewUntil - 1).description(8)).toBe(
     "Revisión pendiente tras actualizar · quedan 1 min de turno individual.",
   );
 
   // At and after expiration (before the next worker advance), allocation already treats the turn as expired.
   for (const at of [reviewUntil, reviewUntil + 60_000]) {
-    expect(hasIndividualTurn(s.db, repo, "w", at)).toBeFalse();
+    expect(hasReviewTurn(s.db, repo, "w", at)).toBeFalse();
     const expired = s.boot(at);
     expect(expired.solo(8, sha(38))).toBeFalse();
     expect(expired.description(8)).toBe(
@@ -999,14 +999,14 @@ test("description contrasts expired 45-minute solo fallback and 15-minute review
   const soloUntil = now + separateMs;
 
   // Before the 45-minute boundary, allocation still considers the solo turn active.
-  expect(hasIndividualTurn(s.db, repo, "w", soloUntil - 1)).toBeTrue();
+  expect(hasReviewTurn(s.db, repo, "w", soloUntil - 1)).toBeTrue();
   expect(s.boot(soloUntil - 1).description(8)).toBe(
     "Respaldo individual en curso · quedan 1 min de ventana.",
   );
 
   // At and after the 45-minute boundary (before the next worker cycle), allocation already treats the turn as expired.
   for (const at of [soloUntil, soloUntil + 1, soloUntil + 60_000]) {
-    expect(hasIndividualTurn(s.db, repo, "w", at)).toBeFalse();
+    expect(hasReviewTurn(s.db, repo, "w", at)).toBeFalse();
     const expired = s.boot(at);
     expect(expired.description(8)).toBe("Respaldo individual · ventana vencida.");
     expect(expired.description(9)).toBe("En cola de respaldo individual (puesto 2).");
@@ -1018,7 +1018,7 @@ test("description contrasts expired 45-minute solo fallback and 15-minute review
   const handoff = s.boot(handoffAt);
   expect(handoff.description(8)).toBeUndefined();
   expect(handoff.solo(9, sha(9))).toBeTrue();
-  expect(hasIndividualTurn(s.db, repo, "w", handoffAt)).toBeTrue();
+  expect(hasReviewTurn(s.db, repo, "w", handoffAt)).toBeTrue();
   expect(handoff.description(9)).toBe("Respaldo individual en curso · quedan 45 min de ventana.");
 
   // Contrast with a 15-minute pending-review turn on PR #9 after an update receipt.
@@ -1031,13 +1031,13 @@ test("description contrasts expired 45-minute solo fallback and 15-minute review
   s.heads.set(9, sha(39));
   await s.tick(0, receipt.created + 60_000);
 
-  expect(hasIndividualTurn(s.db, repo, "w", reviewUntil - 1)).toBeTrue();
+  expect(hasReviewTurn(s.db, repo, "w", reviewUntil - 1)).toBeTrue();
   expect(s.boot(reviewUntil - 1).description(9)).toBe(
     "Revisión pendiente tras actualizar · quedan 1 min de turno individual.",
   );
 
   // At reviewUntil (before the next worker cycle), allocation already treats the review turn as expired.
-  expect(hasIndividualTurn(s.db, repo, "w", reviewUntil)).toBeFalse();
+  expect(hasReviewTurn(s.db, repo, "w", reviewUntil)).toBeFalse();
   expect(s.boot(reviewUntil).description(9)).toBe(
     "Revisión pendiente tras actualizar · turno individual vencido.",
   );
@@ -1358,6 +1358,7 @@ test("PR435 a split batch keeps the first individual while its CI is running", a
   const after = s.boot(46 * 60_000);
   after.refreshTurn(s.heads, new Set());
   expect(after.mustWait(9)).toBeTrue();
+  expect(hasReviewTurn(s.db, repo, "w", 46 * 60_000)).toBeTrue();
 });
 
 test("each abandoned operation gets a reconciliation pass then stops holding the batch", () => {

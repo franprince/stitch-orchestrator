@@ -10,12 +10,14 @@ import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
+import type { HostedJob } from "./loop-checks";
 import { managedJobs, managedWorkflow, trustedWorkflow } from "./managed-ci";
 import { nativeRequest, nativeResult, pushOnly } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
 import { projectProfile } from "./project-profiles";
 import { fullName } from "./queue";
+import { integrationPrefix } from "./review/contract";
 
 export type FailedJob = {
   workflow: string;
@@ -32,6 +34,7 @@ type Gate =
       pc?: PCRequest;
       pendingJobVerified?: boolean;
       replacement?: { run: number; job: number };
+      hosted?: HostedJob;
     }
   | { state: "failed"; failures: FailedJob[]; thermal?: PCRequest["thermal"] };
 const blocked: Gate = { state: "blocked" };
@@ -55,7 +58,14 @@ export async function dependencyCI(
   x: Dependency,
   previous?: PCRequest,
   floor: RetryCursor[] = [],
-  policy = ciRequirements(x.repo),
+  policy:
+    | { workflow: string; jobs: readonly string[]; inferred?: boolean }
+    | undefined = ciRequirements(x.repo),
+  matchRequired?: (
+    workflow: string,
+    run: number,
+    job: { id: number; name: string; conclusion: string },
+  ) => boolean,
 ): Promise<Gate> {
   const { repo, pr, head, base, branch } = x;
   const required = new Map<string, readonly string[]>();
@@ -63,6 +73,7 @@ export async function dependencyCI(
     for (const [path, name] of orchestratorJobs) required.set(".github/workflows/" + path, [name]);
   } else if (policy) required.set(".github/workflows/" + policy.workflow, policy.jobs);
   let replacement: { run: number; job: number } | undefined;
+  let hosted: HostedJob | undefined;
   const failures: FailedJob[] = [];
   let thermal: PCRequest["thermal"];
   const runs = await api(prRunsPath(head));
@@ -233,7 +244,17 @@ export async function dependencyCI(
       return blocked;
     const names: string[] = [];
     let failed = false;
-    if (custom && !(await nativeResult(api, x, r, result.jobs, previous))) return blocked;
+    const pinnedSelection =
+      !!matchRequired &&
+      projectProfile(repo).fallback === "pinned" &&
+      branch.startsWith(integrationPrefix) &&
+      required.has(r.path);
+    const pinnedRetry = pinnedSelection && !!previous && !previous.custom;
+    if (
+      (custom || pinnedRetry) &&
+      !(await nativeResult(api, x, r, result.jobs, previous, pinnedRetry))
+    )
+      return blocked;
     for (const j of result.jobs) {
       if (
         repo === ownRepo &&
@@ -271,6 +292,19 @@ export async function dependencyCI(
         !["success", "failure"].includes(j.conclusion)
       )
         return blocked;
+      if (
+        pinnedSelection &&
+        (j.labels?.length !== 1 ||
+          (!["ubuntu-24.04", "ubuntu-latest"].includes(j.labels[0]) &&
+            !(pinnedRetry && j.labels[0] === "stitch-pc-" + r.id)))
+      )
+        return blocked;
+      if (
+        matchRequired &&
+        required.get(r.path)?.includes(j.name) &&
+        !matchRequired(r.path, r.id, j)
+      )
+        return blocked;
       if (shared) {
         if (
           result.jobs.length !== 1 ||
@@ -306,6 +340,15 @@ export async function dependencyCI(
         )
           replacement = { run: r.id, job: j.id };
         if (!directJob && !pc && j.labels[0] !== "ubuntu-24.04") return blocked;
+        if (
+          store &&
+          j.labels[0] === "ubuntu-24.04" &&
+          r.run_attempt === 1 &&
+          Number.isSafeInteger(j.id) &&
+          j.id > 0 &&
+          j.conclusion === "success"
+        )
+          hosted = { run: r.id, attempt: r.run_attempt, job: j.id };
         // The worker only asks for inspection. The local dispatcher must
         // separately prove the stop, annotations and exact guest identity.
         const ended = Date.parse(j.completed_at);
@@ -389,5 +432,5 @@ export async function dependencyCI(
       return { state: "failed", failures, thermal };
     return { state: "failed", failures: failures.sort((a, b) => a.id - b.id) };
   }
-  return { state: "passed", ...(replacement && { replacement }) };
+  return { state: "passed", ...(replacement && { replacement }), ...(hosted && { hosted }) };
 }

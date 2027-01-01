@@ -23,6 +23,7 @@ import { LoopCycle } from "./loop-cycle";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
+import { ensureBatchState } from "./project-evidence";
 import { projectUsage } from "./project-planner";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
@@ -1154,6 +1155,21 @@ function automaticExample(
   };
   return { ...app, requests, discarded, config };
 }
+
+test("a review selection defers automatic Stitch tasks but allows a manual order", async () => {
+  for (const automatic of [false, true]) {
+    const { db, loops, started } = automatic ? automaticExample() : example();
+    ensureBatchState(db);
+    const turn = [1, 2].map((pr) => ({ pr, sha: String(pr).repeat(40), since: Date.now() }));
+    db.run("INSERT INTO project_batch_state VALUES (?, 'w',?)", [repo, JSON.stringify({ turn })]);
+    await loops.tick();
+    if (!automatic) {
+      expect(loops.change(requestPicks("key-c"))).toBe("queued");
+      await loops.tick();
+    }
+    expect(started).toEqual(automatic ? [] : ["c"]);
+  }
+});
 
 test("manual and automatic Loop starts use their own capacity while another project runs CI", async () => {
   for (const automatic of [false, true]) {

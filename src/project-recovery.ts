@@ -2,7 +2,6 @@ import type { Database } from "bun:sqlite";
 import { filePageSize } from "./batch-limits";
 import { reviewable, writablePR } from "./candidate";
 import { dependencyCI, installationFailure } from "./dependency-ci";
-import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
 import { type Board, type LoopTask, soleLoopTask } from "./loop-api";
 import {
@@ -18,6 +17,7 @@ import { feedbackField } from "./review/contract";
 import { githubFeedback } from "./review/github-review";
 import { fingerprint, type LoopEffects, nextRetryAt } from "./review/receipts";
 import { routineVote } from "./review/sessions";
+import { isSafeVerdictReason } from "./review/verdict-safety";
 import { oid, rejectedCheckFiles } from "./review-patch";
 
 export const recoveryKind = "bookmark-evidence";
@@ -86,13 +86,7 @@ export function projectRecovery(
       .get(fingerprint(repo, board.workspace, t.id, t.assessment, t.pr), row.sha);
     if (!reg) return;
     const { reason, head, path } = JSON.parse(reg.data) as Regression;
-    if (
-      !reason ||
-      reason.length > 500 ||
-      sensitivePatch(reason) ||
-      /[<>\x60]|https?:|[\r\n]/i.test(reason)
-    )
-      return;
+    if (!isSafeVerdictReason(reason)) return;
     return { kind: "regression", reason, revision, diagnosis: { head, path } };
   }
   if (row.scope?.status !== "ok" || t.state !== "FAILED") return;

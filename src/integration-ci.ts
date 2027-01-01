@@ -1,4 +1,5 @@
 import { actionsGate, checks, interruptedCI, latestRun } from "./ci";
+import { completeCheckRuns } from "./ci-config";
 import { dependencyCI } from "./dependency-ci";
 import type { API } from "./github";
 import { checkOriginal } from "./original-pr";
@@ -250,3 +251,52 @@ export const verifyIntegration: IntegrationGate = async ({
 
   return { state: verdict ?? "waiting", detail: ciDetail };
 };
+
+// A recovery needs the latest executed jobs on this exact PR and base.
+// An old billing request is only history once a replacement has actually run.
+export async function confirmedSelectionCI(
+  api: API,
+  b: Batch & { pr: number; head: string },
+  expected: "green" | "failed",
+) {
+  const { repo, pr, head, base_sha: base, pc } = b;
+  if (pc?.direct || pc?.thermal) return false;
+  const profile = projectProfile(repo);
+  const verified = new Map<number, { name: string; conclusion: string }>();
+  if (profile.gate === "checks") {
+    const payload = await api("commits/" + head + "/check-runs?per_page=100");
+    const runs = completeCheckRuns(payload, head);
+    if (!runs) return false;
+    for (const r of runs) {
+      if (!["success", "failure", "neutral", "skipped"].includes(r.conclusion)) return false;
+      if (r.app?.id === 15368) verified.set(r.id, r);
+    }
+    if (status(repo, runs) !== expected) return false;
+  }
+  const evidence = await dependencyCI(
+    api,
+    { repo, pr, head, base, branch: batchBranch(b) },
+    pc,
+    [],
+    profile,
+    (workflow, run, job) => {
+      const previous = pc?.custom?.find((r) => r.workflow === workflow) ?? pc;
+      if (previous && (run <= previous.run || previous.checkIds.includes(job.id))) return false;
+      if (!Number.isSafeInteger(job.id) || job.id < 1) return false;
+      const check = verified.get(job.id);
+      return (
+        profile.gate !== "checks" ||
+        (check?.name === job.name && check.conclusion === job.conclusion)
+      );
+    },
+  );
+  if (expected === "green") return evidence.state === "passed";
+  return (
+    evidence.state === "failed" &&
+    !evidence.thermal &&
+    evidence.failures.some(
+      (f) =>
+        f.workflow === ".github/workflows/" + profile.workflow && profile.jobs.includes(f.name),
+    )
+  );
+}

@@ -130,6 +130,47 @@ class Managed(unittest.TestCase):
                 api.assert_not_called()
         self.assertEqual(self.writes, [("POST", "/issues/13/labels", {"labels": ["stitch-ci"]})])
 
+    def test_hosted_confirmation_is_read_only_and_requires_all_independent_checks(self):
+        branch = "stitch/integration-" + "a" * 32
+        self.pr["head"]["ref"] = self.run["head_branch"] = branch
+        path = "/commits/" + self.head
+        checks = dict(total_count=1, check_runs=[self.job])
+        self.data[path + "/check-runs?filter=all&per_page=100"] = checks
+        status = dict(total_count=0, statuses=[], sha=self.head, state="pending")
+        self.data[path + "/status?per_page=100"] = status
+        q = dict(repo=self.repo, pr=13, head=self.head, base=self.base, branch=branch,
+                 hosted=True, run=76, attempt=1, job=88, id="c"*64)
+        self.assertEqual(agent.loop_check(q, self.get), "confirm")
+        with patch.object(agent, "api", side_effect=self.api), patch.object(
+                agent, "queue", return_value=dict(projects=[self.repo], loopChecks=[q])) as queue:
+            self.assertTrue(agent.process_loop(q))
+            queue.assert_called_with(ack=q["id"])
+        self.assertFalse(self.writes)
+        for obj, key, value in [
+            (q, "attempt", 2), (q, "run", 77), (q, "job", 89), (q, "refresh", 76),
+            (q, "original", {}), (self.run, "run_attempt", 2), (self.job, "runner_id", 0),
+            (self.job, "labels", ["stitch-pc-76"]), (self.job, "steps", []),
+            (self.job, "conclusion", "skipped"), (self.pr, "mergeable_state", "unstable"),
+            (checks, "total_count", 2), (status, "total_count", 1),
+            (self.data["/branches/develop"]["commit"], "sha", "c"*40),
+            (self.pr["head"], "sha", "f"*40),
+        ]:
+            with self.subTest(key=key, value=value), patch.dict(obj, {key: value}):
+                self.assertIsNone(agent.loop_check(q, self.get))
+        for conclusion in ["skipped", "failure", "neutral", None]:
+            with patch.dict(checks, total_count=2, check_runs=[self.job, dict(self.job, id=89, conclusion=conclusion)]):
+                self.assertIsNone(agent.loop_check(q, self.get))
+        for field, value in [("state", "failure"), ("sha", "f"*40)]:
+            with patch.dict(status, {field: value}):
+                self.assertIsNone(agent.loop_check(q, self.get))
+        with patch.dict(status, total_count=1, state="success", statuses=[dict(state="success")]):
+            self.assertEqual(agent.loop_check(q, self.get), "confirm")
+            for state in ["failure", "pending", None]:
+                with patch.dict(status, state=state):
+                    self.assertIsNone(agent.loop_check(q, self.get))
+            with patch.dict(status, statuses=[dict(state="failure")]):
+                self.assertIsNone(agent.loop_check(q, self.get))
+
     def test_loop_confirmation_requires_exact_refusal_and_full_clean_replacement(self):
         branch = "stitch/import"
         self.pr["head"]["ref"] = self.run["head_branch"] = branch

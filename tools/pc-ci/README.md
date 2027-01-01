@@ -74,6 +74,14 @@ El respaldo privado funciona con las plantillas verificadas de CI administrado. 
 
 La plantilla comprueba si existen Go, Cargo, Rust, Make y el compilador de C cuando el repositorio los necesita. Instala las herramientas que falten dentro del runner descartable. Si un proyecto requiere otra versión o bibliotecas adicionales, la instalación queda pendiente hasta que pase su CI.
 
+Para retomar un lote fallido tras un respaldo en la PC, el worker vuelve a comprobar la rama de integración, el workflow, los jobs requeridos y el run posterior al rechazo. La etiqueta del runner debe ser `stitch-pc-<id del run>`. Esta lectura no inicia otro respaldo. Si hay un bloqueo manual o una revisión pendiente en los PRs originales o en la integración, el worker espera.
+
+### Confirmar un job de GitHub
+
+Actualizá el agente junto con el worker. Si GitHub deniega al worker el resumen de checks por GraphQL y al menos una lectura de checks o estados por REST en un PR privado con CI administrado, la PC puede verificar el job exitoso de GitHub desde la cola `loopChecks`. La cuenta de `gh` necesita lectura de Actions, checks, estados, contenido y PRs. Esta operación solo consulta GitHub y confirma la solicitud al worker. No usa una VM ni cambia etiquetas.
+
+El agente verifica la plantilla, el PR, la rama, ambos commits y el primer intento del run y job en `ubuntu-24.04`. Exige que haya corrido `Run project checks` y que todos los checks y estados estén completos y en verde. Verifica también que el estado combinado corresponda al commit y concuerde con los estados individuales. GitHub informa `pending` cuando no hay estados. La confirmación dura tres minutos y solo vale para esa solicitud. Mientras espera la lectura, un PR individual puede ceder el turno. Un lote en integración conserva su reserva. Un job omitido, un cambio de base o una lectura incompleta impiden integrar. El worker vuelve a validar la selección antes del merge.
+
 ### PRs de Loop anteriores a la instalación
 
 Para actualizar una rama anterior al alta, el worker exige una aprobación contra la punta vigente, un ancestro verificado y la incorporación de la plantilla conocida en `develop`. Comprueba que el archivo esté ausente en el commit revisado, que la plantilla sea el único workflow y esté activo, y que no haya ejecuciones de PR para ese commit o haya una sola rechazada sin empezar en la base anterior. La actualización queda reservada por PR, base y commit. No inicia una VM ni transfiere la aprobación al commit nuevo.
@@ -233,4 +241,4 @@ systemctl --user daemon-reload
 systemctl --user enable --now stitch-ci-logs.timer
 ```
 
-Para verlo en **Resumen → Logs de CI**, desplegá primero el worker con `/dashboard/ci` y después la UI. Verificá que sin sesión devuelva 401. Recién entonces agregá `STITCH_SEND_CI_LOGS=1` a `host.env`. Cada actualización envía por el SSH configurado un informe JSON de hasta 500 KB al worker que lo reemplaza en el volumen privado. No se envían credenciales, consola ni líneas arbitrarias del journal. La vista marca datos desactualizados tras dos minutos. Quitá la variable para detener los envíos o ejecutá `systemctl --user disable --now stitch-ci-logs.timer` para detener la captura del panel. El último informe permanece hasta su reemplazo o eliminación.
+Para verlo en **Resumen → Logs de CI**, desplegá primero el worker con `/dashboard/ci` y después la UI. Verificá que sin sesión muestre el acceso privado y que `/dashboard/ci/data` devuelva 401. Recién entonces agregá `STITCH_SEND_CI_LOGS=1` a `host.env`. Cada actualización envía por el SSH configurado un informe JSON de hasta 500 KB al worker que lo reemplaza en el volumen privado. No se envían credenciales, consola ni líneas arbitrarias del journal. La vista marca datos desactualizados tras dos minutos. Quitá la variable para detener los envíos o ejecutá `systemctl --user disable --now stitch-ci-logs.timer` para detener la captura del panel. El último informe permanece hasta su reemplazo o eliminación.

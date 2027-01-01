@@ -77,6 +77,10 @@ Compare two new imports with empty inventories. A batch candidate without a conf
 
 Check both snapshots against the pinned run and live branch in the PC agent. Share the size window across Loop discovery, grouping and publication, limit parallel reads and prune incompatible combinations.
 
+## Hosted confirmation
+
+Require an explicit rollup permission denial and a REST scope denial on the current PR. Let individual turns rotate while awaiting this read. Forward the verified hosted job to the existing short-lived confirmation queue and recheck the workflow, job and independent results on the PC. Exercise the worker and dispatcher independently with positive and negative fixtures.
+
 ## Dashboard visibility for Bookmark Save batching and billing routing
 
 Read `STITCH_PC_BILLING` through a least-privilege read-only GitHub client (`billingVariableAPI`) cached by `BillingRouteCache` on scheduled `Metrics.poll` ticks, query `loop_pc` (tracking `firstSeen` wait duration) and `bookmark_groups` (including `reviewUntil`) in `src/pc-status.ts`, distinguish `BookmarkGroup.description(pr)` states in `src/bookmark-group.ts`, expose `pcStatus` in `Dashboard.snapshot()` and ETag, and render live-updating **Respaldo en PC y lotes** and inline **CI de pull requests** billing status in `src/ui/panel.js` with updated operator docs and help.

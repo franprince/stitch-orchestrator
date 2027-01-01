@@ -13,7 +13,7 @@ import {
   parseBillingVariable,
   pcQueueStatus,
 } from "./pc-status";
-import { hasIndividualTurn, separateMs } from "./project-batch";
+import { hasReviewTurn, separateMs } from "./project-batch";
 import { ensureBatchState } from "./project-evidence";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
@@ -2133,7 +2133,7 @@ test("healthDetail updates open dialog when 45-minute solo fallback and 15-minut
   ]);
   const soloGroup = bookmarkGroupStatus(soloDb, "ws-1", billingRepo);
   const soloStart = soloUntil - 30_000;
-  expect(hasIndividualTurn(soloDb, billingRepo, "ws-1", soloStart)).toBeTrue();
+  expect(hasReviewTurn(soloDb, billingRepo, "ws-1", soloStart)).toBeTrue();
 
   const soloDialog = await createHealthDetailHarness(
     {
@@ -2153,7 +2153,7 @@ test("healthDetail updates open dialog when 45-minute solo fallback and 15-minut
   // At the 45-minute boundary (before the next worker cycle), allocation treats the turn
   // as expired and the open dialog updates to "ventana vencida".
   soloDialog.advanceNow(30_000);
-  expect(hasIndividualTurn(soloDb, billingRepo, "ws-1", soloUntil)).toBeFalse();
+  expect(hasReviewTurn(soloDb, billingRepo, "ws-1", soloUntil)).toBeFalse();
   flushTimers(soloDialog.timers);
   expect(soloDialog.fieldValue(soloContent, "Respaldo individual")).toBe(
     "#142 · ventana vencida · en cola: #145",
@@ -2179,7 +2179,7 @@ test("healthDetail updates open dialog when 45-minute solo fallback and 15-minut
   ]);
   const reviewGroup = bookmarkGroupStatus(reviewDb, "ws-1", billingRepo);
   const reviewStart = reviewUntil - 30_000;
-  expect(hasIndividualTurn(reviewDb, billingRepo, "ws-1", reviewStart)).toBeTrue();
+  expect(hasReviewTurn(reviewDb, billingRepo, "ws-1", reviewStart)).toBeTrue();
 
   const reviewDialog = await createHealthDetailHarness(
     {
@@ -2199,7 +2199,7 @@ test("healthDetail updates open dialog when 45-minute solo fallback and 15-minut
   // At reviewUntil (before the next worker cycle), allocation already treats the review turn
   // as expired and the open dialog reports the expired individual turn.
   reviewDialog.advanceNow(30_000);
-  expect(hasIndividualTurn(reviewDb, billingRepo, "ws-1", reviewUntil)).toBeFalse();
+  expect(hasReviewTurn(reviewDb, billingRepo, "ws-1", reviewUntil)).toBeFalse();
   flushTimers(reviewDialog.timers);
   expect(reviewDialog.fieldValue(reviewContent, "Respaldo individual")).toBe(
     "#142 · revisión pendiente · turno individual vencido · en cola: #145",

@@ -19,6 +19,7 @@ import {
   resolveBatch,
   resultTimedOut,
   selectedCIFailure,
+  selectionRecheckWaiting,
   sourceCIWaiting,
   splitTimeoutRepair,
   staleApproval,
@@ -52,7 +53,7 @@ import { createLimiter, mapWithConcurrency, runOrderedWithConcurrency } from "./
 import { GITHUB_OWNER } from "./config";
 import { type EligibilityStatus, sensitivePatch } from "./eligibility";
 import { proveTest } from "./equivalence";
-import { type API, github } from "./github";
+import { type API, github, isGitHubRefusal } from "./github";
 import { type IntegrationGate, verifyIntegration } from "./integration-ci";
 import { singlePRWorkflow } from "./onboard";
 import {
@@ -76,8 +77,11 @@ import {
 import {
   absentSelection,
   publishSelection,
+  recheckSelection,
+  reconcileFailedSelection,
   refreshSelection,
   unconfirmedSelection,
+  unopposedSelectionPull,
 } from "./project-publication";
 import { collect, fullName as name, type Pull, type Queue, type Repo, targets } from "./queue";
 import { quota, ReviewControls } from "./quota";
@@ -176,6 +180,7 @@ export type Batch = {
   publication?: "preparing" | "sending";
   selectionReviewer?: Provider;
   selectionProof?: string;
+  selectionRecheck?: true;
   reviewVerdict?: "ok" | "blocked" | "unknown";
   sourceFailures?: SourceFailure[];
   attempt: number;
@@ -856,8 +861,8 @@ export class Worker {
     return true;
   }
 
-  // The caller has either proved the old branch and PR absent, or has
-  // never reached the write checkpoint. Only release this exact attempt.
+  // Release only this exact attempt after confirming that publication
+  // never started, no candidate exists or its unmerged closure is proven.
   private replanSelection(b: Batch, reason: string) {
     const db = this.q.db;
     const obsolete = obsoleteBackendHold(b);
@@ -984,6 +989,30 @@ export class Worker {
           return;
         }
         if (this.releaseThrottled(b)) return;
+        if (b.selected && b.message === selectedCIFailure && b.items.length > 1) {
+          const current = () =>
+            !this.controls.stopped(b.repo) &&
+            !this.controls.read().paused &&
+            !this.draining() &&
+            this.canReplanReview(b);
+          const outcome = await reconcileFailedSelection(
+            this.q.db,
+            limitedClient(b.repo),
+            b,
+            this.verifyCI,
+            current,
+          );
+          if (outcome === "recheck" && current() && this.hasSlot(b.repo)) {
+            b.selectionRecheck = true;
+            b.workflowResumedAt = Date.now();
+            this.save(b, "checking");
+            return;
+          }
+          if (outcome === "closed") {
+            this.replanSelection(b, "Falló el lote. Cada PR vuelve a revisión individual.");
+            return;
+          }
+        }
         if (
           b.selected &&
           !b.publication &&
@@ -3093,6 +3122,19 @@ export class Worker {
         stale = true;
         return;
       }
+      if (
+        b.selectionRecheck &&
+        (source.number !== i.pr ||
+          source.merged !== false ||
+          source.head.ref !== i.branch ||
+          source.base.sha !== b.base_sha ||
+          source.base.repo?.full_name !== name(b.repo) ||
+          source.mergeable !== true ||
+          !unopposedSelectionPull(source))
+      ) {
+        waiting = true;
+        return;
+      }
       if ((b.cloud || queued) && source.labels?.some(rejectionLabel)) {
         stale = true;
         return;
@@ -3107,9 +3149,11 @@ export class Worker {
         if (
           await changesRequested(limitedApi, i.pr, {
             ownerId: this.env.DASHBOARD_OWNER_ID,
+            blockPending: b.selectionRecheck,
           })
         ) {
-          stale = true;
+          if (b.selectionRecheck) waiting = true;
+          else stale = true;
           return;
         }
       }
@@ -3571,6 +3615,9 @@ export class Worker {
       });
       return this.save(b, "done");
     }
+    // A stale open snapshot cannot undo an acknowledged or uncertain merge.
+    if (b.selected && b.items.length > 1 && (b.state === "merging" || b.state === "closing"))
+      return;
     if (b.direct && b.state === "closing") return;
     if (p.state !== "open" || p.draft)
       return this.save(b, "hold", "Candidate or inputs stale", {
@@ -3589,7 +3636,8 @@ export class Worker {
       return this.staleCandidate(b, api, p, "Candidate or inputs stale", {
         code: "candidate_or_inputs_stale",
       });
-    if (inputs === "waiting") return this.save(b, "hold", sourceCIWaiting);
+    const waitingReason = b.selectionRecheck ? selectionRecheckWaiting : sourceCIWaiting;
+    if (inputs === "waiting") return this.save(b, "hold", waitingReason);
     if (b.state !== "retryQueued" && b.state !== "waiting" && this.workflowElapsed(b) > 7200000)
       return this.save(b, "hold", "CI timeout", { code: "ci_timeout" });
     const gate = await this.verifyCI({
@@ -3693,7 +3741,7 @@ export class Worker {
       return this.staleCandidate(b, api, p, "Inputs changed", {
         code: "inputs_changed",
       });
-    if (latest === "waiting") return this.save(b, "hold", sourceCIWaiting);
+    if (latest === "waiting") return this.save(b, "hold", waitingReason);
     if (this.needsFix(b, latest.failures))
       return this.save(b, "retryQueued", "Falló el CI de origen antes del merge.");
     if (b.direct) {
@@ -3711,10 +3759,16 @@ export class Worker {
         return;
       if (await this.holdIfChangesRequested(b, api, b.pr!)) return;
     }
+    if (b.selectionRecheck && !(await recheckSelection(api, b)))
+      return this.save(b, "hold", selectionRecheckWaiting);
     this.save(b, "merging");
     const m = await api("pulls/" + b.pr + "/merge", "PUT", {
       sha: b.head,
       merge_method: "squash",
+    }).catch((error) => {
+      if (b.selected && b.items.length > 1 && isGitHubRefusal(error, [405, 409]))
+        return { merged: false };
+      throw error;
     });
     if (m.merged) this.save(b, "closing");
     else this.save(b, "hold", "Merge declined", { code: "merge_declined" });

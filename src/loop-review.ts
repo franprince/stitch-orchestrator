@@ -19,7 +19,7 @@ import { loopBudget } from "./review/loop-budget";
 import { prepareReview } from "./review/primary-review";
 import { fingerprint, type LoopEffects } from "./review/receipts";
 import { inspectionOnly, type ReviewInput } from "./review/review-model";
-import { fromGitHub, oid, rejectedCheckFiles } from "./review-patch";
+import { oid, readProposal, rejectedCheckFiles } from "./review-patch";
 export type ReviewConfig = {
   env?: Record<string, string | undefined>;
   request?: typeof fetch;
@@ -405,11 +405,19 @@ export class LoopReview {
     if (!taskValid) return hold("Cambió la tarea o el PR.");
     const [baseResult, proposalResult] = await Promise.allSettled([
       target !== base && !protectedPR ? verifyBase() : Promise.resolve(true),
-      fromGitHub(api, repo, base, item),
+      readProposal(api, repo, base, item),
     ]);
-    if (baseResult.status === "rejected") throw baseResult.reason;
-    if (!baseResult.value) return hold("Falta verificar el historial de develop.");
-    if (proposalResult.status === "rejected") throw proposalResult.reason;
+    // A missing diff says nothing about an outstanding check or write.
+    const incomplete = () =>
+      (group?.retainedTurn(num) ? retain : hold)(
+        "No se pudo verificar el diff. Se volverá a consultar.",
+      );
+    if (
+      baseResult.status === "rejected" ||
+      !baseResult.value ||
+      proposalResult.status === "rejected"
+    )
+      return incomplete();
     const proposal = proposalResult.value;
     // Never forward a screened patch, including its context. Only the
     // submitted change can justify a request to narrow the original PR.
@@ -448,25 +456,7 @@ export class LoopReview {
         verified: true,
       };
     }
-    const { evidence, sha256 } = prepareReview(proposal);
-    if (admissionOnly?.base !== undefined && base !== admissionOnly.base)
-      return hold("Cambió la base del reintento de CI.");
-    const {
-      context: regression,
-      defect,
-      missedEvidence,
-    } = await regressionReview(proposal.files, sha, priorRegression, (rejected, kind) =>
-      rejectedCheckFiles(api, base, rejected, kind),
-    );
-    // The reviewer retains the historical diagnosis to assess relevance.
-    // A reminder to the writer must not resurrect a verified withdrawn edit.
-    const withdrawn =
-      priorRegression?.path && regression?.withdrawnTests?.includes(priorRegression.path);
-    const outstanding =
-      withdrawn && priorRegression
-        ? { ...priorRegression, path: undefined, reason: originalCoverage }
-        : priorRegression;
-    if (recheck && !missedEvidence) return hold("Falta un control nuevo para el defecto original.");
+
     const finding =
       feedback.verdict === "block" ||
       reviewStatus(row).finding ||
@@ -482,7 +472,7 @@ export class LoopReview {
     // A review of an outdated branch would have to run again after its sync.
     // Ask the protected writer to update an unblocked PR first. This grants
     // neither approval nor any other write.
-    if (
+    const sync =
       protectedPR &&
       !collectOnly &&
       (target !== base || proposal.behind) &&
@@ -490,12 +480,36 @@ export class LoopReview {
       !inactive &&
       !admissionOnly &&
       !repairOnly &&
-      row.scope?.status === "ok"
-    )
+      row.scope?.status === "ok";
+    let prepared: ReturnType<typeof prepareReview> | undefined;
+    try {
+      if (sync) proposal.validateForSync();
+      else prepared = prepareReview(await proposal.forReview());
+    } catch {
+      return incomplete();
+    }
+    if (admissionOnly?.base !== undefined && base !== admissionOnly.base)
+      return hold("Cambió la base del reintento de CI.");
+    const checked = await regressionReview(proposal.files, sha, priorRegression, (rejected, kind) =>
+      rejectedCheckFiles(api, base, rejected, kind),
+    ).catch(() => undefined);
+    if (!checked) return incomplete();
+    const { context: regression, defect, missedEvidence } = checked;
+    // The reviewer retains the historical diagnosis to assess relevance.
+    // A reminder to the writer must not resurrect a verified withdrawn edit.
+    const withdrawn =
+      priorRegression?.path && regression?.withdrawnTests?.includes(priorRegression.path);
+    const outstanding =
+      withdrawn && priorRegression
+        ? { ...priorRegression, path: undefined, reason: originalCoverage }
+        : priorRegression;
+    if (recheck && !missedEvidence) return hold("Falta un control nuevo para el defecto original.");
+    if (!prepared)
       return {
         ...retain("Se actualizará la rama con develop antes de revisarla."),
         synchronize: !reviewOnly,
       };
+    const { evidence, sha256 } = prepared;
     const assessment = {
       task,
       regression,
