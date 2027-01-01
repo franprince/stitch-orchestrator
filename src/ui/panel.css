@@ -2446,6 +2446,8 @@ body:has(dialog[open]) {
   overflow-x: hidden;
   padding: 18px var(--dialog-pad-x) var(--dialog-pad-y);
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
 }
 .dialog-body > :first-child {
   margin-top: 0;
@@ -2575,6 +2577,25 @@ dialog a .icon {
   overflow-x: hidden;
   padding: 16px var(--dialog-pad-x) var(--dialog-pad-y);
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.dialog-body:not(:has(.resolution-panel .dialog-actions))::after,
+.service-panel:not([hidden]):not(:has(.review-controls))::after {
+  content: "";
+  display: block;
+  position: sticky;
+  bottom: calc(var(--dialog-pad-y, 28px) * -1);
+  z-index: 1;
+  height: 40px;
+  margin: -12px calc(var(--dialog-pad-x, 28px) * -1) calc(var(--dialog-pad-y, 28px) * -1);
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    color-mix(in srgb, var(--dialog-surface, var(--panel)) 85%, transparent) 60%,
+    var(--dialog-surface, var(--panel))
+  );
+  pointer-events: none;
 }
 .service-panel:has(.review-controls):not([hidden]) {
   display: flex;
@@ -2765,12 +2786,14 @@ dialog a .icon {
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  align-items: start;
   gap: 14px;
 }
 .settings-grid .setting {
   margin: 0;
   gap: 6px;
   min-width: 0;
+  align-content: start;
 }
 .setting small,
 dialog .settings-note {
@@ -5074,6 +5097,10 @@ dialog .selector-consent:has(input:disabled) {
   }
   dialog .dialog-body .resolution-panel .dialog-actions {
     position: static;
+  }
+  dialog .dialog-body:not(:has(.resolution-panel .dialog-actions))::after,
+  dialog .service-panel:not([hidden]):not(:has(.review-controls))::after {
+    display: none;
   }
 }
 
