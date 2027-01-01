@@ -1,7 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Dashboard } from "./dashboard";
+import * as dashboardQuery from "./dashboard-query";
 import { dashboardUI } from "./dashboard-ui";
 import { GitHubLogin } from "./oauth";
+import * as processing from "./processing";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { dashboardAssets, uiText } from "./ui/frame";
@@ -33,7 +35,11 @@ function authenticatedDashboard() {
   const render = dashboardUI(origin, async (url, options) => {
     expect(url.href).toBe(origin + "/dashboard/data");
     expect(options.redirect).toBe("error");
-    expect(options.headers).toEqual({ cookie, accept: "application/json" });
+    expect(options.headers).toEqual({
+      cookie,
+      accept: "application/json",
+      "x-stitch-snapshot": "2",
+    });
     return panel.handle(new Request(url, options));
   });
   return { panel, render };
@@ -138,7 +144,7 @@ test("invalid origins, missing snapshots and unsafe form values fail closed", as
         csrf: '"><script>private detail</script>',
         prRepos: [],
         rows: [],
-        currentBatches: [],
+        batchResults: { items: [], total: 0, failedCount: 0, waitingCount: 0 },
         worker: {},
         quota: {},
       }),
@@ -309,7 +315,17 @@ test("#help renders search, four topic tabs, plain-language default copy, and co
 });
 
 // Runs the #tareas block of the panel on a DOM reduced to classes and text.
-async function tasksView(rows: any[], { rollout, loops = [], background = [] }: any = {}) {
+async function tasksView(
+  rows: any[],
+  {
+    rollout,
+    loops = [],
+    background = [],
+    initialRepo = "",
+    withEtags = false,
+    timeOfDay = () => "20:00",
+  }: any = {},
+) {
   const source = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
   const start = source.indexOf("const taskSteps");
   const end = source.indexOf("const tasksPanel = createTasksPanel();");
@@ -331,16 +347,30 @@ async function tasksView(rows: any[], { rollout, loops = [], background = [] }: 
     },
   });
   const view = node("view");
-  const state = { open: true };
+  const repoEl = { value: initialRepo };
+  const state = { open: true, rows, pages: 2, version: 1, failRows: false };
   const requests: string[] = [];
+  const requestHeaders: Array<string | null> = [];
+  let jsonParses = 0;
   const timers: (() => void)[] = [];
   const now = Date.now();
   const activity = {
+    now,
     worker: { state: "active", updated: new Date(now).toISOString() },
     usage: { background },
     loops,
   };
+  const activityBoard = {
+    rows: new Map(),
+    expanded: null,
+    refresh: null,
+    last: activity as any,
+    offline: false,
+    at: now,
+    listeners: new Set<(board: any) => void>(),
+  };
   const scope: Record<string, unknown> = {
+    activityBoard,
     data: {
       quota: { busySeconds: 30, usedTurns: 1, parallelBatches: 4 },
       prRepos: ["app", "idle"],
@@ -348,7 +378,7 @@ async function tasksView(rows: any[], { rollout, loops = [], background = [] }: 
     },
     document: { hidden: false, activeElement: null },
     tasksView: () => state.open,
-    $: (id: string) => (id === "repo" ? { value: "" } : view),
+    $: (id: string) => (id === "repo" ? repoEl : view),
     el: (_tag: string, className = "", ...children: any[]) => node(className, ...children),
     div: node,
     span: node,
@@ -360,16 +390,38 @@ async function tasksView(rows: any[], { rollout, loops = [], background = [] }: 
     workerForm: () => node("form"),
     stopped: () => false,
     plural: (n: number, one: string, many: string) => (n === 1 ? one : many),
-    timeOfDay: () => "20:00",
+    timeOfDay,
     dependabotStates: {},
     captureFocusTarget: () => null,
     restoreFocusIfUnfocused() {},
     setTimeout: (fn: () => void) => timers.push(fn),
-    fetchDashboard: async (path: string) => {
+    fetchDashboard: async (path: string, init?: RequestInit) => {
       requests.push(path);
-      if (path === "/dashboard/activity") return Response.json(activity);
-      const at = Number(new URL(path, origin).searchParams.get("page"));
-      return Response.json({ items: rows.slice(at * 50, at * 50 + 50), pages: 2 });
+      const inm = new Headers(init?.headers).get("if-none-match");
+      requestHeaders.push(inm);
+      if (path === "/dashboard/activity") {
+        throw Error("tasksPanel must not poll /dashboard/activity directly");
+      }
+      if (state.failRows) {
+        return new Response(null, { status: 503 });
+      }
+      const url = new URL(path, origin);
+      const at = Number(url.searchParams.get("page"));
+      const selectedRepo = url.searchParams.get("repo") || "";
+      const scoped = selectedRepo ? state.rows.filter((r) => r.repo === selectedRepo) : state.rows;
+      const pages = selectedRepo ? Math.max(1, Math.ceil(scoped.length / 50)) : state.pages;
+      const etag = `W/"v${state.version}:${selectedRepo || "*"}:p${at}:n${pages}"`;
+      if (withEtags && inm === etag) {
+        return new Response(null, { status: 304, headers: { etag } });
+      }
+      const payload = { items: scoped.slice(at * 50, at * 50 + 50), pages };
+      const res = Response.json(payload, { headers: withEtags ? { etag } : {} });
+      const origJson = res.json.bind(res);
+      res.json = async () => {
+        jsonParses++;
+        return origJson();
+      };
+      return res;
     },
   };
   const panel = new Function(
@@ -386,9 +438,18 @@ async function tasksView(rows: any[], { rollout, loops = [], background = [] }: 
       : [];
   const clean = (n: any) => text(n).replace(/\s+/g, " ").trim();
   return {
+    panel,
+    repoEl,
+    activityBoard,
     state,
     requests,
+    requestHeaders,
+    jsonParses: () => jsonParses,
     timers,
+    notifyActivity(patch: { last?: any; offline?: boolean; at?: number }) {
+      Object.assign(activityBoard, patch);
+      for (const listener of activityBoard.listeners) listener(activityBoard);
+    },
     text: () => clean(view),
     lane: (name: string) => clean(find((n) => n.id === "task-lane-" + name)[0]),
     rows: () => find((n) => n.className.startsWith("task-row")).map(clean),
@@ -468,13 +529,731 @@ test("Tareas reads every page and stops polling when it closes", async () => {
   expect(view.lane("wait")).toContain("Ver 57 más");
   // The reviewer's name comes from the worker's reason.
   expect(view.lane("wait")).toContain("se lo manda a Claude, que tiene hasta 1 h.");
-  expect(view.requests).toHaveLength(3);
+  expect(view.requests).toHaveLength(2);
+  expect(view.requests.some((r) => r.startsWith("/dashboard/activity"))).toBe(false);
   view.timers.shift()?.();
   await Bun.sleep(5);
-  expect(view.requests).toHaveLength(6);
+  expect(view.requests).toHaveLength(4);
   view.state.open = false;
   view.timers.shift()?.();
   await Bun.sleep(5);
-  expect(view.requests).toHaveLength(6);
+  expect(view.requests).toHaveLength(4);
   expect(view.timers).toHaveLength(0);
+});
+
+test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and deduplicates turnBatches across projectMap and batchResults", async () => {
+  const worker = new Worker(new Queue());
+  const repos = ["alpha", "beta", "gamma", "delta"];
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    repos,
+    [],
+    new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
+  );
+  const now = Date.now();
+  worker.save(
+    {
+      repo: "alpha",
+      id: "active-merging",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 10_000,
+      state: "merging",
+      pr: 201,
+      items: [{ pr: 11, head_sha: "a".repeat(40), paths: ["src/a.ts"] }],
+    },
+    "merging",
+  );
+  worker.save(
+    {
+      repo: "beta",
+      id: "active-closing",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 20_000,
+      state: "closing",
+      pr: 202,
+      items: [{ pr: 12, head_sha: "c".repeat(40), paths: ["src/b.ts"] }],
+    },
+    "closing",
+  );
+  worker.save(
+    {
+      repo: "gamma",
+      id: "completed-done",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 30_000,
+      state: "done",
+      pr: 203,
+      items: [{ pr: 13, head_sha: "d".repeat(40), paths: ["src/c.ts"] }],
+    },
+    "done",
+  );
+  worker.save(
+    {
+      repo: "delta",
+      id: "queued-retry",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 40_000,
+      state: "retryQueued",
+      pr: 204,
+      items: [{ pr: 14, head_sha: "e".repeat(40), paths: ["src/d.ts"] }],
+    },
+    "retryQueued",
+  );
+  worker.q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    "alpha",
+    11,
+    JSON.stringify({
+      repo: "alpha",
+      num: 11,
+      sha: "a".repeat(40),
+      state: "OPEN",
+      base: "develop",
+      updated: new Date(now).toISOString(),
+    }),
+  ]);
+  worker.q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    "beta",
+    12,
+    JSON.stringify({
+      repo: "beta",
+      num: 12,
+      sha: "c".repeat(40),
+      state: "OPEN",
+      base: "develop",
+      updated: new Date(now).toISOString(),
+    }),
+  ]);
+
+  const spy = spyOn(dashboardQuery, "queryBatches");
+  const realProcessingFor = processing.processingFor;
+  const processingSpy = spyOn(processing, "processingFor").mockImplementation((ctx) => {
+    const res = realProcessingFor(ctx);
+    return {
+      ...res,
+      turns: (rows) =>
+        res
+          .turns(rows)
+          .map((turn) => (turn.repo === "gamma" ? { ...turn, batchId: "completed-done" } : turn)),
+    };
+  });
+  try {
+    const snap = panel.snapshot(token) as Record<string, unknown>;
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]?.[2]?.toString()).toBe("latest=1&map=overview");
+    expect("currentBatches" in snap).toBeFalse();
+    expect("currentBatchesTotal" in snap).toBeFalse();
+
+    const projectMap = snap.projectMap as {
+      items: Array<{ id: string; state: string }>;
+      total: number;
+      pageSize: number;
+    };
+    const batchResults = snap.batchResults as {
+      items: Array<{ id: string; state: string }>;
+      total: number;
+    };
+    expect(projectMap.items.map((b) => b.id)).toEqual(["active-closing", "active-merging"]);
+    expect(projectMap.total).toBe(2);
+    expect(projectMap.pageSize).toBe(4);
+    expect(batchResults.items.map((b) => b.id)).toEqual(["completed-done"]);
+    expect(batchResults.total).toBe(1);
+
+    const turns = snap.turns as Array<{ repo: string; status: string; batchId?: string }>;
+    expect(turns.filter((t) => t.batchId).map((t) => [t.repo, t.batchId])).toEqual([
+      ["alpha", "active-merging"],
+      ["beta", "active-closing"],
+      ["gamma", "completed-done"],
+      ["delta", "queued-retry"],
+    ]);
+
+    const turnBatches = snap.turnBatches as Record<string, { id: string; state: string }>;
+    expect(Object.keys(turnBatches)).toEqual(["queued-retry"]);
+    expect(turnBatches["queued-retry"]).toMatchObject({
+      id: "queued-retry",
+      state: "retryQueued",
+    });
+    expect(turnBatches["active-merging"]).toBeUndefined();
+    expect(turnBatches["active-closing"]).toBeUndefined();
+    expect(turnBatches["completed-done"]).toBeUndefined();
+
+    // dashboardUI accepts the deduplicated snapshot and rejects one without batchResults.items.
+    panel.sessions.set(session, { csrf: token, expires: Date.now() + 60_000 });
+    const ok = await dashboardUI(origin, async (url, options) =>
+      panel.handle(new Request(url, options)),
+    )(request());
+    expect(ok.status).toBe(200);
+    const missingBatchResults = await dashboardUI(origin, async () =>
+      Response.json({
+        csrf: token,
+        prRepos: [],
+        rows: [],
+        worker: {},
+        quota: {},
+      }),
+    )(request());
+    expect(missingBatchResults.status).toBe(503);
+  } finally {
+    spy.mockRestore();
+    processingSpy.mockRestore();
+  }
+});
+
+test("panel.js grouped list only reuses batchResults in overview with projectMap and fetches full list + pagination outside overview", async () => {
+  const worker = new Worker(new Queue());
+  const repos = ["alpha", "beta"];
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    repos,
+    [],
+    new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
+  );
+  const now = Date.now();
+  for (let i = 1; i <= 8; i++) {
+    worker.save(
+      {
+        repo: i % 2 === 0 ? "beta" : "alpha",
+        id: `done-${i}`,
+        attempt: 1,
+        base_sha: "b".repeat(40),
+        started: now - (20 - i) * 1000,
+        state: "done",
+        pr: 100 + i,
+        items: [{ pr: i, head_sha: `${i}`.repeat(40).slice(0, 40), paths: [`src/d${i}.ts`] }],
+      },
+      "done",
+    );
+  }
+  worker.save(
+    {
+      repo: "alpha",
+      id: "active-1",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 2000,
+      state: "checking",
+      pr: 201,
+      items: [{ pr: 21, head_sha: "a".repeat(40), paths: ["src/a1.ts"] }],
+    },
+    "checking",
+  );
+  worker.save(
+    {
+      repo: "beta",
+      id: "active-2",
+      attempt: 1,
+      base_sha: "b".repeat(40),
+      started: now - 1000,
+      state: "merging",
+      pr: 202,
+      items: [{ pr: 22, head_sha: "c".repeat(40), paths: ["src/a2.ts"] }],
+    },
+    "merging",
+  );
+
+  const snap = panel.snapshot(token) as Record<string, any>;
+  const source = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const start = source.indexOf("function batchView()");
+  const end = source.indexOf("function listHeader(");
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+
+  const filterKeys = [
+    "stage",
+    "state",
+    "eligibility",
+    "base",
+    "review",
+    "level",
+    "model",
+    "verdict",
+  ];
+  const controls = new Map<string, { value: string }>(
+    ["repo", "order", "search", ...filterKeys].map((id) => [id, { value: "" }]),
+  );
+  const $ = (id: string) => controls.get(id) ?? { value: "" };
+  const mapFilters = ["search", "stage", "level", "model", "verdict"].map($);
+  const state = {
+    data: snap,
+    loose: false,
+    failedMap: false,
+    processingFilter: "",
+    page: 0,
+    category: "",
+    hash: "#procesamiento",
+  };
+  const api = new Function(
+    "$",
+    "mapFilters",
+    "filterKeys",
+    "integratedHash",
+    "overview",
+    "discardedSource",
+    "state",
+    `
+    let data = state.data;
+    let loose = state.loose;
+    let failedMap = state.failedMap;
+    let processingFilter = state.processingFilter;
+    let page = state.page;
+    let category = state.category;
+    const location = { get hash() { return state.hash; } };
+    const sync = () => {
+      data = state.data;
+      loose = state.loose;
+      failedMap = state.failedMap;
+      processingFilter = state.processingFilter;
+      page = state.page;
+      category = state.category;
+    };
+    ${source.slice(start, end)}
+    return {
+      batchView: () => { sync(); return batchView(); },
+      canUseSnapshotList: (g) => { sync(); return canUseSnapshotList(g); },
+      snapshotListPage: (g) => { sync(); return snapshotListPage(g); },
+      buildListUrl: (g) => { sync(); return buildListUrl(g); },
+    };
+    `,
+  )(
+    $,
+    mapFilters,
+    filterKeys,
+    "#prs-integrados",
+    () => false,
+    () => false,
+    state,
+  ) as {
+    batchView: () => string;
+    canUseSnapshotList: (groups: boolean) => boolean;
+    snapshotListPage: (groups: boolean) => any;
+    buildListUrl: (groups: boolean) => string;
+  };
+
+  // In overview with both batchResults and projectMap, snapshot reuse preserves active + done batches.
+  expect(api.batchView()).toBe("overview");
+  expect(api.canUseSnapshotList(true)).toBeTrue();
+  const overviewPage = api.snapshotListPage(true);
+  expect(overviewPage.running.map((b: { id: string }) => b.id)).toEqual(["active-2", "active-1"]);
+  expect(overviewPage.items).toHaveLength(6);
+  expect(overviewPage.total).toBe(8);
+
+  // Without projectMap, partial batchResults must not be reused (would drop active batches).
+  state.data = { ...snap, projectMap: undefined };
+  expect(api.batchView()).toBe("overview");
+  expect(api.canUseSnapshotList(true)).toBeFalse();
+  const partialFallback = api.snapshotListPage(true);
+  expect(partialFallback.items).toEqual([]);
+  expect(partialFallback.total).toBe(0);
+  const overviewFetchUrl = new URL(api.buildListUrl(true), origin);
+  expect(overviewFetchUrl.pathname).toBe("/dashboard/batches");
+  const overviewFetched = panel.listBatches(overviewFetchUrl.searchParams);
+  expect(overviewFetched.running?.map((b) => b.id)).toEqual(["active-2", "active-1"]);
+  expect(overviewFetched.items).toHaveLength(6);
+  expect(overviewFetched.total).toBe(8);
+  expect(overviewFetched.pages).toBe(2);
+
+  // Outside overview (stage=active -> map=current), partial batchResults is never reused; query fetches active batches.
+  state.data = snap;
+  controls.get("stage")!.value = "active";
+  expect(api.batchView()).toBe("current");
+  expect(api.canUseSnapshotList(true)).toBeFalse();
+  expect(api.snapshotListPage(true).items).toEqual([]);
+  expect(api.snapshotListPage(true).total).toBe(0);
+  const activeUrl = new URL(api.buildListUrl(true), origin);
+  expect(activeUrl.searchParams.get("map")).toBe("current");
+  const activeFetched = panel.listBatches(activeUrl.searchParams);
+  expect(activeFetched.items.map((b) => b.id)).toEqual(["active-2", "active-1"]);
+  expect(activeFetched.total).toBe(2);
+  expect(activeFetched.pages).toBe(1);
+
+  // Outside overview (failedMap -> map=failed), partial batchResults is never reused.
+  controls.get("stage")!.value = "";
+  state.failedMap = true;
+  expect(api.batchView()).toBe("failed");
+  expect(api.canUseSnapshotList(true)).toBeFalse();
+  expect(api.snapshotListPage(true).items).toEqual([]);
+  expect(api.snapshotListPage(true).total).toBe(0);
+
+  // Outside overview with partial batchResults preserved (results view matching active + done),
+  // snapshot reuse is rejected and /dashboard/batches paginates all 10 batches across 2 pages.
+  state.failedMap = false;
+  state.data = snap;
+  controls.get("search")!.value = "-";
+  expect(api.batchView()).toBe("results");
+  expect(api.canUseSnapshotList(true)).toBeFalse();
+  expect(api.snapshotListPage(true).items).toEqual([]);
+  expect(api.snapshotListPage(true).total).toBe(0);
+  const page0Url = new URL(api.buildListUrl(true), origin);
+  expect(page0Url.pathname).toBe("/dashboard/batches");
+  expect(page0Url.searchParams.get("map")).toBe("results");
+  expect(page0Url.searchParams.get("page")).toBe("0");
+  const page0 = panel.listBatches(page0Url.searchParams);
+  expect(page0.items.map((b) => b.id)).toEqual([
+    "active-2",
+    "active-1",
+    "done-8",
+    "done-7",
+    "done-6",
+    "done-5",
+  ]);
+  expect(page0.total).toBe(10);
+  expect(page0.pages).toBe(2);
+
+  state.page = 1;
+  const page1Url = new URL(api.buildListUrl(true), origin);
+  expect(page1Url.pathname).toBe("/dashboard/batches");
+  expect(page1Url.searchParams.get("map")).toBe("results");
+  expect(page1Url.searchParams.get("page")).toBe("1");
+  const page1 = panel.listBatches(page1Url.searchParams);
+  expect(page1.items.map((b) => b.id)).toEqual(["done-4", "done-3", "done-2", "done-1"]);
+  expect(page1.total).toBe(10);
+  expect(page1.pages).toBe(2);
+});
+
+test("Tareas forwards repo filter, caches per-page ETags across 304s, invalidates on repo switch and shrink, and reacts to shared activity offline state", async () => {
+  const pending = "Pendiente de verificación antes de enviarlo a la rutina de Claude.";
+  const appRows = Array.from({ length: 3 }, (_, i) => ({
+    ...taskPR(i + 1, "eligible", pending),
+    repo: "app",
+  }));
+  const idleRows = Array.from({ length: 2 }, (_, i) => ({
+    ...taskPR(i + 10, "eligible", pending),
+    repo: "idle",
+  }));
+  const view = await tasksView([...appRows, ...idleRows], {
+    initialRepo: "app",
+    withEtags: true,
+  });
+
+  // Initial load forwards repo=app, sends no If-None-Match, and makes 0 /dashboard/activity calls.
+  expect(view.requests).toEqual(["/dashboard/prs?category=open&pageSize=50&page=0&repo=app"]);
+  expect(view.requestHeaders).toEqual([null]);
+  expect(view.jsonParses()).toBe(1);
+  expect(view.lane("wait")).toContain("#1");
+
+  // Repeat poll sends If-None-Match and receives 304 with 0 additional JSON parses.
+  view.timers.shift()?.();
+  await Bun.sleep(5);
+  expect(view.requests).toHaveLength(2);
+  expect(view.requestHeaders[1]).toBe('W/"v1:app:p0:n1"');
+  expect(view.jsonParses()).toBe(1);
+
+  // Switching repo clears cached page ETags and reloads immediately for the new repo.
+  view.repoEl.value = "idle";
+  view.panel.display();
+  await Bun.sleep(5);
+  expect(view.requests[2]).toBe("/dashboard/prs?category=open&pageSize=50&page=0&repo=idle");
+  expect(view.requestHeaders[2]).toBeNull();
+  expect(view.jsonParses()).toBe(2);
+  expect(view.lane("wait")).toContain("#10");
+
+  // Switching to all repos fetches 2 pages, then shrinking to 1 page invalidates page 1's ETag.
+  view.repoEl.value = "";
+  view.panel.display();
+  await Bun.sleep(5);
+  expect(view.requests.slice(3, 5)).toEqual([
+    "/dashboard/prs?category=open&pageSize=50&page=0",
+    "/dashboard/prs?category=open&pageSize=50&page=1",
+  ]);
+  expect(view.requestHeaders.slice(3, 5)).toEqual([null, null]);
+
+  // Shrink from 2 pages to 1 page on version 2.
+  view.state.pages = 1;
+  view.state.version = 2;
+  view.timers.shift()?.();
+  await Bun.sleep(5);
+  expect(view.requests[5]).toBe("/dashboard/prs?category=open&pageSize=50&page=0");
+  expect(view.requestHeaders[5]).toBe('W/"v1:*:p0:n2"');
+
+  // Growing back to 2 pages on version 3 must NOT send the stale page-1 ETag from version 1.
+  view.state.pages = 2;
+  view.state.version = 3;
+  view.timers.shift()?.();
+  await Bun.sleep(5);
+  expect(view.requests.slice(6, 8)).toEqual([
+    "/dashboard/prs?category=open&pageSize=50&page=0",
+    "/dashboard/prs?category=open&pageSize=50&page=1",
+  ]);
+  expect(view.requestHeaders[6]).toBe('W/"v2:*:p0:n1"');
+  expect(view.requestHeaders[7]).toBeNull();
+
+  // Shared activity poller going offline propagates taskAlert banner with last known timestamp.
+  view.notifyActivity({ offline: true });
+  expect(view.text()).toContain("Sin conexión");
+  expect(view.text()).toContain("No se pudo leer el estado del worker");
+  expect(view.text()).toContain("Lo que ves es de las 20:00. Se vuelve a consultar solo.");
+
+  // Recovery clears the offline banner without direct /dashboard/activity calls.
+  view.notifyActivity({ offline: false, at: Date.now() });
+  expect(view.text()).not.toContain("No se pudo leer el estado del worker");
+  expect(view.requests.some((r) => r.startsWith("/dashboard/activity"))).toBe(false);
+});
+
+test("Tareas keeps the failed source timestamp when the other source keeps succeeding", async () => {
+  const realDateNow = Date.now;
+  const formatUtcTime = (stamp: number) =>
+    new Intl.DateTimeFormat("es-AR", {
+      timeZone: "UTC",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(new Date(stamp));
+  let now = Date.UTC(2026, 0, 1, 10, 0, 0);
+  Date.now = () => now;
+  try {
+    const view = await tasksView(
+      [taskPR(1, "eligible", "Pendiente de verificación antes de enviarlo a la rutina de Claude.")],
+      { initialRepo: "app", withEtags: true, timeOfDay: formatUtcTime },
+    );
+
+    // Activity goes offline after the 10:00 reading.
+    view.notifyActivity({ offline: true });
+    expect(view.text()).toContain("Lo que ves es de las 10:00. Se vuelve a consultar solo.");
+
+    // Repeated successful task polls at 10:05, 10:10, and 10:15 must NOT advance the alert time.
+    for (const [minute, forbidden] of [
+      [5, "10:05"],
+      [10, "10:10"],
+      [15, "10:15"],
+    ] as const) {
+      now = Date.UTC(2026, 0, 1, 10, minute, 0);
+      view.timers.shift()?.();
+      await Bun.sleep(5);
+      expect(view.text()).toContain("Lo que ves es de las 10:00. Se vuelve a consultar solo.");
+      expect(view.text()).not.toContain(forbidden);
+    }
+
+    // If tasks also fail at 10:20, the alert must still reflect the oldest failed source (10:00).
+    now = Date.UTC(2026, 0, 1, 10, 20, 0);
+    view.state.failRows = true;
+    view.timers.shift()?.();
+    await Bun.sleep(5);
+    expect(view.text()).toContain("Lo que ves es de las 10:00. Se vuelve a consultar solo.");
+    expect(view.text()).not.toContain("10:15");
+
+    // Recovery of both sources at 10:25 clears the alert.
+    now = Date.UTC(2026, 0, 1, 10, 25, 0);
+    view.state.failRows = false;
+    view.notifyActivity({ offline: false, at: now });
+    await Bun.sleep(5);
+    expect(view.text()).not.toContain("No se pudo leer el estado del worker");
+
+    // Symmetric case: tasks fail at 10:30 while activity keeps succeeding at 10:35 and 10:40.
+    now = Date.UTC(2026, 0, 1, 10, 30, 0);
+    view.state.failRows = true;
+    view.timers.shift()?.();
+    await Bun.sleep(5);
+    expect(view.text()).toContain("Lo que ves es de las 10:25. Se vuelve a consultar solo.");
+
+    for (const [minute, forbidden] of [
+      [35, "10:35"],
+      [40, "10:40"],
+    ] as const) {
+      now = Date.UTC(2026, 0, 1, 10, minute, 0);
+      view.notifyActivity({ offline: false, at: now });
+      expect(view.text()).toContain("Lo que ves es de las 10:25. Se vuelve a consultar solo.");
+      expect(view.text()).not.toContain(forbidden);
+    }
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and omits it for x-stitch-snapshot: 2", async () => {
+  const worker = new Worker(new Queue());
+  const now = Date.now();
+  for (let i = 1; i <= 8; i++) {
+    worker.save(
+      {
+        repo: i % 2 === 1 ? "alpha" : "beta",
+        id: `compat-done-${i}`,
+        attempt: 1,
+        base_sha: "c".repeat(40),
+        started: now - (11 - i) * 10_000,
+        state: "done",
+        pr: 20 + i,
+        items: [{ pr: i, head_sha: "d".repeat(40), paths: [`src/b${i}.ts`] }],
+      },
+      "done",
+    );
+  }
+  worker.save(
+    {
+      repo: "alpha",
+      id: "compat-active-1",
+      attempt: 1,
+      base_sha: "a".repeat(40),
+      started: now - 20_000,
+      state: "checking",
+      items: [{ pr: 11, head_sha: "b".repeat(40), paths: ["src/a1.ts"] }],
+    },
+    "checking",
+  );
+  worker.save(
+    {
+      repo: "beta",
+      id: "compat-active-2",
+      attempt: 1,
+      base_sha: "a".repeat(40),
+      started: now - 10_000,
+      state: "merging",
+      items: [{ pr: 12, head_sha: "b".repeat(40), paths: ["src/a2.ts"] }],
+    },
+    "merging",
+  );
+  worker.save(
+    {
+      repo: "alpha",
+      id: "compat-hold-recoverable",
+      attempt: 1,
+      base_sha: "a".repeat(40),
+      started: now - 5_000,
+      state: "hold",
+      session: "cse_compat_session",
+      items: [{ pr: 13, head_sha: "b".repeat(40), paths: ["src/a3.ts"] }],
+    },
+    "hold",
+    "Missing files in batch",
+    { code: "missing_files" },
+  );
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    ["alpha", "beta"],
+    ["alpha", "beta"],
+    new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
+  );
+  panel.sessions.set(session, { csrf: token, expires: now + 60_000 });
+
+  const spy = spyOn(dashboardQuery, "queryBatches");
+  try {
+    // 1. Updated stitch-ui / panel.js request (x-stitch-snapshot: 2) runs only the single
+    //    overview query and omits currentBatches.
+    const v2Res = await panel.handle(
+      new Request(origin + "/dashboard/data", {
+        headers: {
+          cookie,
+          accept: "application/json",
+          "x-stitch-snapshot": "2",
+        },
+      }),
+    );
+    expect(v2Res.status).toBe(200);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]?.[2]?.toString()).toBe("latest=1&map=overview");
+    const v2Etag = v2Res.headers.get("etag");
+    expect(v2Etag).toBeTruthy();
+    const v2Data = (await v2Res.json()) as Record<string, unknown>;
+    expect("currentBatches" in v2Data).toBeFalse();
+    expect("currentBatchesTotal" in v2Data).toBeFalse();
+
+    // 2. Legacy stitch-ui / open browser tab request (no x-stitch-snapshot header) preserves
+    //    the original latest=1 query: first page of 6 batches, total of 11 (1 hold + 2 active + 8 done),
+    //    pre-computed recoveryEligibility on recoverable batches, and must not receive a cross-version 304
+    //    when sending the v2 ETag.
+    const legacyRes = await panel.handle(
+      new Request(origin + "/dashboard/data", {
+        headers: { cookie, accept: "application/json", "if-none-match": v2Etag! },
+      }),
+    );
+    expect(legacyRes.status).toBe(200);
+    const legacyEtag = legacyRes.headers.get("etag");
+    expect(legacyEtag).toBeTruthy();
+    expect(legacyEtag).not.toBe(v2Etag);
+    const legacyData = (await legacyRes.json()) as Record<string, unknown>;
+    expect(Array.isArray(legacyData.currentBatches)).toBeTrue();
+    const legacyBatches = legacyData.currentBatches as Array<{
+      id: string;
+      message?: string;
+      reason?: { code: string };
+      recoveryEligibility?: { eligible: boolean; timeout?: boolean };
+    }>;
+    expect(legacyBatches).toHaveLength(6);
+    expect(legacyBatches.map((b) => b.id)).toEqual([
+      "compat-hold-recoverable",
+      "compat-active-2",
+      "compat-active-1",
+      "compat-done-8",
+      "compat-done-7",
+      "compat-done-6",
+    ]);
+    expect(legacyBatches[0]?.message).toBe("Missing files in batch");
+    expect(legacyBatches[0]?.reason).toEqual({ code: "missing_files" });
+    expect(legacyBatches[0]?.recoveryEligibility).toEqual({ eligible: true });
+    expect(legacyBatches[3]?.recoveryEligibility).toBeUndefined();
+    expect(legacyData.currentBatchesTotal).toBe(11);
+
+    // 3. Matching v2 ETag returns 304 Not Modified, and sending legacy ETag with v2 header returns 200.
+    const v2NotModified = await panel.handle(
+      new Request(origin + "/dashboard/data", {
+        headers: {
+          cookie,
+          accept: "application/json",
+          "x-stitch-snapshot": "2",
+          "if-none-match": v2Etag!,
+        },
+      }),
+    );
+    expect(v2NotModified.status).toBe(304);
+
+    const v2WithLegacyEtag = await panel.handle(
+      new Request(origin + "/dashboard/data", {
+        headers: {
+          cookie,
+          accept: "application/json",
+          "x-stitch-snapshot": "2",
+          "if-none-match": legacyEtag!,
+        },
+      }),
+    );
+    expect(v2WithLegacyEtag.status).toBe(200);
+
+    // 4. Updated dashboardUI works against both legacy worker snapshots (with currentBatches)
+    //    and v2 worker snapshots (without currentBatches).
+    const renderAgainstLegacyWorker = dashboardUI(origin, async () => Response.json(legacyData));
+    expect((await renderAgainstLegacyWorker(request())).status).toBe(200);
+
+    const renderAgainstV2Worker = dashboardUI(origin, async (url, options) => {
+      return panel.handle(new Request(url, options));
+    });
+    const v2HtmlRes = await renderAgainstV2Worker(request());
+    expect(v2HtmlRes.status).toBe(200);
+    expect(await v2HtmlRes.text()).not.toContain('"currentBatches"');
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test("settings modal CSS top-aligns settings-grid fields and adds subtle scroll cues", () => {
+  const css = uiText("panel.css");
+  expect(css).toMatch(/\.settings-grid\s*\{[^}]*align-items:\s*start;/s);
+  expect(css).toMatch(/\.settings-grid\s+\.setting\s*\{[^}]*align-content:\s*start;/s);
+  expect(css).toMatch(
+    /\.dialog-body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--border\)\s+transparent;/s,
+  );
+  expect(css).toMatch(
+    /\.service-panel:not\(\[hidden\]\)\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--border\)\s+transparent;/s,
+  );
+  expect(css).toMatch(
+    /\.dialog-body:not\(:has\(\.resolution-panel\s+\.dialog-actions\)\)::after,\s*\.service-panel:not\(\[hidden\]\):not\(:has\(\.review-controls\)\)::after\s*\{[^}]*position:\s*sticky;[^}]*pointer-events:\s*none;/s,
+  );
+  expect(css).toMatch(
+    /@media\s*\(max-height:\s*560px\)\s*\{[\s\S]*dialog\s+\.dialog-body:not\(:has\(\.resolution-panel\s+\.dialog-actions\)\)::after,\s*dialog\s+\.service-panel:not\(\[hidden\]\):not\(:has\(\.review-controls\)\)::after\s*\{\s*display:\s*none;\s*\}/,
+  );
+});
+
+test("service modal titleForTab keeps Configuración on projects, limits, and pause tabs", () => {
+  const js = uiText("panel.js");
+  const match = js.match(/const titleForTab = \(id\) => ([^;]+);/);
+  expect(match).not.toBeNull();
+  const titleForTab = new Function("id", `return (${match?.[1]});`) as (id: string) => string;
+  expect(titleForTab("status")).toBe("Estado del servicio");
+  expect(titleForTab("projects")).toBe("Configuración");
+  expect(titleForTab("limits")).toBe("Configuración");
+  expect(titleForTab("pause")).toBe("Configuración");
 });

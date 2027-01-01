@@ -434,6 +434,26 @@ export class BatchStore {
     return parseBatch(this.pendingBatches().get(repo));
   }
 
+  findPendingForRepos(repos: Repo[]): Map<Repo, Batch> {
+    const filter = repoFilter(repos);
+    const byRepo = new Map<Repo, Batch>();
+    if (!filter) return byRepo;
+    const rows = this.db
+      .query<BatchRow, string[]>(
+        `SELECT data FROM batches INDEXED BY idx_batches_active_pending
+         WHERE json_extract(data, '$.state') IN (${activePendingSql})
+           AND json_extract(data, '$.state') IN (${pendingSql})
+           AND ${filter.clause}
+         ORDER BY rowid DESC`,
+      )
+      .all(...filter.repos);
+    for (const row of rows) {
+      const batch = parseBatch(row);
+      if (!byRepo.has(batch.repo)) byRepo.set(batch.repo, batch);
+    }
+    return byRepo;
+  }
+
   listPending(repo: Repo) {
     return parseBatches(this.pendingBatches().all(repo));
   }

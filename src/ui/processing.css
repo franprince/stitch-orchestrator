@@ -205,8 +205,16 @@
 @media (max-width: 760px), (pointer: coarse) {
   .turn-prs,
   .turn-batch {
-    min-height: 44px;
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
     padding-block: 6px;
+  }
+  #processing-trigger,
+  #processing-options button,
+  #unblock {
+    height: auto;
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
   }
 }
 @media (max-width: 700px) {
@@ -351,7 +359,6 @@ dialog .processing-info {
 }
 @media (max-width: 540px) {
   #unblock {
-    height: 32px;
     padding-inline: 10px;
     font-size: 11.5px;
   }

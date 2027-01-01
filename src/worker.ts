@@ -8,6 +8,7 @@ import {
   canYieldRetry,
   failedOriginal,
   groupableRecovery,
+  idleRecovery,
   integrationReady,
   projectOwner,
   type Resolution,
@@ -621,6 +622,9 @@ export class Worker {
   findPending(repo: Repo) {
     return this.store.findPending(repo);
   }
+  findPendingForRepos(repos: Repo[]) {
+    return this.store.findPendingForRepos(repos);
+  }
   supersededPRs(repo: Repo) {
     return this.store.supersededPRs(repo);
   }
@@ -643,6 +647,7 @@ export class Worker {
     return this.store.hasPendingOrRecovering(repos);
   }
   save(b: Batch, state: string, msg = "", reason?: BatchReason) {
+    const changed = b.state !== state || b.message !== msg || b.reason?.code !== reason?.code;
     if (b.state === "waiting" && state !== "waiting") {
       delete b.recovery;
       delete b.recoveryChecked;
@@ -652,6 +657,7 @@ export class Worker {
     if (reason) b.reason = reason;
     else delete b.reason;
     this.store.save(b);
+    if (!changed) return;
     this.activity.record(
       b.repo + " · " + b.items.map((i) => "#" + i.pr).join(", ") + " · " + state,
     );
@@ -1549,12 +1555,27 @@ export class Worker {
     if (b.items.some((item) => reserved.has(item.pr))) throw Error("Source reserved for CI retry");
   }
 
+  // Loop alone releases a selection. An idle recovery outside it would
+  // otherwise hold the project while the selection excludes its own PR.
+  projectOwner(r: Repo, reserved: Map<number, Batch>, selected = liveSelection(this.q.db, r)) {
+    return projectOwner(
+      reserved,
+      (b) =>
+        selected.length > 0 &&
+        idleRecovery(b) &&
+        !(
+          b.publishingSince !== undefined && this.controls.elapsed(r, b.publishingSince) < 120000
+        ) &&
+        !selected.some((m) => reserved.get(m.pr) === b),
+    );
+  }
+
   private async nextPlan(r: Repo, held = this.findHeld([r])): Promise<Plan | undefined> {
     // Unfinished work owns the project, but only active work uses a global slot.
     const reserved = reservations(held, r);
-    const owner = projectOwner(reserved);
-    const retrySources = this.retrySources(r);
     const selected = liveSelection(this.q.db, r);
+    const owner = this.projectOwner(r, reserved, selected);
+    const retrySources = this.retrySources(r);
     const allowed = (pr: number, sha: string) =>
       selectionAllows(selected, pr, sha) &&
       !retrySources.has(pr) &&
@@ -4117,7 +4138,7 @@ export class Worker {
         checks.add(check);
       }
       if (free.length && !this.draining()) {
-        await this.activity.run("Comprobar recuperaciones y asignar turnos", () =>
+        await this.activity.poll("Comprobar recuperaciones y asignar turnos", () =>
           this.schedule(free, participants, checks),
         );
       }
@@ -4130,7 +4151,7 @@ export class Worker {
   private async advanceBatch(b: Batch, participants: Repo[]) {
     try {
       if (b.state === "waiting") this.recordRecoveryCheck(b);
-      await this.activity.run(
+      await this.activity.poll(
         b.repo + " · Verificar integración de " + b.items.map((item) => "#" + item.pr).join(", "),
         () => this.step(b, false, participants),
       );
@@ -4400,7 +4421,7 @@ export class Worker {
   private async planProject(repo: Repo, participants: Repo[], expired?: Batch) {
     this.planNotes.startPlanning(repo);
     try {
-      await this.activity.run(repo + " · Evaluar PRs para la próxima integración", () =>
+      await this.activity.poll(repo + " · Evaluar PRs para la próxima integración", () =>
         this.dispatch(repo, participants, expired),
       );
     } catch (error) {

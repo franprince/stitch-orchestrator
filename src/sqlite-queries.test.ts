@@ -499,6 +499,7 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     baselineRows,
     new URLSearchParams({ latest: "1" }),
   );
+  const baselineDoneBatches = baselineCurrentBatches.items.filter((b) => b.state === "done");
   const baselineInitialPRs = queryPRs(
     baselineRows,
     baselineBatches,
@@ -506,7 +507,7 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     new Set<string>(enabledRepos),
   );
   const baselineTurns = turns(baselineRows);
-  const baselineIncludedBatchIds = new Set(baselineCurrentBatches.items.map((b) => b.id));
+  const baselineIncludedBatchIds = new Set(baselineDoneBatches.map((b) => b.id));
   const baselineBatchById = new Map(baselineBatches.map((b) => [b.id, b]));
   const baselineTurnBatches: Record<string, (typeof baselineBatches)[number]> = {};
   for (const turn of baselineTurns) {
@@ -548,8 +549,6 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
         blocked: true,
       },
     ],
-    currentBatches: baselineCurrentBatches.items,
-    currentBatchesTotal: baselineCurrentBatches.total,
     // This inventory has completed attempts and a hold, with no ongoing batch.
     projectMap: {
       items: [],
@@ -561,13 +560,13 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
       unblockTargets: [],
     },
     batchResults: {
-      items: baselineCurrentBatches.items.filter((b) => b.state === "done"),
+      items: baselineDoneBatches,
       total: baselineBatches.filter((b) => b.state === "done").length,
       failedCount: 1,
       waitingCount: 0,
     },
-    unblockTargets: baselineCurrentBatches.unblockTargets,
-    unblockCount: baselineCurrentBatches.unblockCount,
+    unblockTargets: baselineInitialPRs.unblockTargets,
+    unblockCount: baselineInitialPRs.unblockCount,
     summary: computeSummary(prRepos, baselineRows, baselineBatches),
     processingCounts: computeProcessingCounts(prRepos, baselineRows, baselineBatches),
     charts: computeCharts(prRepos, baselineRows),
@@ -597,6 +596,10 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
   };
   const actualSnapshot = panel.snapshot("csrf-token");
   expect(JSON.stringify(actualSnapshot)).toBe(JSON.stringify(baselineSnapshot));
+  expect(actualSnapshot.batchResults.items.map((b) => b.id)).toEqual(["old-spoty", "old-nihongo"]);
+  expect(actualSnapshot.batchResults.total).toBe(2);
+  expect(actualSnapshot.batchResults.failedCount).toBe(1);
+  expect(actualSnapshot.batchResults.waitingCount).toBe(0);
 
   // Verify quota tie-breaking when neither repo has a recent batch in the 24h window.
   const futureNow = now + 72 * 3600_000;
@@ -952,9 +955,9 @@ test("Dashboard.snapshot() executes O(1) SQLite queries as open PR count scales 
   const small = countSnapshotQueries(10, 5);
   const large = countSnapshotQueries(100, 25);
   expect(large.length).toBe(small.length);
-  // The history reads a scoped count, one page and the import cursors, regardless of PR count.
+  // The history reads a scoped count and the import cursors when empty (skipping the paginated SELECT).
   const history = large.filter((s) => /\bgithub_merge(s|_history)\b/i.test(s));
-  expect(history).toHaveLength(3);
+  expect(history).toHaveLength(2);
   expect(large.length - history.length).toBeLessThan(30);
   expect(large.filter((s) => /\brelease_settings\b/i.test(s))).toHaveLength(1);
   expect(large.filter((s) => /\breview_requests\b/i.test(s)).length).toBe(1);

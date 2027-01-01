@@ -20,13 +20,13 @@ import {
 } from "./ui/frame";
 import { Worker } from "./worker";
 
-function createTestPanel() {
+function createTestPanel(repos = ["nihongo-renshuu"]) {
   const queue = new Queue();
   const panel = new Dashboard(
     new Worker(queue),
     new Releases(queue.db),
-    ["nihongo-renshuu"],
-    ["nihongo-renshuu"],
+    repos,
+    repos,
     new GitHubLogin({ client: "fixture", key: "fixture", owner: "1" }),
   );
   const sid = "a".repeat(64);
@@ -1280,7 +1280,14 @@ test("live activity uses keyed in-place updates, announces only state transition
   )(
     get,
     { querySelectorAll: (sel: string) => (sel === "[data-log]" ? [logTrigger] : []) },
-    { prRepos: ["alpha"], turns: [], currentBatches: [], batchProgress: [], stopped: [] },
+    {
+      prRepos: ["alpha"],
+      turns: [],
+      projectMap: { items: [] },
+      batchResults: { items: [] },
+      batchProgress: [],
+      stopped: [],
+    },
     { rows },
     (tag: string, cls = "", ...c: unknown[]) => new FakeNode(tag, cls, ...c),
     (cls = "", ...c: unknown[]) => new FakeNode("div", cls, ...c),
@@ -1606,7 +1613,14 @@ test("live activity bar collapses and expands while preserving the chosen state 
   )(
     get,
     { querySelectorAll: () => [] },
-    { prRepos: ["alpha"], turns: [], currentBatches: [], batchProgress: [], stopped: [] },
+    {
+      prRepos: ["alpha"],
+      turns: [],
+      projectMap: { items: [] },
+      batchResults: { items: [] },
+      batchProgress: [],
+      stopped: [],
+    },
     board,
     (tag: string, cls = "", ...c: unknown[]) => new ToggleNode(tag, cls, ...c),
     (cls = "", ...c: unknown[]) => new ToggleNode("div", cls, ...c),
@@ -1688,4 +1702,509 @@ test("live activity bar collapses and expands while preserving the chosen state 
   expect(get("live-toggle").getAttribute("aria-expanded")).toBe("true");
   expect(primary.children[0]).toBe(initialLineNode);
   expect(initialLineNode.querySelector(".live-time")?.textContent).toBe("Hace 3 min");
+});
+
+test("activity.js caches ETags, sends If-None-Match, retains snapshot on 304, and notifies activityBoard listeners", async () => {
+  const script = uiText("activity.js");
+  function element(_tag = "", className = "", ...children: unknown[]) {
+    const attrs = new Map<string, string>();
+    const node: any = {
+      className,
+      children: [...children],
+      dataset: {} as Record<string, string>,
+      textContent: "",
+      title: "",
+      hidden: false,
+      isConnected: true,
+      open: false,
+      setAttribute(name: string, value: string) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name: string) {
+        return attrs.get(name) ?? null;
+      },
+      replaceChildren(...next: unknown[]) {
+        node.children = [...next];
+      },
+      insertBefore(child: unknown, ref: unknown) {
+        const idx = node.children.indexOf(ref);
+        if (idx === -1) node.children.push(child);
+        else node.children.splice(idx, 0, child);
+      },
+      remove() {},
+      closest() {
+        return null;
+      },
+    };
+    return node;
+  }
+  const nodes = new Map<string, ReturnType<typeof element>>();
+  const get = (id: string) => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id)!;
+  };
+  const now = Date.now();
+  const snapshot = {
+    now,
+    worker: { state: "active", updated: new Date(now - 5_000).toISOString() },
+    limit: 4,
+    running: [],
+    batches: [],
+    loops: [],
+    pc: [],
+    releases: [],
+    reservations: [],
+    held: [],
+    checks: [],
+    dependencies: [],
+    events: [],
+  };
+  const seenIfNoneMatch: Array<string | null> = [];
+  let jsonReads = 0;
+  let mode: "200" | "304" | "error" = "200";
+  const etag = 'W/"activity-v1"';
+  const notifications: Array<{ offline: boolean; hasLast: boolean }> = [];
+  const board: any = {
+    rows: new Map(),
+    last: null,
+    offline: false,
+    at: 0,
+    listeners: new Set([
+      (b: any) => notifications.push({ offline: b.offline, hasLast: Boolean(b.last) }),
+    ]),
+  };
+  const poll = new Function(
+    "$",
+    "document",
+    "data",
+    "activityBoard",
+    "el",
+    "div",
+    "span",
+    "icon",
+    "stages",
+    "overview",
+    "renderCapacity",
+    "fetchDashboard",
+    "modelName",
+    script.slice(0, script.indexOf("  void pollActivity();")) + "\nreturn pollActivity; }",
+  )(
+    get,
+    { hidden: false, querySelectorAll: () => [] },
+    { prRepos: ["app"], turns: [] },
+    board,
+    element,
+    element,
+    element,
+    String,
+    {},
+    () => false,
+    () => {},
+    async (_url: string, init?: RequestInit) => {
+      seenIfNoneMatch.push(new Headers(init?.headers).get("if-none-match"));
+      if (mode === "error") throw Error("network");
+      if (mode === "304") return new Response(null, { status: 304, headers: { etag } });
+      const res = Response.json(snapshot, { headers: { etag } });
+      const origJson = res.json.bind(res);
+      res.json = async () => {
+        jsonReads++;
+        return origJson();
+      };
+      return res;
+    },
+    () => "Sonnet",
+  );
+
+  await poll();
+  expect(seenIfNoneMatch).toEqual([null]);
+  expect(jsonReads).toBe(1);
+  expect(board.last).toEqual(snapshot);
+  expect(board.offline).toBe(false);
+  expect(notifications).toEqual([{ offline: false, hasLast: true }]);
+
+  mode = "304";
+  await poll();
+  expect(seenIfNoneMatch).toEqual([null, etag]);
+  expect(jsonReads).toBe(1);
+  expect(board.offline).toBe(false);
+  expect(board.last.worker).toEqual(snapshot.worker);
+  expect(notifications).toEqual([
+    { offline: false, hasLast: true },
+    { offline: false, hasLast: true },
+  ]);
+
+  mode = "error";
+  await poll();
+  expect(board.offline).toBe(true);
+  expect(board.last.worker).toEqual(snapshot.worker);
+  expect(notifications).toEqual([
+    { offline: false, hasLast: true },
+    { offline: false, hasLast: true },
+    { offline: true, hasLast: true },
+  ]);
+});
+
+test("GET /dashboard/activity returns weak ETag, 304 on unchanged state, and batches pending queries across 20 repos", async () => {
+  const manyRepos = Array.from({ length: 20 }, (_, i) => `repo-${String(i + 1).padStart(2, "0")}`);
+  const { panel, cookie } = createTestPanel(manyRepos);
+
+  // Seed 1 active batch and 2 pending batches on inactive repos.
+  panel.worker.save(
+    {
+      repo: manyRepos[0],
+      id: "act-active-1",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "checking",
+      items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["src/a.ts"] }],
+    },
+    "checking",
+  );
+  panel.worker.save(
+    {
+      repo: manyRepos[1],
+      id: "act-pending-1",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "retryQueued",
+      items: [{ pr: 2, head_sha: "b".repeat(40), paths: ["src/b.ts"] }],
+    },
+    "retryQueued",
+  );
+  panel.worker.save(
+    {
+      repo: manyRepos[2],
+      id: "act-pending-2",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "requeued",
+      items: [{ pr: 3, head_sha: "c".repeat(40), paths: ["src/c.ts"] }],
+    },
+    "requeued",
+  );
+
+  let perRepoPendingCalls = 0;
+  let batchedPendingCalls = 0;
+  const origFindPending = panel.worker.findPending.bind(panel.worker);
+  const origFindPendingForRepos = panel.worker.findPendingForRepos.bind(panel.worker);
+  panel.worker.findPending = (r) => {
+    perRepoPendingCalls++;
+    return origFindPending(r);
+  };
+  panel.worker.findPendingForRepos = (rs) => {
+    batchedPendingCalls++;
+    return origFindPendingForRepos(rs);
+  };
+
+  const getActivity = (ifNoneMatch?: string) =>
+    panel.handle(
+      new Request("https://stitch.example/dashboard/activity", {
+        headers: {
+          cookie,
+          ...(ifNoneMatch ? { "if-none-match": ifNoneMatch } : {}),
+        },
+      }),
+    );
+
+  const first = await getActivity();
+  expect(first.status).toBe(200);
+  expect(first.headers.get("cache-control")).toBe("private, no-cache");
+  const etag = first.headers.get("etag");
+  expect(etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/);
+  expect(perRepoPendingCalls).toBe(0);
+  expect(batchedPendingCalls).toBe(1);
+  const body = await first.json();
+  expect(body.reservations.map((r: { repo: string }) => r.repo).sort()).toEqual([
+    manyRepos[1],
+    manyRepos[2],
+  ]);
+
+  // Wait > 2ms so Date.now() advances; matching If-None-Match must still return 304 with 0 B body.
+  await Bun.sleep(5);
+  const second = await getActivity(etag!);
+  expect(second.status).toBe(304);
+  expect(second.headers.get("cache-control")).toBe("private, no-cache");
+  expect(second.headers.get("etag")).toBe(etag);
+  expect(await second.text()).toBe("");
+  expect(perRepoPendingCalls).toBe(0);
+
+  // Recording a new worker event changes the ETag and returns 200.
+  panel.worker.activity.record("Inicio · prueba");
+  const third = await getActivity(etag!);
+  expect(third.status).toBe(200);
+  expect(third.headers.get("etag")).not.toBe(etag);
+  expect(perRepoPendingCalls).toBe(0);
+});
+
+test("mobile stylesheets enforce 44px touch targets via shared --touch-min token", () => {
+  const panelCss = readFileSync(join(import.meta.dir, "ui", "panel.css"), "utf8");
+  const processingCss = readFileSync(join(import.meta.dir, "ui", "processing.css"), "utf8");
+  const loopsCss = readFileSync(join(import.meta.dir, "ui", "loops.css"), "utf8");
+
+  expect(panelCss).toContain(
+    "@media (max-width: 760px), (pointer: coarse) {\n  :root {\n    --touch-min: 44px;\n  }",
+  );
+  expect(panelCss).toContain("min-height: var(--touch-min);");
+  expect(panelCss).toContain("min-width: var(--touch-min);");
+  expect(panelCss).not.toContain("min-height: 27px;");
+  expect(panelCss).not.toMatch(/\.actions \.btn\s*\{[^}]*height:\s*38px/);
+  expect(panelCss).not.toContain("min-width: 26px;");
+
+  expect(processingCss).toContain("min-height: var(--touch-min);");
+  expect(processingCss).toContain("min-width: var(--touch-min);");
+  expect(processingCss).not.toContain("height: 32px;");
+
+  expect(loopsCss).toContain("min-height: var(--touch-min);");
+  expect(loopsCss).toContain("min-width: var(--touch-min);");
+  expect(loopsCss).toContain(".loop-row input::before");
+});
+
+test("mobile touch-target audit requires 44px in both dimensions and verifies required selectors at 390px and 360px", () => {
+  const scriptPath = join(import.meta.dir, "..", "tools", "check-mobile-touch-targets.py");
+  const harness = `
+import importlib.util
+import io
+import json
+import sys
+import types
+from contextlib import redirect_stderr, redirect_stdout
+
+script_path = sys.argv[1]
+
+class FakePage:
+    def __init__(self, viewport, scenario):
+        self.vp = viewport
+        self.scenario = scenario
+        self.view = ""
+        self.checked_selectors = []
+
+    def goto(self, url, wait_until=None):
+        self.view = url.split("#", 1)[1] if "#" in url else ""
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def evaluate(self, script, min_px):
+        small = []
+        target = self.scenario.get("undersized_audit")
+        if target and target["vp"] == self.vp["width"] and target["view"] == self.view:
+            w, h = target["w"], target["h"]
+            if w < min_px or h < min_px:
+                small.append({"tag": "button", "id": "#tiny", "cls": "", "text": "Tiny", "w": w, "h": h})
+        return {
+            "scrollWidth": self.vp["width"],
+            "clientWidth": self.vp["width"],
+            "overflow": False,
+            "small": small,
+            "smallFonts": [],
+        }
+
+    def eval_on_selector_all(self, sel, script, min_px):
+        self.checked_selectors.append((self.vp["width"], self.view, sel))
+        missing = self.scenario.get("missing_required")
+        if missing and missing["vp"] == self.vp["width"] and missing["view"] == self.view and missing["sel"] == sel:
+            return []
+        undersized = self.scenario.get("undersized_required")
+        if undersized and undersized["vp"] == self.vp["width"] and undersized["view"] == self.view and undersized["sel"] == sel:
+            w, h = undersized["w"], undersized["h"]
+            return [{"w": w, "h": h, "ok": w >= min_px and h >= min_px}]
+        return [{"w": 44.0, "h": 44.0, "ok": 44.0 >= min_px and 44.0 >= min_px}]
+
+class FakeContext:
+    def __init__(self, viewport, scenario, pages):
+        self.vp = viewport
+        self.scenario = scenario
+        self.pages = pages
+
+    def new_page(self):
+        page = FakePage(self.vp, self.scenario)
+        self.pages.append(page)
+        return page
+
+    def close(self):
+        pass
+
+class FakeBrowser:
+    def __init__(self, scenario, pages):
+        self.scenario = scenario
+        self.pages = pages
+
+    def new_context(self, viewport):
+        return FakeContext(viewport, self.scenario, self.pages)
+
+    def close(self):
+        pass
+
+def run_scenario(scenario):
+    pages = []
+    pw_mod = types.ModuleType("playwright")
+    sync_mod = types.ModuleType("playwright.sync_api")
+
+    class FakePW:
+        def __enter__(self):
+            class P:
+                class chromium:
+                    @staticmethod
+                    def launch(headless=True):
+                        return FakeBrowser(scenario, pages)
+            return P()
+
+        def __exit__(self, *args):
+            return False
+
+    sync_mod.sync_playwright = lambda: FakePW()
+    pw_mod.sync_api = sync_mod
+    sys.modules["playwright"] = pw_mod
+    sys.modules["playwright.sync_api"] = sync_mod
+
+    spec = importlib.util.spec_from_file_location("check_mobile_touch_targets", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    old_argv = sys.argv
+    sys.argv = [script_path, "--url", "http://127.0.0.1:1/dashboard"]
+    out = io.StringIO()
+    err = io.StringIO()
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            code = mod.main()
+    finally:
+        sys.argv = old_argv
+
+    checked_widths = sorted({w for page in pages for (w, _, _) in page.checked_selectors})
+    return {
+        "min_touch_px": mod.MIN_TOUCH_PX,
+        "audit_js": mod.AUDIT_JS,
+        "code": code,
+        "stderr": err.getvalue(),
+        "checked_widths": checked_widths,
+    }
+
+results = {
+    "baseline": run_scenario({}),
+    "undersized_width_390": run_scenario({"undersized_audit": {"vp": 390, "view": "", "w": 43.5, "h": 44.0}}),
+    "undersized_height_360": run_scenario({"undersized_audit": {"vp": 360, "view": "tareas", "w": 44.0, "h": 43.5}}),
+    "missing_required_390": run_scenario({"missing_required": {"vp": 390, "view": "tareas", "sel": ".task-source"}}),
+    "missing_required_360": run_scenario({"missing_required": {"vp": 360, "view": "tareas", "sel": ".task-source"}}),
+    "undersized_required_360": run_scenario({"undersized_required": {"vp": 360, "view": "loops", "sel": ".loop-row input", "w": 43.5, "h": 44.0}}),
+}
+print(json.dumps(results))
+`;
+
+  const proc = Bun.spawnSync(["python3", "-B", "-c", harness, scriptPath], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(proc.exitCode).toBe(0);
+  const results = JSON.parse(proc.stdout.toString());
+
+  expect(results.baseline.min_touch_px).toBe(44);
+  expect(results.baseline.code).toBe(0);
+  expect(results.baseline.checked_widths).toEqual([360, 390]);
+
+  expect(results.undersized_width_390.code).toBe(1);
+  expect(results.undersized_width_390.stderr).toContain("390x844");
+
+  expect(results.undersized_height_360.code).toBe(1);
+  expect(results.undersized_height_360.stderr).toContain("360x844");
+
+  expect(results.missing_required_390.code).toBe(1);
+  expect(results.missing_required_390.stderr).toContain("390x844");
+  expect(results.missing_required_390.stderr).toContain(".task-source");
+
+  expect(results.missing_required_360.code).toBe(1);
+  expect(results.missing_required_360.stderr).toContain("360x844");
+  expect(results.missing_required_360.stderr).toContain(".task-source");
+
+  expect(results.undersized_required_360.code).toBe(1);
+  expect(results.undersized_required_360.stderr).toContain("360x844");
+  expect(results.undersized_required_360.stderr).toContain(".loop-row input");
+
+  // Also execute the actual AUDIT_JS in JS with a minimal DOM mock to confirm 43.5px fails and 44px passes.
+  const auditFn = new Function("window", "document", `return (${results.baseline.audit_js});`);
+  const runAuditJs = (width: number, height: number) => {
+    const fakeEl = {
+      tagName: "BUTTON",
+      id: "btn",
+      className: "action",
+      innerText: "Guardar",
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ width, height }),
+      closest: () => null,
+    };
+    const fakeWindow = {
+      getComputedStyle: () => ({
+        display: "inline-flex",
+        visibility: "visible",
+        opacity: "1",
+        fontSize: "16px",
+      }),
+    };
+    const fakeDocument = {
+      querySelectorAll: (sel: string) => (sel === ".search input" ? [] : [fakeEl]),
+      documentElement: { scrollWidth: 360, clientWidth: 360 },
+    };
+    return auditFn(fakeWindow, fakeDocument)(results.baseline.min_touch_px) as {
+      small: Array<{ w: number; h: number }>;
+    };
+  };
+
+  expect(runAuditJs(43.5, 44).small).toHaveLength(1);
+  expect(runAuditJs(44, 43.5).small).toHaveLength(1);
+  expect(runAuditJs(44, 44).small).toHaveLength(0);
+});
+
+function extractMediaBlocks(css: string, query: string): string[] {
+  const blocks: string[] = [];
+  const token = `@media ${query}`;
+  let index = css.indexOf(token);
+  while (index !== -1) {
+    const open = css.indexOf("{", index + token.length);
+    if (open === -1) break;
+    let depth = 1;
+    let i = open + 1;
+    while (i < css.length && depth > 0) {
+      if (css[i] === "{") depth++;
+      else if (css[i] === "}") depth--;
+      i++;
+    }
+    blocks.push(css.slice(open + 1, i - 1));
+    index = css.indexOf(token, i);
+  }
+  return blocks;
+}
+
+test("project cards use a two-column grid on tablets and scope the horizontal strip to phones", () => {
+  const css = uiText("panel.css");
+  const tabletCss = extractMediaBlocks(css, "(max-width: 900px)").join("\n");
+  const phoneCss = extractMediaBlocks(css, "(max-width: 690px)").join("\n");
+
+  expect(css).toMatch(
+    /\.project-cards\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/,
+  );
+  expect(css).toMatch(/\.project-cards\s*>\s*:only-child\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+
+  // Tablet (691px-900px): 2-column grid without horizontal flex strip.
+  expect(tabletCss).toMatch(
+    /\.project-cards\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)[^}]*gap:\s*8px/,
+  );
+  expect(tabletCss).not.toMatch(/\.project-cards\s*\{[^}]*display:\s*flex/);
+  expect(tabletCss).not.toMatch(/\.project-cards\s*\{[^}]*overflow-x:\s*auto/);
+  expect(tabletCss).not.toContain("flex: 0 0 47%");
+  expect(tabletCss).toMatch(/#overview\s+\.board-sub\s*\{[^}]*flex-wrap:\s*wrap/);
+
+  // Phone (<= 690px): horizontal snap-scrolling strip with subtle right-edge fade mask.
+  expect(phoneCss).toMatch(
+    /\.project-cards\s*\{[^}]*display:\s*flex[^}]*overflow-x:\s*auto[^}]*scroll-snap-type:\s*x\s+mandatory[^}]*scrollbar-width:\s*thin[^}]*padding-bottom:\s*4px/,
+  );
+  expect(phoneCss).toMatch(
+    /\.project-cards:has\(>\s*:nth-child\(2\)\)\s*\{[^}]*mask-image:\s*linear-gradient\(/,
+  );
+  expect(phoneCss).toMatch(
+    /\.project-cards\s*>\s*\*\s*\{[^}]*flex:\s*0\s+0\s+89%[^}]*scroll-snap-align:\s*start/,
+  );
+  expect(phoneCss).toMatch(/\.project-cards\s*>\s*:only-child\s*\{[^}]*flex-basis:\s*100%/);
 });

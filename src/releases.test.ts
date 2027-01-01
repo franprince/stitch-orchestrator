@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
+import { Activity } from "./activity";
 import { failingJobs } from "./ci";
 import { type API, GitHubError } from "./github";
+import { pcWait } from "./pc-ci";
 import { Queue } from "./queue";
 import { gate, monitor, nightly, Releases } from "./releases";
 
@@ -1867,4 +1869,40 @@ test("tick shares the concurrency limit across repositories and internal read wa
     "ci_disabled",
     "ci_disabled",
   ]);
+});
+
+test("release history keeps transitions and drops repeated empty checks", async () => {
+  const scheduler = new Releases(new Queue().db);
+  const log = new Activity();
+  scheduler.activity = log;
+  const tick = () => scheduler.tick([repo], new Date("2026-12-18T12:00:00Z"));
+  await tick();
+  expect(log.snapshot().events).toEqual([]);
+  expect(scheduler.enqueue(repo, "v1")).toBe(true);
+  const release = scheduler.listActive()[0];
+  scheduler.save(release, "checking");
+  scheduler.save(release, "checking");
+  scheduler.save(release, "done");
+  await tick();
+  expect(log.snapshot().events.map((e) => e.description)).toEqual([
+    repo + " · Release · done",
+    repo + " · Release · checking",
+    repo + " · Release en cola",
+  ]);
+});
+
+test("a release records each change of PC wait within checking only once", () => {
+  const scheduler = new Releases(new Queue().db);
+  scheduler.enqueue(repo, "v1");
+  const log = new Activity();
+  scheduler.activity = log;
+  const release = scheduler.listActive()[0];
+  for (const message of [pcWait, "Esperando los cuatro checks de la PC en GitHub.", "private"]) {
+    scheduler.save(release, "checking", message);
+    scheduler.save(release, "checking", message);
+  }
+  const events = log.snapshot().events;
+  expect(events).toHaveLength(3);
+  expect(events[1].description).not.toBe(events[2].description);
+  expect(JSON.stringify(events)).not.toContain("private");
 });
