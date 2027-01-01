@@ -1762,10 +1762,13 @@ test("activity.js caches ETags, sends If-None-Match, retains snapshot on 304, an
   const seenIfNoneMatch: Array<string | null> = [];
   let jsonReads = 0;
   let mode: "200" | "304" | "error" = "200";
+  let holdFetch = false;
+  let releaseFetch: (() => void) | null = null;
   const etag = 'W/"activity-v1"';
   const notifications: Array<{ offline: boolean; hasLast: boolean }> = [];
   const board: any = {
     rows: new Map(),
+    poll: null,
     last: null,
     offline: false,
     at: 0,
@@ -1802,6 +1805,11 @@ test("activity.js caches ETags, sends If-None-Match, retains snapshot on 304, an
     () => {},
     async (_url: string, init?: RequestInit) => {
       seenIfNoneMatch.push(new Headers(init?.headers).get("if-none-match"));
+      if (holdFetch) {
+        await new Promise<void>((resolve) => {
+          releaseFetch = resolve;
+        });
+      }
       if (mode === "error") throw Error("network");
       if (mode === "304") return new Response(null, { status: 304, headers: { etag } });
       const res = Response.json(snapshot, { headers: { etag } });
@@ -1814,6 +1822,8 @@ test("activity.js caches ETags, sends If-None-Match, retains snapshot on 304, an
     },
     () => "Sonnet",
   );
+
+  expect(board.poll).toBe(poll);
 
   await poll();
   expect(seenIfNoneMatch).toEqual([null]);
@@ -1842,6 +1852,22 @@ test("activity.js caches ETags, sends If-None-Match, retains snapshot on 304, an
     { offline: false, hasLast: true },
     { offline: true, hasLast: true },
   ]);
+
+  // Concurrent calls to board.poll() share and await the same in-flight request.
+  mode = "304";
+  holdFetch = true;
+  let secondSettled = false;
+  const first = board.poll();
+  const second = board.poll().then(() => {
+    secondSettled = true;
+  });
+  await Bun.sleep(5);
+  expect(seenIfNoneMatch).toHaveLength(4);
+  expect(secondSettled).toBe(false);
+  releaseFetch!();
+  await Promise.all([first, second]);
+  expect(secondSettled).toBe(true);
+  expect(board.offline).toBe(false);
 });
 
 test("GET /dashboard/activity returns weak ETag, 304 on unchanged state, and batches pending queries across 20 repos", async () => {

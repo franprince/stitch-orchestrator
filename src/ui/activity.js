@@ -361,7 +361,7 @@
   let last;
   let activityEtag = null;
   let offline = false;
-  let pending = false;
+  let pending = null;
   let lastWorkerState = null;
   let renderedEventKeys = new Set();
 
@@ -616,39 +616,44 @@
   }
 
   async function pollActivity() {
-    if (pending || document.hidden) return;
-    pending = true;
-    let activity;
-    try {
-      const init =
-        activityEtag && last
-          ? { signal: AbortSignal.timeout(10000), headers: { "If-None-Match": activityEtag } }
-          : { signal: AbortSignal.timeout(10000) };
-      const response = await fetchDashboard("/dashboard/activity", init);
-      if (!response) return;
-      if (response.status === 304 && last) {
-        const nextEtag = response.headers?.get?.("etag");
-        if (nextEtag) activityEtag = nextEtag;
-        last = { ...last, now: Date.now() };
-        activity = groupActivity(last, data);
-        offline = false;
-      } else {
-        if (!response.ok) throw Error();
-        const nextEtag = response.headers?.get?.("etag");
-        const snapshot = await response.json();
-        activityEtag = nextEtag || null;
-        activity = groupActivity(snapshot, data);
-        last = snapshot;
-        offline = false;
+    if (document.hidden) return;
+    if (pending) return pending;
+    const run = (async () => {
+      let activity;
+      try {
+        const init =
+          activityEtag && last
+            ? { signal: AbortSignal.timeout(10000), headers: { "If-None-Match": activityEtag } }
+            : { signal: AbortSignal.timeout(10000) };
+        const response = await fetchDashboard("/dashboard/activity", init);
+        if (!response) return;
+        if (response.status === 304 && last) {
+          const nextEtag = response.headers?.get?.("etag");
+          if (nextEtag) activityEtag = nextEtag;
+          last = { ...last, now: Date.now() };
+          activity = groupActivity(last, data);
+          offline = false;
+        } else {
+          if (!response.ok) throw Error();
+          const nextEtag = response.headers?.get?.("etag");
+          const snapshot = await response.json();
+          activityEtag = nextEtag || null;
+          activity = groupActivity(snapshot, data);
+          last = snapshot;
+          offline = false;
+        }
+      } catch {
+        offline = true;
+      } finally {
+        pending = null;
       }
-    } catch {
-      offline = true;
-    } finally {
-      pending = false;
-    }
-    publishActivity();
-    render(activity);
+      publishActivity();
+      render(activity);
+    })();
+    pending = run;
+    return run;
   }
+  activityBoard.poll = pollActivity;
   void pollActivity();
   setInterval(pollActivity, 5000);
   document.addEventListener("visibilitychange", pollActivity);
