@@ -102,4 +102,18 @@ For 42, add `#live-toggle` (`Ocultar detalle` / `Mostrar detalle`), `#live-summa
 
 ## Task view for side-by-side evaluation
 
-For 43, add a section in `src/page.ts` and render it from `src/ui/panel.js` with the existing PR list, activity and rollout data. Map worker reasons to a lane, step and timing in one table with a literal fallback. Poll every ten seconds only while the route is open and redraw only on visible changes. Keep the diff inside the files the automatic interface release accepts, with styles in `src/ui/panel.css` and tests in `src/dashboard-ui.test.ts`. No worker or API changes.
+For 43, add a section in `src/page.ts` and render it from `src/ui/panel.js` with the existing PR list, activity and rollout data. Map worker reasons to a lane, step and timing in one table with a literal fallback. Poll every ten seconds only while the route is open and redraw only on visible changes. Expose `tasksPanel.reload()` to bypass the 5-second display throttle, await any in-flight `load()` for the same repo, retry `activityBoard.poll()` (deduplicated in `src/ui/activity.js`) whenever the activity feed is offline, and reset the 10-second polling timer; wire `refresh()` to await `tasksPanel.reload()` on manual refresh and `visibilitychange` (while holding `aria-busy` even on `304` `/dashboard/data` responses) without duplicating 60-second auto-refresh. Add a **Reintentar** button (`disabled` while retrying) to the feed-failure alert and a **Ver menos** collapse toggle reusing the same focus key on expanded PR groups. Keep the diff inside the files the automatic interface release accepts, with styles in `src/ui/panel.css` and tests in `src/dashboard-ui.test.ts` and `src/dashboard-assets.test.ts`. No worker or API changes.
+
+## Idle polling and worker history (45–48)
+
+Use the shared service scheduler in both roles. Derive the next delay from local scan results, with bounded discovery for idle repositories. Separate in-flight activity from retained events. Track outcomes at the source, including changes to a stored Dependabot blocking reason, and exclude timestamps and bookkeeping writes. Check project availability after each page of discovery and each reconciliation wave. Keep user actions and error handling independent of background history. Test idle, active, failure and concurrent paths, then run the local gates and check the guide and dashboard help.
+
+For 47–48, aggregate retry signals from bounded Dependabot reads, compare post-merge jobs by identity and use job evidence to select the interval. Record manual Loop outcomes and operation errors at the point of acceptance or failure. Track board read errors separately. Compare release wait reasons and messages without exposing arbitrary text. Cover the cases with fixture tests, including conflicting and concurrent signals, and check both help surfaces.
+
+For the task view grouping in 43, key a group by the active batch from the activity snapshot when the PR belongs to one, and by the wait reason otherwise. Render the second kind without the merge lines or the step path. Add the tab to the shared navigation markup, which already marks the current section. Cover both kinds of row and a single PR in `src/dashboard-ui.test.ts`.
+
+## Loop history across planning passes
+
+Capture the remote work signature at read time. Preserve it on failure and exercise the full Loop cycle with repeated fresh copies of a board.
+
+Keep task rows separate by owner and step. Include batch reasons in the render signature, retain each source’s explanation and test toggling short and long lists plus standalone Loop tasks (43).

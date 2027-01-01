@@ -372,7 +372,11 @@ export class LoopCycle {
     const project = directory?.get(repo);
     if (directory && (!project || project.workspace !== board.workspace)) return;
     const access = publicationAccess(repo, this.config.writer, project?.workflow_sha);
-    const prior = new Map(this.effects.recentReviews(repo, !!project).map((job) => [job.pr, job]));
+    const activePrs = new Set<number>();
+    for (const t of relevant) if (t.pr) activePrs.add(t.pr);
+    const prior = new Map(
+      this.effects.recentReviews(repo, !!project, activePrs).map((job) => [job.pr, job]),
+    );
     const pending = new Map<string, string>();
     if (subscription)
       for (const t of relevant) {
@@ -583,7 +587,7 @@ export class LoopCycle {
           continue;
         const tip = row.developOid;
         const currentBase = !tip || !row.baseSha || row.baseSha === tip;
-        const green = confirmed(row) || (currentBase && row.ciHead === row.sha);
+        const green = confirmed(row) || (currentBase && row.ciPassedHead === row.sha);
         const feedback = reviewStatus(row);
         const botApproval = currentBase && feedback.approved;
         const last = this.inspectedProgress.get(visitKey(t));
@@ -905,13 +909,8 @@ export class LoopCycle {
         blockedIdleRetry,
       };
     };
-    const checkLimit =
-      3 +
-      (group
-        ? Math.max(reviewWindow, this.config.batchSize?.() ?? 1)
-        : subscription
-          ? reviewSlots.project
-          : 0);
+    const windowSize = reviewWindow(this.config.batchSize?.() ?? 1);
+    const checkLimit = 3 + (group ? windowSize : subscription ? reviewSlots.project : 0);
     const checkEligibility = (
       t: LoopTask,
     ): { wait: string } | { row: ClassifiedRow | undefined; stalled: boolean } => {
@@ -1184,7 +1183,7 @@ export class LoopCycle {
         }
         const remote = subscription && row?.state === "OPEN";
         if (
-          reviewed >= (group ? Math.max(reviewWindow, this.config.batchSize?.() ?? 1) : 1) ||
+          reviewed >= (group ? windowSize : 1) ||
           (!(row && reservedReviews.delete(row.num)) && !ctx.claimReview(remote))
         ) {
           // Preserve the last real visit so a skipped PR cannot jump ahead of an unseen one.
@@ -1240,7 +1239,7 @@ export class LoopCycle {
               )
                 continue;
               candidates.push({ pr: r.num, sha: r.sha });
-              if (candidates.length === reviewWindow) break;
+              if (candidates.length >= windowSize) break;
             }
           }
           const collect =
