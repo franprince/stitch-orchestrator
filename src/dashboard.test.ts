@@ -685,7 +685,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
   expect(snapshot.batchesTotal).toBeUndefined();
   const allBatches = (await (await send("/batches")).json()).items;
   expect(allBatches.map((b: { id: string }) => b.id)).toEqual(["second", "first"]);
-  expect(snapshot.currentBatches.map((b: { id: string }) => b.id)).toEqual(["second"]);
+  expect(snapshot.projectMap.items.map((b: any) => b.id)).toEqual(["second"]);
   expect(allBatches[0]).toMatchObject({
     previous_pr: 44,
     attempt: 2,
@@ -714,7 +714,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
 });
 
 test("a hold is not a PR rejection and releases are capped per project", async () => {
-  const { panel } = setup();
+  const { panel, send, login } = setup();
   const { db } = panel.worker.q;
   panel.worker.save(
     {
@@ -754,7 +754,8 @@ test("a hold is not a PR rejection and releases are capped per project", async (
       }),
     ]);
   }
-  const data = panel.snapshot("token");
+  await login();
+  const data = await (await send("/data")).json();
   expect(data.rows[0]).toMatchObject({
     batchId: "paused",
     integrated: false,
@@ -2226,9 +2227,9 @@ test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs 
     const parsedData = JSON.parse(dataText);
     expect(parsedData.batches).toBeUndefined();
     expect(parsedData.batchesTotal).toBeUndefined();
-    expect(parsedData.currentBatches).toHaveLength(6);
+    expect(parsedData.batchResults.items).toHaveLength(6);
     expect(parsedData.rows).toHaveLength(10);
-    expect(parsedData.currentBatchesTotal).toBe(count);
+    expect(parsedData.batchResults.total).toBe(count * 0.8);
     expect(parsedData.unmergedTotal + parsedData.integratedTotal).toBe(count);
     expect(parsedData.rowsTotal).toBe(parsedData.unmergedTotal);
   }
@@ -2296,8 +2297,8 @@ test("batch recovery route enforces auth/origin/CSRF, respects pauses, and repor
   expect(paused.headers.get("location")).toBe("/dashboard?recover=paused");
 });
 
-test("snapshot serializes structured batch, release, and onboarding reasons", () => {
-  const { panel } = setup();
+test("snapshot serializes structured batch, release, and onboarding reasons", async () => {
+  const { panel, send, login } = setup();
   panel.worker.save(
     {
       repo,
@@ -2328,7 +2329,8 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
     status: "error",
     errorCode: classifyOnboardingError(Error("GET branches/main HTTP 404")),
   };
-  const data = panel.snapshot("token");
+  await login();
+  const data = await (await send("/data")).json();
   expect(data.currentBatches[0].reason).toEqual({ code: "result_timeout" });
   expect(data.releases[0].reason).toEqual({
     code: "timeout",
@@ -4144,7 +4146,7 @@ test("Resumen links off-page PC checks, Loop status, direct deployments and glob
   const other = "spoty-stats";
   const h = createPanelHarness({
     ...sample,
-    currentBatches: [],
+    batches: [],
     oldestPR: {
       [repo]: {
         num: 156,
@@ -4340,7 +4342,7 @@ test("project activity preserves Loop metrics, paused batches, and N/A labels", 
     {
       ...sample,
       stopped: [repo],
-      currentBatches: [],
+      batches: [],
       turnBatches: { "batch-1": sample._allBatches[0] },
       turns: [
         {
@@ -4378,7 +4380,7 @@ test("project activity preserves Loop metrics, paused batches, and N/A labels", 
     {
       ...sample,
       stopped: ["*"],
-      currentBatches: [],
+      batches: [],
       turnBatches: {
         "batch-2": {
           ...sample._allBatches[0],
@@ -11713,9 +11715,12 @@ test("GET /dashboard/data, /dashboard/batches, and /dashboard/prs support weak E
 });
 
 test("panel.js canUseSnapshotList(true) works without data.batches and refresh() sends If-None-Match and handles 304", async () => {
-  const initial = sampleSnapshot();
-  Reflect.deleteProperty(initial, "batches");
-  Reflect.deleteProperty(initial, "batchesTotal");
+  const initial = sampleSnapshot({
+    batches: undefined,
+    batchesTotal: undefined,
+    batchResults: { items: [], total: 0 },
+    projectMap: { items: [] },
+  });
 
   const seenHeaders: Array<{ url: string; ifNoneMatch: string | null }> = [];
   let dataVersion = 'W/"data-v1"';
@@ -11776,7 +11781,7 @@ test("panel.js canUseSnapshotList(true) works without data.batches and refresh()
     },
   });
 
-  // Initial load must use snapshot currentBatches without fetching /dashboard/batches.
+  // Initial load uses snapshot batchResults without /dashboard/batches.
   expect(h.listRebuilds).toBe(1);
   expect(seenHeaders).toHaveLength(0);
   h.resetListRebuilds();
@@ -27968,9 +27973,9 @@ test("configuration modal syncs #detail-title across tabs, shows affected count 
   tabButton("status").click();
   expect(detailTitle.textContent).toBe("Estado del servicio");
   tabButton("limits").click();
-  expect(detailTitle.textContent).toBe("Estado del servicio");
+  expect(detailTitle.textContent).toBe("Configuración");
   tabButton("pause").click();
-  expect(detailTitle.textContent).toBe("Estado del servicio");
+  expect(detailTitle.textContent).toBe("Configuración");
   tabButton("projects").click();
   expect(detailTitle.textContent).toBe("Configuración");
 

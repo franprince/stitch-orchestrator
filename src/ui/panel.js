@@ -1792,7 +1792,13 @@ function renderProjectBoard(repos) {
   const previousRows = activityBoard.rows;
   activityBoard.rows = new Map();
   const turns = new Map(data.turns?.map((t) => [t.repo, t]));
-  const batches = new Map(data.currentBatches?.map((b) => [b.id, b]));
+  const batches = new Map(
+    [
+      ...(data.projectMap?.items ?? []),
+      ...(data.batchResults?.items ?? []),
+      ...(data.batches ?? []),
+    ].map((b) => [b.id, b]),
+  );
   const releases = new Map();
   for (const release of data.releases)
     if (!releases.has(release.repo)) releases.set(release.repo, release);
@@ -1940,7 +1946,11 @@ function canUseSnapshotList(groups) {
     !category &&
     !$("search").value.trim() &&
     filterKeys.every((id) => !$(id).value) &&
-    Array.isArray(groups ? (data.currentBatches ?? data.batches) : data.rows) &&
+    (groups
+      ? batchView() === "overview"
+        ? Array.isArray(data.batchResults?.items) && Array.isArray(data.projectMap?.items)
+        : !data.batchResults && Array.isArray(data.batches)
+      : Array.isArray(data.rows)) &&
     (overview() ||
       groups ||
       !data.rows.some(
@@ -1950,21 +1960,19 @@ function canUseSnapshotList(groups) {
 }
 function snapshotListPage(groups) {
   if (overview()) return data.merges ?? { items: [], total: 0, unavailable: true };
-  if (groups && data.batchResults) {
+  if (groups && batchView() === "overview" && data.batchResults && data.projectMap) {
     const current = data.projectMap;
     return {
       ...data.batchResults,
       running: current.items,
       work: current.work,
-      unblockTargets: current.unblockTargets,
-      unblockCount: current.unblockCount,
+      unblockTargets: current.unblockTargets ?? [],
+      unblockCount: current.unblockCount ?? 0,
     };
   }
   const pageSize = groups ? 6 : 10;
-  const items = groups ? (data.currentBatches ?? data.batches) : data.rows;
-  const total = groups
-    ? (data.currentBatchesTotal ?? data.batchesTotal ?? items.length)
-    : (data.rowsTotal ?? items.length);
+  const items = groups ? (data.batches ?? []) : data.rows;
+  const total = groups ? (data.batchesTotal ?? items.length) : (data.rowsTotal ?? items.length);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   return {
     items,
@@ -5952,7 +5960,7 @@ function healthDetail(options = {}) {
     el(
       "p",
       "",
-      "El panel consulta los PRs cada minuto con Loops habilitado y cada cinco minutos en los demás casos.",
+      "Con Loops, el worker consulta los PRs cada minuto. Espera dos minutos si todos los proyectos habilitados se sincronizaron sin errores, no tienen PRs abiertos y terminaron de cargar el historial. Sin Loops, consulta cada cinco minutos.",
     ),
   ];
   const quotas = data.apiQuotas ?? [];
@@ -6065,7 +6073,7 @@ function healthDetail(options = {}) {
   const buttons = [];
   const panels = new Map();
   let currentTab;
-  const titleForTab = (id) => (id === "projects" ? "Configuración" : "Estado del servicio");
+  const titleForTab = (id) => (id === "status" ? "Estado del servicio" : "Configuración");
   const selectTab = (id, moveFocus = false, confirmed = false) => {
     if (currentTab === "projects" && id !== currentTab && !confirmed)
       return projectPanel.beforeTab(() => selectTab(id, true, true));
@@ -6488,6 +6496,7 @@ async function submitMutation(form, submitter, kind) {
     if (result.outcome === "csrf_mismatch") {
       const snapRes = await fetch("/dashboard/data", {
         cache: "no-store",
+        headers: { "X-Stitch-Snapshot": "2" },
         signal: AbortSignal.timeout(15000),
       });
       if (snapRes.status === 401) {
@@ -6690,9 +6699,9 @@ async function refresh({ manual = false, auto = false } = {}) {
     const canCondList = Boolean(needList && listUrl === lastListUrl && lastListData);
     const listSeqAtStart = listSeq;
     const signal = AbortSignal.timeout(15000);
-    const dataFetchOpts = dataEtag
-      ? { signal, headers: { "If-None-Match": dataEtag } }
-      : { signal };
+    const dataHeaders = { "X-Stitch-Snapshot": "2" };
+    if (dataEtag) dataHeaders["If-None-Match"] = dataEtag;
+    const dataFetchOpts = { signal, headers: dataHeaders };
     const [res, prefetchedData] = await Promise.all([
       fetchDashboard("/dashboard/data", dataFetchOpts),
       needList

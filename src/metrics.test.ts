@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { Activity } from "./activity";
 import { checkRun, commitsWithRollup, rollup } from "./fixtures/ci-rollup";
 import { registeredProject } from "./fixtures/project";
 import { Metrics, summarize } from "./metrics";
@@ -2811,4 +2812,55 @@ test("Actions refreshes a denied rollup during cooldown without trusting skipped
     expect(metrics.rows()[0].ciPassedHead).toBe(outcome === "success" ? sha : undefined);
   }
   expect([denied, scans, jobs]).toEqual([1, 3, 4]);
+});
+
+test("GitHub polling slows only on clean empty inventories and suppresses unchanged passes", async () => {
+  const metrics = new Metrics(new Database(":memory:"));
+  const log = new Activity();
+  metrics.activity = log;
+  const original = globalThis.setTimeout;
+  const delays: number[] = [];
+  globalThis.setTimeout = ((_fn: (...args: unknown[]) => void, delay?: number) => {
+    delays.push(Number(delay));
+    return 0 as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  let pulls: ReturnType<typeof makePR>[] = [];
+  let failed = false;
+  let historyPending = true;
+  const poll = () =>
+    metrics.poll(
+      [repo],
+      () => false,
+      Object.assign(
+        async (_url: unknown, init?: RequestInit) => {
+          if (failed) return new Response("private", { status: 502 });
+          if (JSON.parse(String(init?.body)).query.includes("query Merges"))
+            return pageResponse([], historyPending, historyPending ? "next" : null);
+          return pageResponse(pulls);
+        },
+        { preconnect: fetch.preconnect },
+      ),
+      "loop",
+    );
+  try {
+    await poll();
+    await poll();
+    metrics.merges.recordCursor(repo, "legacy");
+    await poll();
+    historyPending = false;
+    await poll();
+    expect(log.snapshot().events).toHaveLength(0);
+    failed = true;
+    await poll();
+    expect(log.snapshot().events[0].description).toContain("Error al actualizar");
+    failed = false;
+    pulls = [makePR(9, { updatedAt: new Date().toISOString() })];
+    await poll();
+    await poll();
+    expect(log.snapshot().events).toHaveLength(2);
+    expect(delays).toEqual([120_000, 120_000, 60_000, 120_000, 60_000, 60_000, 60_000]);
+  } finally {
+    globalThis.setTimeout = original;
+    await metrics.stop();
+  }
 });
