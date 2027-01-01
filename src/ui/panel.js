@@ -6778,8 +6778,8 @@ async function refresh({ manual = false, auto = false } = {}) {
     );
     $("notice").dataset.sync = "error";
   } finally {
+    await Promise.allSettled([loopRead, tasksRead]);
     refreshing = false;
-    await Promise.all([loopRead, tasksRead]);
     if (seq === refreshSeq) {
       refreshBusyTimer = setTimeout(() => {
         refreshBusyTimer = null;

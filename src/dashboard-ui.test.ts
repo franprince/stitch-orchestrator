@@ -871,6 +871,18 @@ test("refresh() reloads #tareas on manual refresh and visibilitychange even on 3
   expect(timers.size).toBe(0);
   expect(releaseReload).not.toBeNull();
 
+  // An auto-refresh firing while the held manual #tareas reload is still pending must be
+  // blocked by the refresh lock and must not clear aria-busy early.
+  await refresh({ auto: true });
+  for (const [id, timer] of [...timers.entries()]) {
+    timers.delete(id);
+    timer.fn();
+  }
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+  expect(dataFetches).toBe(1);
+  expect(reloadCount).toBe(1);
+  expect(timers.size).toBe(0);
+
   releaseReload!();
   releaseReload = null;
   await manualPromise;
