@@ -1,6 +1,8 @@
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { inspectSource } from "./candidate";
 import { sensitivePatch } from "./eligibility";
+import { checkRun, commitsWithRollup, rollup } from "./fixtures/ci-rollup";
 import { registeredProject } from "./fixtures/project";
 import { type API, GitHubError, selectionAPI } from "./github";
 import {
@@ -416,6 +418,11 @@ test("Claude routine reviews a Loop PR with zero API credit and requires its exa
   await s.loops.tick();
   expect(s.events).toEqual(["https://api.anthropic.com/v1/claude_code/routines/trig_scoped/fire"]);
   const body = s.body();
+  expect(new LoopEffects(s.db).recentReviews(repo)[0]).toMatchObject({
+    sha: head,
+    base,
+    pending: 1,
+  });
   expect(body).toMatchObject({
     mode: "loop-review",
     purpose: "review",
@@ -443,6 +450,30 @@ test("Claude routine reviews a Loop PR with zero API credit and requires its exa
   expect(s.pr.merged).toBeTrue();
   expect(s.events).toHaveLength(2);
   expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("Claude restores a missing review base only on exact replay, including a saved vote", async () => {
+  const s = reviewFixture();
+  const effects = new LoopEffects(s.db);
+  const read = () => effects.recentReviews(repo, true)[0];
+  const legacy = () =>
+    s.db.run(
+      "UPDATE loop_effects SET result=json_remove(result,'$.base') WHERE kind='routine-review'",
+    );
+  await s.loops.tick();
+  legacy();
+  s.sign("verified", "e".repeat(40));
+  await s.boot().tick();
+  expect(read().base).toBeNull();
+  s.sign("verified");
+  s.control.ci = true;
+  await s.boot().tick();
+  expect(read()).toMatchObject({ sha: head, base, approved: 1 });
+  legacy();
+  await s.boot().tick();
+  expect(read()).toMatchObject({ sha: head, base, approved: 1 });
+  expect(s.events).toHaveLength(1);
+  expect(s.pr.merged).toBeFalse();
 });
 
 test("a queued review cannot consume every single credit as the rolling window frees it", async () => {
@@ -6554,7 +6585,7 @@ function bookmarkCodexRotation(
       board: s.board,
       tasks: s.board.tasks,
       history,
-      claimReview: () => ++claims <= 4,
+      claimReview: () => ++claims <= Math.max(4, batchSize),
       current: () => true,
     });
     expect(claims).toBe(expected);
@@ -6719,6 +6750,7 @@ test("an unrelated repair cannot discard a ready single source or verified indiv
 test("a compatible group reaches selection before an unrelated repair can take the turn", async () => {
   const scenarios = [
     { mode: "ready", claims: 4, expected: [8, 9, 11, 12] },
+    { mode: "five", claims: 5, expected: [8, 9, 11, 12, 13] },
     { mode: "changed", claims: 3, expected: [8, 9] },
     { mode: "overlap", claims: 1, expected: [8] },
     { mode: "missing", claims: 4, expected: [8, 11, 12] },
@@ -6727,7 +6759,7 @@ test("a compatible group reaches selection before an unrelated repair can take t
   for (const { mode, claims, expected } of scenarios) {
     const { s, effects, insert, tick, rows, review } = bookmarkCodexRotation(
       "bookmark-save",
-      4,
+      mode === "five" ? 5 : 4,
       (n) => "src/" + (mode === "overlap" ? 8 : n) + ".ts",
     );
     const sha = (n: number) => n.toString(16).padStart(40, "0");
@@ -6736,9 +6768,10 @@ test("a compatible group reaches selection before an unrelated repair can take t
     insert(9, "approve", sha(9));
     insert(10, mode === "changed" ? "approve" : "repair", sha(10));
     if (mode === "changed") s.board.tasks = s.board.tasks.filter((t) => t.pr! <= 10);
-    // The fixed group must start with four peers at the same stage even
+    // The fixed group must start with peers at the same stage even
     // when one of them later fails to offer a fresh approval.
-    if (mode === "ready" || mode === "missing") {
+    if (mode === "five") insert(13, "approve", sha(13));
+    if (mode === "ready" || mode === "missing" || mode === "five") {
       insert(11, "approve", sha(11));
       insert(12, "approve", sha(12));
     }
@@ -7363,7 +7396,7 @@ test("dated approvals and finished checks resume once before ordinary rotation i
     insert(10, "approve", head, { failed: true });
     expect(await tick()).toEqual([9, 11, 12, 13]);
     const row = rows.find((r) => r.num === 11)!;
-    row.ciHead = head;
+    row.ciPassedHead = head;
     expect(await tick()).toEqual([11, 14, 15, 16]);
     expect((await tick())[0]).toBe(17);
     expect(s.db.query("SELECT * FROM loop_approvals").all()).toEqual([]);
@@ -7529,7 +7562,7 @@ test("a matching approval still wakes once on green CI more than an hour after t
   insert(9, "approve");
   expect((await tick())[0]).toBe(9);
   s.db.run("UPDATE loop_effects SET created=? WHERE id='receipt9'", [Date.now() - 61 * 60000]);
-  rows.find((r) => r.num === 9)!.ciHead = head;
+  rows.find((r) => r.num === 9)!.ciPassedHead = head;
   expect(await tick()).toEqual([9, 12, 13, 14]);
   expect((await tick())[0]).toBe(15);
 });
@@ -8391,13 +8424,13 @@ test("all worker roles prioritize CI plus approval, CI alone, then approval and 
     for (const row of rows) {
       row.createdAt = new Date(Date.UTC(2026, 0, row.num)).toISOString();
       row.developOid = base;
-      if ([13, 15, 16].includes(row.num)) row.ciHead = row.sha;
+      if ([13, 15, 16].includes(row.num)) row.ciPassedHead = row.sha;
     }
     insert(17, "approve");
     insert(16, "approve");
     expect(await tick()).toEqual([16, 13, 15, 17]);
     expect(await tick()).toEqual([8, 9, 10, 11]);
-    rows.find((r) => r.num === 17)!.ciHead = head;
+    rows.find((r) => r.num === 17)!.ciPassedHead = head;
     expect((await tick())[0]).toBe(17);
     expect((await tick())[0]).not.toBe(17);
   }
@@ -8408,9 +8441,9 @@ test("only current evidence raises a PR above other approvals", async () => {
   for (const row of rows) {
     row.createdAt = "2026-12-15T00:00:00Z";
     row.developOid = base;
-    if (row.num === 8) row.ciHead = "b".repeat(40);
+    if (row.num === 8) row.ciPassedHead = "b".repeat(40);
     if (row.num === 9) {
-      row.ciHead = head;
+      row.ciPassedHead = head;
       row.baseSha = "c".repeat(40);
     }
     if (row.num === 11) row.codexReview = "COMMENTED";
@@ -8440,13 +8473,91 @@ function selectionRotation(project = "bookmark-save", size = 4) {
     };
   };
   const greenDuringTurn = async (count: number) => {
-    row(8).ciHead = row(8).sha;
+    row(8).ciPassedHead = row(8).sha;
     visited.length = 0;
     await fixture.tick(count);
     return visited;
   };
   return { ...fixture, row, retain, visited, greenDuringTurn };
 }
+
+test("skipped checks cannot displace approved work on either worker", async () => {
+  for (const [role, project] of [
+    ["projects", "spoty-stats"],
+    ["maintainer", ownRepo],
+  ] as const) {
+    for (const conclusion of ["SKIPPED", "SUCCESS"]) {
+      const { s, row, insert, retain, tick, visited } = selectionRotation(project);
+      bindRole(s.db, role, [project]);
+      insert(8, "approve", row(8).sha);
+      // A previously stored aggregate-only success must not outrank the approval.
+      Object.assign(row(15), { ciHead: row(15).sha });
+      const candidate = row(16);
+      const nodes =
+        role === "projects"
+          ? [
+              checkRun("verify", conclusion, "deployment-persistence.yml"),
+              checkRun("Stitch verify", "SUCCESS", "stitch-ci.yml"),
+            ]
+          : [
+              checkRun("Verify", conclusion),
+              checkRun("Build and smoke test container", "SUCCESS", "container-release.yml"),
+            ];
+      const metrics = new Metrics(s.db, {});
+      const pull = {
+        updatedAt: "2026-12-15T00:00:00Z",
+        isDraft: false,
+        isCrossRepository: false,
+        number: 16,
+        headRefOid: candidate.sha,
+        baseRefOid: base,
+        baseRefName: "develop",
+        headRefName: "stitch/task-16",
+        state: "OPEN",
+        title: "Change",
+        additions: 1,
+        deletions: 0,
+        files: { totalCount: 1, nodes: [{ path: "src/16.ts", changeType: "MODIFIED" }] },
+        labels: { nodes: [] },
+        reviews: { totalCount: 0, nodes: [] },
+        commits: commitsWithRollup(candidate.sha, rollup("SUCCESS", nodes)),
+      };
+      await metrics.sync(project, (async () =>
+        Response.json({
+          data: {
+            repository: { pullRequests: { nodes: [pull], pageInfo: { hasNextPage: false } } },
+          },
+        })) as unknown as typeof fetch);
+      candidate.ciPassedHead = metrics.pullRows(project, 16)[0].ciPassedHead;
+      expect(candidate.ciPassedHead).toBe(conclusion === "SUCCESS" ? candidate.sha : undefined);
+      retain();
+      await tick(1);
+      expect(visited).toEqual([conclusion === "SUCCESS" ? 16 : 8]);
+    }
+  }
+});
+
+test("Claude approvals rank the same way for individual turns and compatible batches", async () => {
+  for (const [role, project, expected] of [
+    ["maintainer", ownRepo, [16]],
+    ["projects", "bookmark-save", [16, 17]],
+  ] as const) {
+    const { s, row, tick, insert, retain, visited } = selectionRotation(project);
+    bindRole(s.db, role, [project]);
+    for (const n of [14, 15, 16, 17])
+      insert(n, "approve", row(n).sha, {
+        provider: undefined,
+        purpose: undefined,
+        claim: undefined,
+        session: "cse_verified",
+        id: "id-" + n,
+        base: n === 14 ? undefined : n === 15 ? "d".repeat(40) : base,
+      });
+    retain();
+    await tick(expected.length);
+    expect(visited).toEqual([...expected]);
+  }
+});
 
 test("a ready selection uses compatible peers at the same stage without collecting new work", async () => {
   for (const expected of [[16], [16, 17]]) {
@@ -8481,7 +8592,7 @@ test("fresh confirmations match both revisions and a green PR can end an uncommi
     original: { run: 41, attempt: 1, checkIds: [121] },
   });
   expect(confirmChecks(s.db, pendingChecks(s.db, [project])[0].id)).toBeTrue();
-  row(16).ciHead = row(16).sha;
+  row(16).ciPassedHead = row(16).sha;
   retain();
   await tick(1);
   expect(visited).toEqual([16]);
@@ -8499,7 +8610,7 @@ test("a passive green PR preserves the original collection deadline", async () =
     expect(await tick(1)).toEqual([]);
     Date.now = () => start + 240000;
     s.board.tasks = tasks.filter((t) => t.pr === 8 || t.pr === 16);
-    row(16).ciHead = row(16).sha;
+    row(16).ciPassedHead = row(16).sha;
     expect(await tick(2)).toEqual([16]);
     expect(batchState(s.db, project, "w")?.waiting?.since).toBe(start);
     Date.now = () => start + 300000;
@@ -8518,9 +8629,9 @@ test("a late approval against another base cannot wake an inspected green PR", a
       r.createdAt = new Date(Date.UTC(2026, 0, 18 - r.num)).toISOString();
     }
     const row = rows.find((r) => r.num === 17)!;
-    row.ciHead = head;
+    row.ciPassedHead = head;
     expect(await tick()).toEqual([17, 16, 15, 14]);
-    if (!stillGreen) row.ciHead = undefined;
+    if (!stillGreen) row.ciPassedHead = undefined;
     insert(17, "approve", head, { base: "d".repeat(40) });
     s.db.run("UPDATE loop_effects SET created=? WHERE id='receipt17'", [Date.now() + 1]);
     expect(await tick()).toEqual([13, 12, 11, 10]);
@@ -8531,11 +8642,11 @@ test("losing green outside the inspection budget allows one visit on recovery", 
   const { rows, tick } = bookmarkCodexRotation();
   for (const r of rows) r.createdAt = "2026-12-15T00:00:00Z";
   const row = rows.find((r) => r.num === 17)!;
-  row.ciHead = head;
+  row.ciPassedHead = head;
   expect(await tick()).toEqual([17, 8, 9, 10]);
-  row.ciHead = undefined;
+  row.ciPassedHead = undefined;
   expect(await tick()).toEqual([11, 12, 13, 14]);
-  row.ciHead = head;
+  row.ciPassedHead = head;
   expect((await tick())[0]).toBe(17);
   expect((await tick())[0]).not.toBe(17);
 });
@@ -8546,7 +8657,7 @@ test("renewing a PC offer cannot restore its expiry priority on the same tip", a
     for (const r of rows) {
       r.createdAt = "2026-12-15T00:00:00Z";
       r.developOid = base;
-      if (green && r.num === 17) r.ciHead = head;
+      if (green && r.num === 17) r.ciPassedHead = head;
     }
     insert(17, undefined, head, { claim: undefined });
     const offer = (age: number) =>
@@ -8589,7 +8700,7 @@ test("a preserved collection cannot block individual CI for the selected PR", as
   const original = batchState(s.db, project, "w")?.waiting;
   expect(original?.member.pr).toBe(8);
   s.board.tasks = tasks;
-  row(16).ciHead = row(16).sha;
+  row(16).ciPassedHead = row(16).sha;
   review.inspect = async (
     _repo,
     _board,
@@ -8619,7 +8730,7 @@ test("green PRs waiting for remote review results rotate after the ref check", a
   for (const row of rows) {
     row.createdAt = "2026-12-15T00:00:00Z";
     if (row.num < 14) continue;
-    row.ciHead = head;
+    row.ciPassedHead = head;
     insert(row.num, undefined, head, {
       provider: "claude",
       claim: undefined,
@@ -8661,4 +8772,201 @@ test("undated approvals break ties by PR number before the pre-sync limit", asyn
   s.db.run("UPDATE loop_effects SET created=created-500 WHERE id='receipt16'");
   expect((await tick()).slice(0, 2)).toEqual([8, 16]);
   expect((await tick())[0]).toBe(17);
+});
+
+test("recentReviews scopes to active PRs, deduplicates input, respects shadowing and includePCResults", () => {
+  const db = new Database(":memory:");
+  try {
+    const effects = new LoopEffects(db);
+    const now = Date.now();
+    const hour = 3_600_000;
+    const insert = (
+      id: string,
+      pr: number,
+      created: number,
+      state: string,
+      result: Record<string, unknown>,
+    ) => {
+      db.run(
+        "INSERT INTO loop_effects(id,repo,kind,subject,created,attempts,state,result) VALUES(?,?,?,?,?,1,?,?)",
+        [id, repo, "routine-review", `${repo}/${pr}`, created, state, JSON.stringify(result)],
+      );
+    };
+
+    // PR 1: recent Claude pending review
+    insert("r1", 1, now - 60_000, "sent", {
+      pr: 1,
+      sha: head,
+      base,
+      provider: "claude",
+      id: "claude-1",
+    });
+    // PR 2: older (>1h) approved Codex review
+    insert("r2", 2, now - 2 * hour, "sent", {
+      pr: 2,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+      claim: "c".repeat(32),
+      vote: { verdict: "approve" },
+    });
+    // PR 3: recent Codex repair review
+    insert("r3", 3, now - 30_000, "sent", {
+      pr: 3,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+      claim: "c".repeat(32),
+      vote: { verdict: "repair" },
+    });
+    // PR 4: older sent approval shadowed by a newer retry row
+    insert("r4-sent", 4, now - 90_000, "sent", {
+      pr: 4,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+      claim: "c".repeat(32),
+      vote: { verdict: "approve" },
+    });
+    insert("r4-retry", 4, now - 20_000, "retry", {
+      pr: 4,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+    });
+    // PR 5: older sent Claude review shadowed by a newer unknown row
+    insert("r5-sent", 5, now - 80_000, "sent", {
+      pr: 5,
+      sha: head,
+      base,
+      provider: "claude",
+      id: "claude-5",
+    });
+    insert("r5-unknown", 5, now - 10_000, "unknown", {
+      pr: 5,
+      sha: head,
+      base,
+      provider: "claude",
+    });
+    // PR 6: historical approved review not in active PR list
+    insert("r6", 6, now - 3 * hour, "sent", {
+      pr: 6,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+      claim: "c".repeat(32),
+      vote: { verdict: "approve" },
+    });
+    // PR 7: recent failed Codex review (must be excluded even with includePCResults=true)
+    insert("r7", 7, now - 15_000, "sent", {
+      pr: 7,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+      claim: "c".repeat(32),
+      failed: true,
+      vote: { verdict: "approve" },
+    });
+    // PR 8: older (>1h) approved Claude review
+    insert("r8", 8, now - 2 * hour - 1000, "sent", {
+      pr: 8,
+      sha: head,
+      base,
+      provider: "claude",
+      vote: { verdict: "approve" },
+    });
+
+    // Empty PR list returns [] without querying SQLite.
+    let queries = 0;
+    const origQuery = db.query.bind(db);
+    db.query = ((...args: Parameters<typeof db.query>) => {
+      queries++;
+      return origQuery(...args);
+    }) as typeof db.query;
+    expect(effects.recentReviews(repo, true, [])).toEqual([]);
+    expect(effects.recentReviews(repo, false, new Set())).toEqual([]);
+    expect(queries).toBe(0);
+    db.query = origQuery;
+
+    // Scoped with includePCResults=true deduplicates PRs, includes older approvals and recent PC repairs,
+    // respects retry/unknown shadowing, and omits non-active PR 6 and failed PR 7.
+    const withPC = effects.recentReviews(repo, true, [1, 2, 2, 3, 4, 5, 7, 8, 1]);
+    expect(withPC.map((r) => r.pr)).toEqual([8, 2, 1, 3]);
+    expect(withPC.find((r) => r.pr === 1)?.pending).toBe(1);
+    expect(withPC.find((r) => r.pr === 2)?.approved).toBe(1);
+    expect(withPC.find((r) => r.pr === 2)?.pcResult).toBe(1);
+    expect(withPC.find((r) => r.pr === 3)?.approved).toBe(0);
+
+    // Scoped with includePCResults=false excludes Codex rows and older (>1h) rows.
+    const withoutPC = effects.recentReviews(repo, false, [1, 2, 2, 3, 4, 5, 8]);
+    expect(withoutPC.map((r) => r.pr)).toEqual([1]);
+
+    // Unscoped calls preserve existing semantics.
+    expect(effects.recentReviews(repo, false).map((r) => r.pr)).toEqual([1]);
+    expect(effects.recentReviews(repo, true).map((r) => r.pr)).toEqual([6, 8, 2, 1, 3]);
+  } finally {
+    db.close();
+  }
+});
+
+test("recentReviews uses covering index for scoped calls and created range bound for unscoped non-PC calls", () => {
+  const db = new Database(":memory:");
+  try {
+    const effects = new LoopEffects(db);
+    const origQuery = db.query.bind(db);
+    const explain = (run: () => void) => {
+      let captured: { sql: string; params: SQLQueryBindings[] } | undefined;
+      db.query = ((sql: string) => {
+        const stmt = origQuery(sql);
+        const origAll = stmt.all.bind(stmt);
+        stmt.all = ((...params: SQLQueryBindings[]) => {
+          captured = { sql, params };
+          return origAll(...(params as []));
+        }) as typeof stmt.all;
+        return stmt;
+      }) as typeof db.query;
+      try {
+        run();
+      } finally {
+        db.query = origQuery;
+      }
+      expect(captured).toBeDefined();
+      return origQuery<{ detail: string }, SQLQueryBindings[]>(
+        `EXPLAIN QUERY PLAN ${captured!.sql}`,
+      )
+        .all(...captured!.params)
+        .map((r) => r.detail)
+        .join(" | ");
+    };
+
+    const scopedPCPlan = explain(() => effects.recentReviews(repo, true, [1, 2]));
+    expect(scopedPCPlan).toContain("SEARCH loop_effects USING COVERING INDEX loop_effects_subject");
+    expect(scopedPCPlan).not.toContain("SCAN loop_effects");
+
+    const scopedNonPCPlan = explain(() => effects.recentReviews(repo, false, [1, 2]));
+    expect(scopedNonPCPlan).toContain(
+      "SEARCH loop_effects USING COVERING INDEX loop_effects_subject",
+    );
+    expect(scopedNonPCPlan).not.toContain("SCAN loop_effects");
+
+    const unscopedNonPCPlan = explain(() => effects.recentReviews(repo, false));
+    expect(unscopedNonPCPlan).toContain(
+      "idx_loop_effects_repo_kind_created (repo=? AND kind=? AND created>?)",
+    );
+    expect(unscopedNonPCPlan).not.toContain("SCAN loop_effects");
+  } finally {
+    db.close();
+  }
 });

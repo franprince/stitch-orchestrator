@@ -55,7 +55,11 @@ export function dashboardUI(
     if (!sid) return page(loginPage(false, assets.commonCss.queryPath));
     try {
       const response = await read(endpoint, {
-        headers: { cookie: dashboardCookie + "=" + sid, accept: "application/json" },
+        headers: {
+          cookie: dashboardCookie + "=" + sid,
+          accept: "application/json",
+          "x-stitch-snapshot": "2",
+        },
         redirect: "error",
         signal: AbortSignal.timeout(10_000),
       });
@@ -70,7 +74,7 @@ export function dashboardUI(
           typeof data?.csrf === "string" &&
           /^[a-f0-9]{64}$/.test(data.csrf) &&
           Array.isArray(data.prRepos) &&
-          Array.isArray(data.currentBatches) &&
+          Array.isArray(data.batchResults?.items) &&
           Array.isArray(data.rows) &&
           data.quota &&
           data.worker

@@ -12,6 +12,15 @@ export function hasTable(db: Database, name: string): boolean {
     .get(name);
 }
 
+export function tableNames(db: Database): Set<string> {
+  return new Set(
+    db
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'")
+      .all()
+      .map((row) => row.name),
+  );
+}
+
 export function schemaVersion(db: Database): number {
   const row = db.query<{ user_version: number }, []>("PRAGMA user_version").get();
   return row?.user_version ?? 0;

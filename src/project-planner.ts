@@ -3,16 +3,18 @@ import { type Board, type LoopTask, occupiesTurn, ownRepo, soleLoopTask } from "
 import {
   activeDependencySql,
   activeProjectBatch,
+  activeProjectBatches,
   dependencyCutoff,
   runningBotReview,
   runningRoutine,
+  runningRoutines,
   uncertainWriteMs,
 } from "./project-evidence";
 import { verifiedProjects } from "./project-registry";
 import { feedbackField, reviewMessages } from "./review/contract";
 import { fingerprint } from "./review/receipts";
 import { rolloutPhase } from "./rollout-guard";
-import { activeSql, hasTable } from "./schema";
+import { activeSql, hasTable, tableNames } from "./schema";
 
 export type ProjectWork = {
   repo: string;
@@ -54,13 +56,7 @@ function claimedGroups(db: Database, now: number) {
   );
 }
 
-function projectEvidence(db: Database, now: number, claims?: Set<string>) {
-  const tables = new Set(
-    db
-      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'")
-      .all()
-      .map((r) => r.name),
-  );
+function projectEvidence(db: Database, now: number, claims?: Set<string>, tables = tableNames(db)) {
   claims ??= tables.has("pc_group_claims") ? claimedGroups(db, now) : new Set<string>();
   const batches = new Map(
     tables.has("batches")
@@ -76,13 +72,23 @@ function projectEvidence(db: Database, now: number, claims?: Set<string>) {
     tables.has("releases")
       ? db
           .query<{ repo: string; state: string }, []>(
-            "SELECT repo,json_extract(data,'$.state') state FROM releases WHERE state IN ('creating','checking','merging','monitoring')",
+            "SELECT repo,json_extract(data,'$.state') state FROM releases WHERE json_extract(data,'$.state') NOT IN ('done','skipped','failed','blocked') AND json_extract(data,'$.state') IN ('creating','checking','merging','monitoring')",
           )
           .all()
           .map((r) => [r.repo, r])
       : [],
   );
-  return { tables, batches, claims, releases };
+  const routines = runningRoutines(db, now, tables);
+  const projectBatches = activeProjectBatches(db, tables);
+  const busyRepos = new Set(
+    tables.has("loop_busy")
+      ? db
+          .query<{ repo: string }, []>("SELECT repo FROM loop_busy")
+          .all()
+          .map((r) => r.repo)
+      : [],
+  );
+  return { tables, batches, claims, releases, routines, projectBatches, busyRepos };
 }
 
 // Only active and reserved PR work consumes global capacity. Other work
@@ -93,8 +99,16 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
     background: BackgroundWork[] = [],
     locked: string[] = [];
   const usage = { active, reserved, background, locked };
-  if (!hasTable(db, "project_registry")) return usage;
-  const { tables, batches, releases, claims: held } = projectEvidence(db, now, claims);
+  const tables = tableNames(db);
+  if (!tables.has("project_registry")) return usage;
+  const {
+    batches,
+    releases,
+    claims: held,
+    routines,
+    projectBatches,
+    busyRepos,
+  } = projectEvidence(db, now, claims, tables);
   const paused = new Set(
     tables.has("pauses")
       ? db
@@ -103,6 +117,27 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
           .map((r) => r.scope)
       : [],
   );
+  const unknownOrders = new Set(
+    tables.has("loop_orders")
+      ? db
+          .query<{ repo: string }, []>(
+            "SELECT DISTINCT repo FROM loop_orders WHERE state='UNKNOWN'",
+          )
+          .all()
+          .map((r) => r.repo)
+      : [],
+  );
+  const queuedPC =
+    projectBatches.size > 0 && tables.has("loop_pc")
+      ? new Set(
+          db
+            .query<{ repo: string; pr: number; head: string; base: string; branch: string }, []>(
+              "SELECT repo,pr,head,base,branch FROM loop_pc WHERE updated>0 AND pc IS NOT NULL AND NOT coalesce(json_extract(pc,'$.inactive'),0)",
+            )
+            .all()
+            .map((r) => `${r.repo}\0${r.pr}\0${r.head}\0${r.base}\0${r.branch}`),
+        )
+      : undefined;
   const unbound = new Set(held);
   for (const entry of entries(db)) {
     const { repo, tasks, task_pr, observed } = entry;
@@ -128,7 +163,7 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
       else add(batch.state === "checking" ? "CI" : "Integración", batch.pr);
       continue;
     }
-    const job = runningRoutine(db, repo);
+    const job = routines.get(repo);
     const taskJob = job && taskRoutine(job.kind);
     if (job?.state === "sent") {
       if (taskJob) {
@@ -145,7 +180,7 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
         continue;
       }
     }
-    const group = activeProjectBatch(db, repo);
+    const group = projectBatches.get(repo);
     if (group) {
       // A queued PC request protects the group, but only confirmed execution
       // spends a PR turn. Match the exact integration rather than a sibling.
@@ -153,13 +188,9 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
         group.pr &&
         group.head &&
         group.lastPCWait !== undefined &&
-        tables.has("loop_pc") &&
-        db
-          .query(
-            `SELECT 1 FROM loop_pc WHERE repo=? AND pr=? AND head=? AND base=? AND branch=?
-               AND updated>0 AND pc IS NOT NULL AND NOT coalesce(json_extract(pc,'$.inactive'),0)`,
-          )
-          .get(repo, group.pr, group.head, group.base, "stitch/integration-" + group.id);
+        queuedPC?.has(
+          `${repo}\0${group.pr}\0${group.head}\0${group.base}\0stitch/integration-${group.id}`,
+        );
       if (queued && !(entry.ci_pr === group.pr && entry.ci_at && entry.ci_at > now - 180000)) {
         locked.push(repo);
         if (held.has(repo) || (entry.lease > now && entry.flow !== "task")) reserved.push(repo);
@@ -182,7 +213,10 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
       add("CI", entry.ci_pr);
       continue;
     }
-    const bot = repo === ownRepo ? runningBotReview(db, now) : undefined;
+    const bot =
+      repo === ownRepo && tables.has("orchestrator_running") && tables.has("metrics")
+        ? runningBotReview(db, now)
+        : undefined;
     if (bot !== undefined) {
       add(reviewMessages.feedbackTitle, bot);
       continue;
@@ -208,11 +242,8 @@ export function projectUsage(db: Database, now = Date.now(), claims?: Set<string
     else if (
       entry.lease > now ||
       job?.state === "unknown" ||
-      (tables.has("loop_orders") &&
-        db.query("SELECT 1 FROM loop_orders WHERE repo=? AND state='UNKNOWN' LIMIT 1").get(repo)) ||
-      (!tasks &&
-        tables.has("loop_busy") &&
-        db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))
+      unknownOrders.has(repo) ||
+      (!tasks && busyRepos.has(repo))
     )
       locked.push(repo);
   }
@@ -287,7 +318,8 @@ export function groupOffers(db: Database) {
 // The planner omits paused projects and separates PR turns from background work.
 // An update has to wait for both, including PC jobs claimed on another connection.
 export function busyProjects(db: Database, now: number) {
-  const { tables, batches, claims, releases } = projectEvidence(db, now);
+  const { tables, batches, claims, releases, routines, projectBatches, busyRepos } =
+    projectEvidence(db, now);
   const busy = new Set([...claims, ...batches.keys(), ...releases.keys()]);
   const collect = (table: string, query: string, ...params: number[]) => {
     if (tables.has(table))
@@ -322,13 +354,10 @@ export function busyProjects(db: Database, now: number) {
       if (busy.has(repo)) continue;
       if (
         lease > now ||
-        runningRoutine(db, repo) ||
-        activeProjectBatch(db, repo) ||
+        routines.has(repo) ||
+        projectBatches.has(repo) ||
         (status !== "removed" &&
-          (tasks > 0 ||
-            (ci_pr && ci_at && ci_at > now - 180000) ||
-            (tables.has("loop_busy") &&
-              db.query("SELECT 1 FROM loop_busy WHERE repo=?").get(repo))))
+          (tasks > 0 || (ci_pr && ci_at && ci_at > now - 180000) || busyRepos.has(repo)))
       )
         busy.add(repo);
     }

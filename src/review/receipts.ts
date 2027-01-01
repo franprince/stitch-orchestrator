@@ -98,6 +98,8 @@ export class LoopEffects {
     );CREATE INDEX IF NOT EXISTS loop_effects_subject ON loop_effects(repo,kind,subject,created);
     CREATE INDEX IF NOT EXISTS loop_effects_kind_created ON loop_effects(kind,created);
     CREATE INDEX IF NOT EXISTS idx_loop_effects_repo_kind_created ON loop_effects(repo,kind,created);
+    CREATE INDEX IF NOT EXISTS idx_loop_effects_active_created ON loop_effects(created)
+      WHERE state IN ('sent','unknown');
     CREATE INDEX IF NOT EXISTS idx_loop_effects_codex_retry ON loop_effects(state,created)
       WHERE state='retry' AND json_extract(result,'$.provider')='codex';
     CREATE TABLE IF NOT EXISTS loop_effect_retries(id TEXT PRIMARY KEY,retry_at INTEGER NOT NULL)`);
@@ -194,43 +196,74 @@ export class LoopEffects {
       )
       .get(repo, Date.now() - delay(1), base);
   }
-  recentReviews(repo: string, includePCResults = false) {
+  recentReviews(repo: string, includePCResults = false, prs?: Iterable<number>) {
     const approved =
-      "json_extract(result,'$.vote.verdict')='approve' AND json_extract(result,'$.failed') IS NULL";
-    return this.db
-      .query<
-        {
-          pr: number;
-          sha: string;
-          base: string | null;
-          receipt: string;
-          id: string | null;
-          created: number;
-          pending: number;
-          approved: number;
-          pcResult: number;
-        },
-        [string, number, number]
-      >(
-        `SELECT json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha,
-          json_extract(result,'$.base') base, e.id receipt, json_extract(result,'$.id') id, created,
-          json_extract(result,'$.provider') IS 'codex' pcResult,
+      "json_extract(e.result,'$.vote.verdict')='approve' AND json_extract(e.result,'$.failed') IS NULL";
+    const select = `SELECT json_extract(e.result,'$.pr') pr,json_extract(e.result,'$.sha') sha,
+          json_extract(e.result,'$.base') base, e.id receipt, json_extract(e.result,'$.id') id, e.created,
+          json_extract(e.result,'$.provider') IS 'codex' pcResult,
           ${approved} approved,
-          (json_extract(result,'$.provider') IS NOT 'codex' AND json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending
+          (json_extract(e.result,'$.provider') IS NOT 'codex' AND json_extract(e.result,'$.vote') IS NULL AND json_extract(e.result,'$.empty') IS NULL) pending`;
+    const pcResult = `json_extract(e.result,'$.purpose')='review'
+            AND json_extract(e.result,'$.autonomous')=1 AND json_extract(e.result,'$.claim') IS NOT NULL
+            AND json_extract(e.result,'$.failed') IS NULL
+            AND json_extract(e.result,'$.vote.verdict') IN ('approve','repair')`;
+    type RecentReview = {
+      pr: number;
+      sha: string;
+      base: string | null;
+      receipt: string;
+      id: string | null;
+      created: number;
+      pending: number;
+      approved: number;
+      pcResult: number;
+    };
+    const cutoff = Date.now() - hour;
+    if (prs !== undefined) {
+      const unique = [...new Set(prs)];
+      if (!unique.length) return [] as RecentReview[];
+      return this.db
+        .query<RecentReview, [string, string, number, number]>(
+          `${select}
+        FROM json_each(?1) p
+        JOIN loop_effects e ON e.rowid=(SELECT rowid FROM loop_effects
+          WHERE repo=?2 AND kind='routine-review' AND subject=?2||'/'||p.value
+          ORDER BY created DESC,rowid DESC LIMIT 1)
+        WHERE e.state='sent'
+          AND (e.created>?3 OR (?4=1 AND ${approved}))
+          AND (json_extract(e.result,'$.provider') IS NOT 'codex' OR (?4=1 AND ${pcResult}))
+        ORDER BY e.created,e.rowid`,
+        )
+        .all(JSON.stringify(unique), repo, cutoff, Number(includePCResults));
+    }
+    if (!includePCResults) {
+      return this.db
+        .query<RecentReview, [string, number]>(
+          `${select}
         FROM loop_effects e
-        WHERE repo=? AND kind='routine-review' AND state='sent'
-          AND (created>? OR (?3=1 AND ${approved}))
-          AND (json_extract(result,'$.provider') IS NOT 'codex' OR
-            (?3=1 AND json_extract(result,'$.purpose')='review'
-            AND json_extract(result,'$.autonomous')=1 AND json_extract(result,'$.claim') IS NOT NULL
-            AND json_extract(result,'$.failed') IS NULL
-            AND json_extract(result,'$.vote.verdict') IN ('approve','repair')))
+        WHERE e.repo=? AND e.kind='routine-review' AND e.created>? AND e.state='sent'
+          AND json_extract(e.result,'$.provider') IS NOT 'codex'
           AND e.rowid=(SELECT rowid FROM loop_effects
             WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
             ORDER BY created DESC,rowid DESC LIMIT 1)
-        ORDER BY created,rowid`,
+        ORDER BY e.created,e.rowid`,
+        )
+        .all(repo, cutoff);
+    }
+    return this.db
+      .query<RecentReview, [string, number]>(
+        `${select}
+        FROM loop_effects e
+        WHERE e.repo=? AND e.kind='routine-review' AND e.state='sent'
+          AND (e.created>? OR (${approved}))
+          AND (json_extract(e.result,'$.provider') IS NOT 'codex' OR (${pcResult}))
+          AND e.rowid=(SELECT rowid FROM loop_effects
+            WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
+            ORDER BY created DESC,rowid DESC LIMIT 1)
+        ORDER BY e.created,e.rowid`,
       )
-      .all(repo, Date.now() - hour, Number(includePCResults));
+      .all(repo, cutoff);
   }
 
   // Only an unclaimed offer or a completed approval can yield to a new
