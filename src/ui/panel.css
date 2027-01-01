@@ -909,21 +909,8 @@ main.wrap:has(.hero.overview) {
 }
 @media (max-width: 900px) {
   .project-cards {
-    display: flex;
-    align-items: flex-start;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
-    overflow-x: auto;
-    scroll-snap-type: x mandatory;
-    scrollbar-width: thin;
-    scrollbar-color: var(--border) transparent;
-    padding-bottom: 4px;
-  }
-  .project-cards > * {
-    flex: 0 0 47%;
-    scroll-snap-align: start;
-  }
-  .project-cards > :only-child {
-    flex-basis: 100%;
   }
   #overview .board-sub {
     display: flex;
@@ -937,8 +924,24 @@ main.wrap:has(.hero.overview) {
   }
 }
 @media (max-width: 690px) {
+  .project-cards {
+    display: flex;
+    align-items: flex-start;
+    overflow-x: auto;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+    padding-bottom: 4px;
+  }
+  .project-cards:has(> :nth-child(2)) {
+    mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  }
   .project-cards > * {
-    flex-basis: 89%;
+    flex: 0 0 89%;
+    scroll-snap-align: start;
+  }
+  .project-cards > :only-child {
+    flex-basis: 100%;
   }
   .project-head .project {
     grid-area: 1 / 1 / 2 / -1;
@@ -955,7 +958,6 @@ main.wrap:has(.hero.overview) {
   }
   #summary > button {
     font-size: 11.5px;
-    min-height: 27px;
   }
   #summary {
     padding-top: 0;
@@ -4398,7 +4400,6 @@ dialog .pink {
     padding-inline: 10px;
     font-size: 12px;
     gap: 6px;
-    height: 38px;
     border-radius: 8px;
   }
   .picker .icon,
@@ -5311,12 +5312,8 @@ dialog .selector-consent:has(input:disabled) {
     }
     .dependabot-chip {
       font-size: 11px;
-      padding-inline: 6px;
-      gap: 4px;
-    }
-    .workspace-heading .quiet {
-      width: 26px;
-      min-width: 26px;
+      padding-inline: 10px;
+      gap: 6px;
     }
     .merge-row {
       padding-block: 6px;
@@ -5621,5 +5618,76 @@ dialog .selector-consent:has(input:disabled) {
   }
   .task-flow li + li::before {
     width: 8px;
+  }
+}
+@media (max-width: 760px), (pointer: coarse) {
+  :root {
+    --touch-min: 44px;
+  }
+  .home,
+  nav a,
+  #account summary,
+  #refresh,
+  .text-link,
+  .integrated-sources a,
+  .pr-info a,
+  .association,
+  .deployment-branch,
+  .deployment-link,
+  .deployment-refresh,
+  #map-waits summary {
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+  #account summary {
+    justify-content: center;
+  }
+  #refresh {
+    align-items: center;
+  }
+  #refresh .icon {
+    margin-top: 0;
+  }
+  .actions .btn,
+  #summary > button,
+  #pr-overview .queue-count,
+  .dependabot-chip,
+  .policy-edit,
+  .policy-settings,
+  .task-source {
+    height: auto;
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+  .search,
+  .sort-picker,
+  .tools summary {
+    height: auto;
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+  }
+  .search input {
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+    font-size: 16px;
+  }
+  .search-clear {
+    width: var(--touch-min);
+    height: var(--touch-min);
+    min-width: var(--touch-min);
+    min-height: var(--touch-min);
+    margin-right: -8px;
+  }
+  .pagination .btn {
+    width: var(--touch-min);
+    height: var(--touch-min);
+    min-width: var(--touch-min);
+    min-height: var(--touch-min);
+  }
+  .integrated-sources a,
+  .pr-info a,
+  .deployment-branch,
+  .deployment-link {
+    align-items: center;
   }
 }
