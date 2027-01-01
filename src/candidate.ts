@@ -1,4 +1,4 @@
-import { filePageSize, maxAutoMergeLines, maxBatchLines, maxSourceFiles } from "./batch-limits";
+import { filePageSize, maxAutoMergeLines, maxSourceFiles } from "./batch-limits";
 import type { PreviousPC } from "./ci";
 import {
   type EligibilityStatus,
@@ -6,11 +6,13 @@ import {
   examplePath,
   numericExample,
   reviewable,
+  sensitivePatch,
 } from "./eligibility";
 import type { API } from "./github";
+import { type ChangedFile, diffRisk, pathPolicy } from "./path-risk";
 import { isCandidatePull, type Repo, targets, validPullIdentity } from "./queue";
-import { inspectionOnly, type ReviewInput } from "./review-model";
-import { type classifyPR, rejectionLabel } from "./review-report";
+import { inspectionOnly, type ReviewInput } from "./review/review-model";
+import { type classifyPR, rejectionLabel } from "./review/review-report";
 import type { Batch } from "./worker";
 
 export { reviewable };
@@ -20,6 +22,7 @@ export type Item = ReviewInput & {
   head_sha: string;
   branch?: string;
   exampleBlobs?: Record<string, string>;
+  screenedBlobs?: Record<string, string>;
   // In a mixed batch, each queued PR has its own claim and CI history.
   queuedReview?: { manual: boolean; parent?: string; previousPC?: PreviousPC };
   classification?: ReturnType<typeof classifyPR>;
@@ -67,31 +70,47 @@ function sizeLimit(count: number, lines: number): Exclusion | undefined {
       status: "waiting",
       reason: `Cambia ${count} archivos. El máximo por PR es ${maxSourceFiles}.`,
     };
-  if (lines > maxBatchLines)
-    return {
-      status: "waiting",
-      reason: `Cambia ${lines} líneas. El máximo por lote es ${maxBatchLines}.`,
-    };
 }
 
 // Describe the restriction without putting repository paths in metrics.
-function protectedReason(path: string) {
-  if (/^(scripts|\.github)\//.test(path)) return "Modifica scripts o flujos de trabajo protegidos.";
+function protectedReason(file: ChangedFile) {
+  const path = file.filename;
+  if (typeof file.patch === "string" && sensitivePatch(file.patch))
+    return "El parche puede contener credenciales. Requiere revisión manual.";
+  if (/(^|\/)\.github\//i.test(path))
+    return "Modifica flujos de trabajo protegidos o configuración de GitHub.";
+  switch (pathPolicy(path)) {
+    case "package":
+    case "manifest":
+      return "No se pudo limitar el cambio a metadatos descriptivos.";
+    case "script":
+    case "test":
+    case "documentation":
+      return "No se pudo descartar un cambio de ejecución. Requiere revisión manual.";
+  }
   return "El cambio afecta credenciales, configuración protegida o una ruta no válida.";
 }
 
-type ChangedFile = {
-  filename: string;
-  previous_filename?: string | boolean;
-  status?: string;
-  sha?: string;
-  patch?: string;
-  additions?: number;
-  deletions?: number;
-};
+// A reviewed conditional file may only be carried forward unchanged.
+// Redacted environment examples have a separate, narrower integration path.
+export function screenedBlob(item: Item, path: string) {
+  const sha = item.screenedBlobs?.[path];
+  if (sha && /^[a-f0-9]{40}$/.test(sha) && pathPolicy(path) !== "protected") return sha;
+}
+
+export function pinnedFile(item: Item, file: ChangedFile) {
+  if (!item.paths.includes(file.filename)) return false;
+  if (numericExample(file)) return item.exampleBlobs?.[file.filename] === file.sha;
+  return screenedBlob(item, file.filename) === file.sha && diffRisk(file) === "screened";
+}
 
 // Both the REST planner and GraphQL dashboard evaluate this same file list.
-export function sourceScope(count: number, lines: number, files: ChangedFile[]): SourceScope {
+export function sourceScope(
+  count: number,
+  lines: number,
+  files: ChangedFile[],
+  source: "preliminary" | "worker" = "worker",
+): SourceScope {
   const limit = sizeLimit(count, lines);
   if (limit) return limit;
   if (
@@ -103,6 +122,7 @@ export function sourceScope(count: number, lines: number, files: ChangedFile[]):
       status: "waiting",
       reason: "El listado de archivos de GitHub está incompleto.",
     };
+  let pending = false;
   for (const file of files) {
     if (typeof file?.filename !== "string" || !file.filename)
       return {
@@ -114,7 +134,12 @@ export function sourceScope(count: number, lines: number, files: ChangedFile[]):
         status: "sensitive",
         reason: "Incluye un archivo renombrado. Separá el cambio de nombre.",
       };
-    if (reviewable(file.filename) || numericExample(file)) continue;
+    const risk = diffRisk(file);
+    if (risk === "ordinary" || risk === "screened" || numericExample(file)) continue;
+    if (risk === "incomplete") {
+      pending = true;
+      continue;
+    }
     // GraphQL lacks the patch. Only a later inspection of this same revision
     // can clear a preliminary template warning, never another protected path.
     const templateOnly =
@@ -123,16 +148,21 @@ export function sourceScope(count: number, lines: number, files: ChangedFile[]):
         (f) =>
           typeof f?.filename === "string" &&
           !f.previous_filename &&
-          (reviewable(f.filename) ||
+          (pathPolicy(f.filename) !== "protected" ||
             (examplePath(f.filename) && f.status === "modified" && f.patch === undefined)),
       ) &&
       !inspectionOnly({ paths: files.map((f) => f.filename), lines });
     return {
       status: "sensitive",
-      reason: protectedReason(file.filename),
+      reason: protectedReason(file),
       ...(templateOnly && { templateOnly: true }),
     };
   }
+  if (pending && source === "worker")
+    return {
+      status: "waiting",
+      reason: "Falta verificar el parche completo y la versión del archivo.",
+    };
   const paths = files.map((f) => f.filename);
   if (inspectionOnly({ paths, lines }))
     return {
@@ -246,34 +276,43 @@ export async function inspectSource(
       files.length === p.changed_files &&
       new Set(files.map((f) => f?.filename)).size === p.changed_files &&
       files.every((f) => typeof f?.filename === "string" && f.filename);
-    return {
-      ...scope,
-      eligibility: validFiles
-        ? evaluateEligibility({
-            fileCount: p.changed_files,
-            lines,
-            files: files.map((f) => ({
-              path: f.filename,
-              renamed: Boolean(f.previous_filename),
-            })),
-            complete: true,
-            source: "worker",
-          })
-        : {
-            status: "waiting",
-            reason: "incomplete-files",
-            source: "worker",
-          },
-    };
+    const eligibility: EligibilityStatus = validFiles
+      ? evaluateEligibility({
+          fileCount: p.changed_files,
+          lines,
+          files: files.map((f) => ({
+            path: f.filename,
+            change: f,
+            renamed: Boolean(f.previous_filename),
+          })),
+          complete: true,
+          source: "worker",
+        })
+      : {
+          status: "waiting",
+          reason: "incomplete-files",
+          source: "worker",
+        };
+    if (
+      scope.status === "sensitive" &&
+      eligibility.status === "excluded" &&
+      eligibility.reasons.includes("restricted-paths")
+    )
+      eligibility.restriction = scope.reason;
+    return { ...scope, eligibility };
   }
   const paths: string[] = files.map((f) => f.filename);
   const examples = files.filter(numericExample);
+  const screened = files.filter((f) => !reviewable(f.filename) && !examplePath(f.filename));
   return {
     item: {
       pr,
       head_sha: sha,
       branch: p.head.ref,
       paths,
+      ...(screened.length && {
+        screenedBlobs: Object.fromEntries(screened.map((f) => [f.filename, f.sha!])),
+      }),
       ...(examples.length && {
         exampleBlobs: Object.fromEntries(examples.map((f) => [f.filename, f.sha!])),
       }),

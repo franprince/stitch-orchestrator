@@ -7,16 +7,22 @@ import { type DependencyFile, diagnosis, failureKey } from "./dependency-diagnos
 import { sensitivePatch } from "./eligibility";
 import { type API, changesRequested, dependencyAPI } from "./github";
 import { ownRepo } from "./loop-api";
-import { fingerprint, LoopEffects } from "./loop-effects";
 import { projectName } from "./onboard";
+import { rotateProjects } from "./project-planner";
+import { verifiedProjects } from "./project-registry";
 import { fullName } from "./queue";
 import { ReviewControls } from "./quota";
+import { pcReviewBlocked } from "./repo-turns";
+import { workstationProvider } from "./review/contract";
+import { fingerprint, LoopEffects, pcOfferCutoff } from "./review/receipts";
+import { holdLabel } from "./review/review-report";
 import { oid, type Patch } from "./review-patch";
-import { rejectionLabel } from "./review-report";
 
 export type Dependency = { repo: string; pr: number; branch: string; base: string; head: string };
 export const subject = (x: Dependency) => x.repo + "/" + x.pr;
 export function projects(db: Database, enabled: string[]) {
+  const members = verifiedProjects(db);
+  if (members) return new Set(members.map((r) => r.repo));
   const imports = db
     .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_imports'")
     .get()
@@ -54,11 +60,7 @@ export function candidate(p: any, repo: string) {
     p.requested_reviewers?.length === 0 &&
     p.requested_teams?.length === 0 &&
     Array.isArray(p.labels) &&
-    !p.labels.some(
-      (l: { name: string }) =>
-        rejectionLabel(l) ||
-        /^(?:do[- ]not[- ]merge|hold|blocked|wip|ignore|invalid)$/i.test(l.name),
-    )
+    !p.labels.some(holdLabel)
   );
 }
 export async function current(api: API, x: Dependency) {
@@ -244,7 +246,7 @@ export function offer(db: Database, x: Dependency, patch: string, failure?: Fail
     failure: failure?.attempt,
     signature: failure?.signature,
     offered: Date.now(),
-    provider: "codex",
+    provider: workstationProvider,
     purpose: failure ? "dependency-ci" : "dependabot",
   });
   // Only unsent proposals can be refreshed. A rebase that preserves the
@@ -259,19 +261,20 @@ export function offer(db: Database, x: Dependency, patch: string, failure?: Fail
 
 export async function claimDependency(db: Database, enabled: string[], client = dependencyAPI) {
   const rows = db
-    .query<{ id: string; result: string }, [number]>(
-      "SELECT id,result FROM loop_effects WHERE kind IN ('dependency-review','dependency-diagnosis') AND state='retry' AND created>? ORDER BY rowid LIMIT 12",
+    .query<{ id: string; result: string; repo: string; created: number }, [number]>(
+      "SELECT id,result,repo,created FROM loop_effects WHERE kind IN ('dependency-review','dependency-diagnosis') AND state='retry' AND created>? ORDER BY rowid",
     )
-    .all(Date.now() - 300000);
+    .all(pcOfferCutoff());
   if (!rows.length) return null;
   const controls = new ReviewControls(db);
   const effects = new LoopEffects(db);
-  for (const row of rows) {
+  for (const row of rotateProjects(db, rows)) {
     const x: Dependency & { patch: string; failure?: string; signature?: string } = JSON.parse(
       row.result,
     );
     const ready = () => projects(db, enabled).has(x.repo) && active(controls, x.repo);
     if (
+      row.repo !== x.repo ||
       !ready() ||
       !oid.test(x.head) ||
       !oid.test(x.base) ||
@@ -317,9 +320,11 @@ export async function claimDependency(db: Database, enabled: string[], client = 
           .transaction(
             () =>
               ready() &&
+              row.created > pcOfferCutoff() &&
+              !pcReviewBlocked(db, x.repo, x.pr, { offered: row.created, sha: x.head }) &&
               db.run(
-                "UPDATE loop_effects SET state='sent',result=? WHERE id=? AND state='retry' AND result=?",
-                [result, row.id, row.result],
+                "UPDATE loop_effects SET state='sent',result=? WHERE id=? AND state='retry' AND result=? AND created=?",
+                [result, row.id, row.result, row.created],
               ).changes === 1,
           )
           .immediate()

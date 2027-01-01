@@ -5,9 +5,9 @@ import { isOpenDevelopPR } from "./ci";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { batchSummaries } from "./metrics";
 import { fullName, Queue } from "./queue";
-import { classifyReview } from "./review-model";
-import { blockedReview, mismatchedSession, remoteReviewTimeout } from "./review-report";
-import { reviewTarget } from "./review-requests";
+import { classifyReview } from "./review/review-model";
+import { blockedReview, mismatchedSession, remoteReviewTimeout } from "./review/review-report";
+import { reviewTarget } from "./review/review-requests";
 import type { Batch, Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -243,7 +243,7 @@ test("a fresh Loop head can recheck a stale scope hold while another batch owns 
   }
 });
 
-test("compatible stale approvals share a fresh review after develop moves", async () => {
+test("stale approvals from separate batches recover one at a time", async () => {
   const s = sandbox();
   for (const [pr, letter] of [
     [329, "a"],
@@ -256,20 +256,20 @@ test("compatible stale approvals share a fresh review after develop moves", asyn
   }
   await s.boot().tick([repo]);
   expect(s.calls).toHaveLength(1);
-  expect(s.calls[0].items.map((i: any) => i.pr).sort()).toEqual([329, 335]);
+  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([335]);
   expect(s.calls[0].base_sha).toBe(s.base.sha);
-  expect(s.calls[0].recovery).toBeUndefined();
-  const [group, ...parents] = s.worker.all();
+  expect(s.calls[0].recovery).toContain("por separado");
+  const [group, parent, waiting] = s.worker.all();
   expect(group.review?.model).toBe("opus");
   const summary = batchSummaries([group])[0];
-  for (const parent of parents) {
-    expect(summary.items.find((i) => i.pr === parent.items[0].pr)?.parentBatch).toBe(parent.id);
-    expect(parent.state).toBe("superseded");
-    expect(parent.recovery?.[0]).toMatchObject({
-      status: "sent",
-      next: group.id,
-    });
-  }
+  expect(waiting.state).toBe("recovering");
+
+  expect(summary.isolatedFrom).toBe(parent.id);
+  expect(parent.state).toBe("superseded");
+  expect(parent.recovery?.[0]).toMatchObject({
+    status: "sent",
+    next: group.id,
+  });
   const restarted = s.boot();
   await restarted.tick([repo]);
   expect(s.calls).toHaveLength(1);
@@ -279,7 +279,7 @@ test("compatible stale approvals share a fresh review after develop moves", asyn
   expect(await restarted.fresh(group, restarted.client(repo))).toBeFalse();
 });
 
-test("manual requests, a base refresh and new work fill one compatible batch", async () => {
+test("manual requests and new work wait for the unfinished base refresh", async () => {
   const s = sandbox();
   for (const [pr, letter, path] of [
     [1, "a", "app"],
@@ -300,9 +300,9 @@ test("manual requests, a base refresh and new work fill one compatible batch", a
   ]);
   const w = s.boot();
   await w.tick([repo]);
-  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([1, 3, 4, 5]);
-  expect(s.calls[0].recovery).toBeUndefined();
-  expect(w.requests.pending(repo).map((r) => r.num)).toEqual([2]);
+  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([4]);
+  expect(s.calls[0].recovery).toContain("por separado");
+  expect(w.requests.pending(repo).map((r) => r.num)).toEqual([1, 2, 3]);
   expect(w.findById(parent.id)?.recovery?.[0].next).toBe(w.all()[0].id);
   expect(s.q.list().find((j) => j.num === 6)?.state).toBe("queued");
   expect(s.writes).toEqual([]);
@@ -2042,7 +2042,7 @@ test("a confirmed timeout automatically consumes just one fresh attempt across r
   expect(s.writes).toEqual([]);
 });
 
-test("a confirmed timeout cannot block a sibling or bypass live review gates", async () => {
+test("a confirmed timeout reserves the project without bypassing live review gates", async () => {
   for (const mode of ["manual", "loop", "changes", "late", "pause", "quota", "unknown", "young"]) {
     const s = timedOut();
     if (mode === "manual") s.b.manual = true;
@@ -2067,8 +2067,7 @@ test("a confirmed timeout cannot block a sibling or bypass live review gates", a
       Object.assign(s.source(4, "b"), { created_at: "2026-01-01T00:00:00Z", additions: 500 });
     }
     await s.worker.tick([repo]);
-    expect(s.calls.length).toBe(mode === "loop" ? 1 : 0);
-    if (mode === "loop") expect(s.worker.findActive()[0].items.map((i) => i.pr)).toEqual([4]);
+    expect(s.calls).toHaveLength(0);
     expect(s.worker.findById(s.b.id)?.state).toBe("waiting");
   }
 });

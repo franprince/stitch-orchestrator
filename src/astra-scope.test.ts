@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { ServiceLifecycle } from "./lifecycle";
 import { pcWait } from "./pc-ci";
 import { fullName, Queue } from "./queue";
+import { AstraScope } from "./review/astra-scope";
 import { Worker } from "./worker";
 
 const repo = "asaichi-coffee";
@@ -125,6 +126,30 @@ test("Astra reads the pinned patch before a payment return test enters a batch",
   expect((await build().plan(repo))?.items.map((i) => i.pr)).toEqual([378]);
   expect(calls).toHaveLength(1);
 }, 1200);
+test("a script needs semantic approval even after its patch passes the execution checks", async () => {
+  const s = fixture();
+  const filename = "scripts/report.ts";
+  const sha = "c".repeat(40);
+  Object.assign(s.file, { filename, sha });
+  s.setResponse(JSON.stringify({ verdict: "manual", reason: "Reduce la cobertura del control." }));
+  await s.settle();
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].instructions).toContain("controles de CI");
+  expect(JSON.parse(s.calls[0].input).files).toMatchObject([
+    { filename, sha, patch: s.file.patch },
+  ]);
+  expect(await s.build().plan(repo)).toBeUndefined();
+  expect(s.worker.eligibility().get(repo + ":378:" + head)).toMatchObject({
+    status: "excluded",
+    reasons: ["astra-manual"],
+  });
+
+  const unsafe = fixture();
+  Object.assign(unsafe.file, { filename, sha, patch: "@@ -1 +1 @@\n-old\n+execSync(cmd)" });
+  expect(await unsafe.worker.plan(repo)).toBeUndefined();
+  expect(unsafe.calls).toHaveLength(0);
+});
+
 test("missing, invalid and sensitive evidence cannot result in an API submission", async () => {
   for (const patch of [
     "@@ -2,3 +2,1 @@\n-old\n+new",
@@ -208,7 +233,7 @@ test("a later Loop sync can resolve a saved scope doubt for the same evidence", 
   expect(s.calls[1].input).toBe(s.calls[0].input);
 });
 
-test("an integration waiting on PC drains deferred scope calls without starting another batch", async () => {
+test("an integration waiting on PC defers unrelated scope calls without starting another batch", async () => {
   const s = fixture();
   const w = s.worker;
   w.q.replace(repo, [s.pull]);
@@ -240,8 +265,8 @@ test("an integration waiting on PC drains deferred scope calls without starting 
   await w.tick([repo]);
   await Bun.sleep(0);
   await s.build().tick([repo]);
-  expect(w.eligibility().get(repo + ":378:" + head)?.status).toBe("eligible");
-  expect(s.calls).toHaveLength(1);
+  expect(w.eligibility().get(repo + ":378:" + head)?.status).not.toBe("eligible");
+  expect(s.calls).toHaveLength(0);
   expect(w.all().map((b) => b.id)).toEqual(["waiting"]);
 });
 
@@ -351,8 +376,8 @@ test("post-send Astra errors record a dedicated error state, stay single-shot, a
   expect(await s.build().plan(repo)).toBeUndefined();
   expect(s.calls).toHaveLength(1);
   // Manual retry clears only the failed state and allows one fresh evaluation.
-  expect(s.worker.retryAstraScope(repo, 378, head)).toBe(true);
-  expect(s.worker.retryAstraScope(repo, 378, head)).toBe(false);
+  expect(s.worker.retryScope(repo, 378, head)).toBe(true);
+  expect(s.worker.retryScope(repo, 378, head)).toBe(false);
   expect(s.worker.eligibility().get(repo + ":378:" + head)).toMatchObject({
     status: "waiting",
     reason: "astra-pending",
@@ -386,7 +411,7 @@ test("timed-out in-flight sent rows surface as error and can be retried, while c
     base,
   });
   // Manual retry clears the timed-out 'sent' row on the restarted worker.
-  expect(restarted.retryAstraScope(repo, 378, head)).toBe(true);
+  expect(restarted.retryScope(repo, 378, head)).toBe(true);
   delayed.resolve();
   s.hold(Promise.resolve());
   s.setResponse(
@@ -405,7 +430,7 @@ test("timed-out in-flight sent rows surface as error and can be retried, while c
     astraReason: "Modifica reglas de autorización de cobros.",
   });
   // Confirmed manual verdicts must never be overridden by manual retry for an unchanged commit.
-  expect(restarted.retryAstraScope(repo, 378, head)).toBe(false);
+  expect(restarted.retryScope(repo, 378, head)).toBe(false);
   expect(await restarted.plan(repo)).toBeUndefined();
   expect(s.calls).toHaveLength(2);
 });
@@ -632,4 +657,51 @@ test("shutdown waits for a detached scope verdict to reach SQLite", async () => 
   expect(await shutdown).toBeTrue();
   expect((await s.build().plan(repo))?.items.map((item) => item.pr)).toEqual([378]);
   expect(s.calls).toHaveLength(1);
+});
+
+test("a failed scope routine backs off across restarts only for the same inputs", async () => {
+  for (const project of ["spoty-stats", "stitch-orchestrator"]) {
+    const db = new Worker(new Queue()).q.db;
+    const jobs: Promise<unknown>[] = [];
+    const scope = () =>
+      new AstraScope(
+        db,
+        { STITCH_LOOP_OPUS_REPOS: project },
+        fetch,
+        () => false,
+        () => {},
+        undefined,
+        (job) => jobs.push(job),
+      );
+    const item = { pr: 593, head_sha: head, paths: [path], lines: 2, branch: "stitch/task" };
+    let calls = 0;
+    const api = async () => {
+      calls++;
+      throw Error("transient");
+    };
+    expect(scope().check(api, project, item, base)).toBe("pending");
+    await Promise.all(jobs);
+    const reads = calls;
+    expect(reads).toBeGreaterThan(0);
+    const restarted = scope();
+    expect(restarted.check(api, project, item, base)).toBe("unavailable");
+    expect(calls).toBe(reads);
+    expect(restarted.check(api, project, { ...item, head_sha: "c".repeat(40) }, base)).toBe(
+      "pending",
+    );
+    await Promise.all(jobs);
+    expect(calls).toBeGreaterThan(reads);
+    db.run("UPDATE astra_scope SET updated=updated-300001");
+    expect(restarted.check(api, project, item, base)).toBe("pending");
+    await Promise.all(jobs);
+    expect(db.query("SELECT count(*) n FROM astra_scope WHERE verdict='allow'").get()).toEqual({
+      n: 0,
+    });
+    db.run("UPDATE astra_scope SET updated=updated-300001");
+    expect(restarted.check(api, project, item, base)).toBe("pending");
+    // A concurrent routine can finish before this failed read settles.
+    db.run("UPDATE astra_scope SET verdict='allow',updated=?", [Date.now()]);
+    await Promise.all(jobs);
+    expect(scope().check(api, project, item, base)).toBe("allow");
+  }
 });

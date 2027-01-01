@@ -1,6 +1,15 @@
+import { feedbackField, feedbackRoute } from "./src/review/contract";
+import {
+  configurePreview,
+  previewCredentials,
+  previewModels,
+  previewReviewer,
+  previewRoutines,
+} from "./src/review/preview";
 // Loopback-only UI fixture. No worker loop, OAuth, GitHub or persistent storage.
 
 import { sourceScope } from "./src/candidate";
+import { ciPage } from "./src/ci-log";
 import { Dashboard } from "./src/dashboard";
 import { statusResponse } from "./src/health";
 import { type Board, ownRepo } from "./src/loop-api";
@@ -10,8 +19,8 @@ import { dashboardPage, errorPage, loginPage } from "./src/page";
 import { pcWait } from "./src/pc-ci";
 import { fullName, Queue, type Repo, targets } from "./src/queue";
 import { Releases } from "./src/releases";
-import { classifyReview } from "./src/review-model";
-import { blockedReview, classifyPR } from "./src/review-report";
+import { classifyReview } from "./src/review/review-model";
+import { blockedReview, classifyPR } from "./src/review/review-report";
 import { assetPolicy } from "./src/ui/frame";
 import { type Batch, Worker } from "./src/worker";
 
@@ -20,11 +29,10 @@ const loopRepos = [...repos, ownRepo, "bookmark-save"];
 const queue = new Queue();
 const previewEnv: Record<string, string> = {
   NIHONGO_RENSHUU_REVIEW_MODE: "github",
-  OPENAI_API_KEY: "fixture",
-  ANTHROPIC_API_KEY: "fixture",
+  ...previewCredentials,
 };
 for (const repo of repos) {
-  for (const routine of ["", "OPUS_", "HAIKU_REVIEW_", "OPUS_VALIDATION_"]) {
+  for (const routine of previewRoutines) {
     const key = repo.toUpperCase().replaceAll("-", "_") + "_" + routine + "ROUTINE_";
     previewEnv[key + "ID"] = "trig_preview_" + routine;
     previewEnv[key + "TOKEN"] = "fixture";
@@ -47,6 +55,8 @@ const now = Date.now(),
   day = 1440 * minute;
 queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
   repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_pr_reasons(
+  repo TEXT,pr INTEGER,reason TEXT,PRIMARY KEY(repo,pr))`);
 queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
   "spoty-stats",
   142,
@@ -68,6 +78,27 @@ queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", 
   now - 45 * minute,
   now - 35 * minute,
   null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+  "nihongo-renshuu",
+  281,
+  "merge_conflict",
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  "asaichi-coffee",
+  193,
+  "dependabot/github_actions/actions/checkout-4",
+  "5".repeat(40),
+  "6".repeat(40),
+  "unresolved",
+  now - 25 * minute,
+  now - 12 * minute,
+  null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_pr_reasons VALUES(?,?,?)", [
+  "asaichi-coffee",
+  193,
+  "retry_exhausted",
 ]);
 panel.deploymentSource = () =>
   JSON.stringify({
@@ -96,6 +127,7 @@ panel.postMerge.snapshot = () =>
         state,
         jobs: [
           {
+            id: 20000 + i,
             name: "Verify",
             state,
             runner: state === "skipped" ? null : pc ? ("PC" as const) : ("GitHub" as const),
@@ -116,7 +148,9 @@ panel.postMerge.snapshot = () =>
                   attempt: 1,
                   name: "CI",
                   state: "failure" as const,
-                  jobs: [{ name: "Verify", state: "failure" as const, runner: null }],
+                  jobs: [
+                    { id: 19000 + i, name: "Verify", state: "failure" as const, runner: null },
+                  ],
                 },
               ]
             : [],
@@ -199,11 +233,12 @@ function addPR(
       num,
       sha: revision,
       title: titles[index][num % titles[index].length],
+      createdAt: new Date(stamp - day).toISOString(),
       updated: new Date(stamp).toISOString(),
       state,
       base,
       reviewed,
-      codexReview: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
+      [feedbackField]: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
       conflict,
       scope: sourceScope(1, lines, [{ filename }]),
       preliminary: classifyPR({
@@ -296,12 +331,12 @@ function batch(index: number, first: number, age: number, state: string, count =
       {
         pr: first,
         head_sha: items[0].head_sha,
-        reviewer: "haiku",
+        reviewer: previewReviewer,
         reasons: ["style"],
         sha256: "demo",
         verdict: "manual",
         primary: {
-          model: "haiku",
+          model: previewReviewer,
           durationMs: 100,
           verdict: "uncertain",
           path: "",
@@ -482,6 +517,77 @@ addPR(2, 264, now - 5 * minute, "OPEN", false);
 addPR(0, 270, now - 3 * minute, "OPEN", false);
 addPR(0, 271, now - 4 * minute, "OPEN", false);
 addPR(0, 273, now - 6 * minute, "OPEN", false);
+// GitHub merges include work outside the managed Stitch queues.
+for (const repo of loopRepos) panel.metrics.merges.recordCursor(repo, null);
+for (const [i, num, age, login, branch, base, title] of [
+  [
+    5,
+    209,
+    32,
+    "franprince",
+    "fix/inbox-retry",
+    "develop",
+    "Evitar reintentos duplicados al guardar un enlace",
+  ],
+  [
+    4,
+    398,
+    44,
+    "stitch",
+    "stitch/dashboard-query",
+    "develop",
+    "Extraer filtros y paginación del panel",
+  ],
+  [3, 223, 45, "stitch", "stitch/demo-223", "develop", "Validar nombres de archivo"],
+  [
+    2,
+    141,
+    65,
+    "dependabot[bot]",
+    "dependabot/npm_and_yarn/vite",
+    "main",
+    "Actualizar Vite a la última versión estable",
+  ],
+  [
+    1,
+    318,
+    93,
+    "franprince",
+    "integration/316-317",
+    "develop",
+    "Mejorar el carrito móvil y la vista de productos",
+  ],
+  [
+    0,
+    249,
+    123,
+    "contributor",
+    "fix/audio",
+    "develop",
+    "Corregir la reproducción de los ejercicios de audio",
+  ],
+  [1, 315, 318, "franprince", "develop", "main", "Publicar la nueva carta de temporada"],
+  [5, 198, 444, "stitch", "stitch/bookmarks", "develop", "Filtrar marcadores por colección"],
+  [4, 205, 1440, "franprince", "stitch/demo-205", "develop", "Verificar la rama de integración"],
+  [1, 310, 2395, "stitch", "integration/308-309", "develop", "Ajustar las tarjetas del menú"],
+  [0, 246, 4127, "stitch", "integration/244-245", "develop", "Mejorar la navegación de lecciones"],
+  [2, 242, 5634, "stitch", "integration/240-241", "develop", "Añadir filtros de actividad"],
+] as const) {
+  const mergedAt = new Date(now - age * minute).toISOString();
+  panel.metrics.merges.save(loopRepos[i], [
+    {
+      number: num,
+      title,
+      author: { login },
+      state: "MERGED",
+      baseRefName: base,
+      headRefName: branch,
+      mergedAt,
+      updatedAt: mergedAt,
+      mergeCommit: { oid: sha(loopRepos[i] + num) },
+    },
+  ]);
+}
 panel.onboarding["sample-project"] = {
   status: "ok",
   routinesReady: true,
@@ -504,15 +610,7 @@ panel.conflicts.prepare = async (_, target, family) => ({
   branch: "stitch/demo-" + target.num,
   base: sha("preview-develop"),
   baseTree: sha("preview-tree"),
-  model: {
-    haiku: "claude-haiku-5-5",
-    opus: "claude-opus-5-5",
-    sonnet: "claude-sonnet-5-5",
-    astra: "gpt-6.3-astra",
-    luna: "gpt-6-luna",
-    terra: "gpt-6.1-terra",
-    fable: "claude-fable-5-2",
-  }[family],
+  model: previewModels[family],
   changes: [],
   blocks: [
     {
@@ -536,46 +634,7 @@ panel.conflicts.apply = async (_, target) => {
   );
   return commit;
 };
-panel.codex.mergePull = async () => ({ merged: true, sha: sha("demo-merge") });
-panel.codex.client =
-  (num) =>
-  async (path, method = "GET") => {
-    if (method === "POST") return { id: 1, body: "@codex review" };
-    if (num === 206 && path === "issues/206/comments?per_page=100") {
-      const code_review = {
-        status: "completed",
-        commit_sha: sha(ownRepo + num),
-        has_any_findings: false,
-        has_unresolved_findings: false,
-      };
-      return [
-        {
-          id: 2,
-          user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
-          body:
-            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
-            JSON.stringify({ code_review }) +
-            " -->",
-        },
-      ];
-    }
-    if (path !== "pulls/" + num) return [];
-    return {
-      number: num,
-      state: "open",
-      draft: false,
-      merged: false,
-      mergeable: true,
-      mergeable_state: "clean",
-      labels: [],
-      base: { ref: "develop" },
-      head: {
-        ref: "stitch/demo",
-        sha: sha(ownRepo + num),
-        repo: { full_name: "franprince/" + ownRepo },
-      },
-    };
-  };
+configurePreview(panel, sha, ownRepo);
 const fixtures = new Map<string, Board>();
 const examples = [
   [
@@ -720,6 +779,147 @@ panel.loops = loops;
 loops.wake = () => void loops.tick();
 await loops.tick();
 const csrf = crypto.randomUUID();
+function previewCiReport() {
+  const now = Date.now();
+  const primaryRepo = fullName(repos[0] ?? "nihongo-renshuu");
+  const secondaryRepo = fullName(repos[1] ?? ownRepo);
+  const tertiaryRepo = fullName(repos[2] ?? "bookmark-save");
+  const yesterday = now - 16 * 60 * minute;
+  return {
+    updated: now - 18_000,
+    jobs: [
+      {
+        repo: primaryRepo,
+        target: "stitch-pc-4812",
+        runner: "pc-escritorio-01",
+        started: new Date(now - 4 * minute).toISOString(),
+        host: "returned",
+        job: "test-and-build",
+        job_id: 984210,
+        conclusion: "failure",
+        queue_s: 4.2,
+        jit_s: 2.1,
+        vm_to_job_s: 6.8,
+        job_s: 134,
+        vm_s: 151,
+        cleanup_s: 3.5,
+        vm_overlap_s: { throttled: 12.4, paused: 0 },
+        steps: [
+          {
+            name: "Checkout",
+            result: "success",
+            duration_s: 3.1,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+          {
+            name: "Setup Node",
+            result: "success",
+            duration_s: 8.4,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+          {
+            name: "Instalar dependencias",
+            result: "success",
+            duration_s: 41.2,
+            overlap_s: { throttled: 4.8, paused: 0 },
+          },
+          {
+            name: "Ejecutar tests",
+            result: "failure",
+            duration_s: 81,
+            overlap_s: { throttled: 7.6, paused: 0 },
+          },
+          { name: "Compilar proyecto", result: "skipped" },
+        ],
+      },
+      {
+        repo: fullName(ownRepo),
+        target: "stitch-pc-4813",
+        runner: "pc-escritorio-01",
+        started: new Date(now - 37 * minute).toISOString(),
+        host: "running",
+        job: "lint-and-typecheck",
+        job_id: 984215,
+        queue_s: 2.4,
+        jit_s: 1.9,
+        vm_to_job_s: 5.1,
+        vm_s: 78,
+        vm_overlap_s: { throttled: 0, paused: 0 },
+        steps: [
+          {
+            name: "Checkout",
+            result: "success",
+            duration_s: 2.8,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+          {
+            name: "Verificar formato y tipos",
+            result: "in_progress",
+            duration_s: 42.3,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+        ],
+      },
+      {
+        repo: secondaryRepo,
+        target: "stitch-pc-4809",
+        runner: "pc-escritorio-01",
+        started: new Date(now - 134 * minute).toISOString(),
+        host: "returned",
+        job: "deploy-preview",
+        job_id: 984190,
+        conclusion: "success",
+        queue_s: 3.0,
+        jit_s: 2.0,
+        vm_to_job_s: 5.4,
+        job_s: 95,
+        vm_s: 109,
+        cleanup_s: 3.1,
+        vm_overlap_s: { throttled: 0, paused: 0 },
+        steps: [
+          {
+            name: "Checkout",
+            result: "success",
+            duration_s: 2.5,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+          {
+            name: "Compilar vista previa",
+            result: "success",
+            duration_s: 92.5,
+            overlap_s: { throttled: 0, paused: 0 },
+          },
+        ],
+      },
+      {
+        repo: tertiaryRepo,
+        target: "stitch-pc-4798",
+        runner: "pc-escritorio-01",
+        started: new Date(yesterday).toISOString(),
+        host: "returned",
+        job: "integration-suite",
+        queue_s: 5.1,
+        jit_s: 2.4,
+        vm_to_job_s: 7.2,
+        vm_s: 185,
+        cleanup_s: 4.0,
+        vm_overlap_s: { throttled: 3.2, paused: 1.5 },
+      },
+    ],
+    events: [
+      [
+        now - 2 * minute,
+        "[pc-escritorio-01] Limpieza de workspace completada para stitch-pc-4812 (3.5s)",
+      ],
+      [
+        now - 4 * minute,
+        `[pc-escritorio-01] Job asignado: ${primaryRepo.split("/").at(-1)} · test-and-build (Run #4812)`,
+      ],
+      [yesterday + 2 * minute, "[pc-escritorio-01] VM stitch-pc-4798 finalizada por inactividad"],
+    ] as [number, string][],
+    error: false,
+  };
+}
 const server = Bun.serve({
   port: Number(process.env.PREVIEW_PORT || 3181),
   hostname: "127.0.0.1",
@@ -794,7 +994,7 @@ const server = Bun.serve({
           },
         );
       }
-      if (pathname === "/dashboard/codex-review" || pathname === "/dashboard/orchestrator-merge") {
+      if (pathname === feedbackRoute || pathname === "/dashboard/orchestrator-merge") {
         const result = await panel.orchestratorAction(
           pathname === "/dashboard/orchestrator-merge" ? "merge" : "review",
           form,
@@ -905,11 +1105,15 @@ const server = Bun.serve({
         ? Response.json({ result, snapshot: panel.snapshot(csrf) })
         : Response.redirect(origin + "/dashboard?release=" + result, 303);
     }
+    if (pathname === "/dashboard/activity") return Response.json(panel.activitySnapshot());
     if (pathname === "/dashboard/loops") return Response.json(loops.view());
     if (pathname === "/dashboard/release-notes") {
       const q = new URL(req.url).searchParams;
       const notes = panel.releases.notes(q.get("repo") ?? "", q.get("version") ?? "");
       return Response.json(notes, { status: notes ? 200 : 404 });
+    }
+    if (pathname === "/dashboard/merges") {
+      return Response.json(panel.metrics.merges.list(panel.scopes, new URL(req.url).searchParams));
     }
     if (pathname === "/dashboard/batches") {
       return Response.json(panel.listBatches(new URL(req.url).searchParams));
@@ -931,6 +1135,18 @@ const server = Bun.serve({
           ? panel.prDetail(repo, Number(rawNum))
           : null;
       return Response.json(detail, { status: detail ? 200 : 404 });
+    }
+    if (pathname === "/dashboard/ci/data") return Response.json(previewCiReport());
+    if (pathname === "/dashboard/ci") {
+      const nonce = crypto.randomUUID();
+      return new Response(ciPage(previewCiReport(), nonce), {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "same-origin",
+          "Content-Security-Policy": `default-src 'none'; style-src 'nonce-${nonce}'; connect-src 'self'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+        },
+      });
     }
     const data = panel.snapshot(csrf);
     if (pathname === "/dashboard/data") return Response.json(data);

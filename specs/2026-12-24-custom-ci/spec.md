@@ -1,5 +1,9 @@
 # PC fallback for existing PR workflows
 
+Status — Done
+
+Rollout — [Pending next image refresh](tasks.md#rollout)
+
 Fran authorized implementation, merge, deployment and verification across the managed registry including new imports. Keep private billing recovery on the PC and preserve GitHub as the first runner. Use existing PR jobs and required checks. Preserve manual production publication and existing review and API budgets. No arbitrary account scans or execution of a checkout on the host.
 
 1. Discover compatible Ubuntu workflows on develop, preserving names, steps, conditions, dependencies and deployment jobs. Adapt only the PR trigger and runner selection through a verified setup PR. Exclude privileged or ambiguous configurations.
@@ -55,3 +59,21 @@ the failed test step for at least the reported timeout. Require timeout-only Vit
 errors, current commits, a trusted workflow, active policy and a cool PC. Do not
 retry mixed failures, throttling alone, missing evidence or an unrelated run.
 Keep the 80 °C cutoff. Attempt two must pass all gates independently.
+
+## Per-job timings, December 29
+
+Measure JIT, guest lifetime, cleanup and overlapping throttle and pause windows per runner. Resolve Actions queue and steps on demand by exact runner. Preserve credentials, retry evidence, thermal limits and dispatch outcomes, including failures. Missing metadata stays unknown.
+
+## Dashboard logs
+
+Fran requested visible CI logs on the dashboard. Provide time-ordered supervisor and job events, outcomes, step durations and links to full Actions logs. Restrict the hosted report to signed-in sessions and allow only structured timing fields and known event formats. Show stale or missing data explicitly.
+
+A short cool interval can resume the monitored dispatcher and a running guest. Starting any new monitored CI guest requires a full minute of continuous thermal headroom in addition to all existing capacity checks. Check before JIT registration and again before starting the VM. Preserve full stops, limits, running jobs, actual CI results and one-shot retry proof.
+
+## Early end to a thermal inspection
+
+For every managed Loop PR and group, keep ten minutes as a maximum. When the PC verifies the exact failed first attempt and rules out a thermal timeout, resume normal failure handling on the next cycle. Unavailable or incomplete evidence keeps the bounded wait. Never count a negative decision as a passed check, authorize a rerun from it or reuse it for another job, commit pair or project.
+
+## CI runtime follow-up
+
+Reduce time per check without weakening the release or PC verification gates. New PC images should provide the media tools used by managed CI before a job starts.

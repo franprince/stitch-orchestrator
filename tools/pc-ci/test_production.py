@@ -1,9 +1,10 @@
 import ast
+import base64
 import pathlib
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import agent
 import production as p
@@ -94,7 +95,270 @@ class Production(unittest.TestCase):
         with self.assertRaises(ValueError):
             agent.queue(completion=("a"*40, "x;bad", 1))
         with self.assertRaises(ValueError):
-            p.pending(dict(id=1, head_sha="a"*40), Mock(return_value=dict(total_count=2, jobs=[])))
+            p.jobs(dict(id=1, run_attempt=1, head_sha="a"*40), p.ALL,
+                   Mock(return_value=dict(total_count=2, jobs=[])), partial=True)
+
+    def verification_run(self):
+        branch, head = self.check(), "d"*40
+        run = dict(self.runs[0], id=3, run_attempt=1, head_sha=head, head_branch=branch,
+                   status="in_progress", conclusion=None)
+        self.data["/git/commits/" + head] = dict(parents=[dict(sha=self.q["merge"])])
+        self.data["/git/ref/heads/" + branch] = {"object": {"sha": head}}
+        self.data["/contents/" + p.STORE + "?ref=" + head] = dict(content=base64.b64encode(b"workflow"))
+        self.data["/actions/runs?event=push&head_sha=" + head + "&per_page=100"] = dict(
+            total_count=1, workflow_runs=[run])
+        return run, branch, head
+
+    def test_reservation_during_final_identity_check_prevents_production_vm(self):
+        _, branch, head = self.verification_run()
+        vm = Mock()
+        received = []
+
+        def api(repo, path):
+            if path == "/branches/main":
+                received.append(path)
+            return self.data[path]
+
+        with tempfile.TemporaryDirectory() as home, patch.object(p, "inspect_run", return_value=("vm", "stitch-pc-3")):
+            receipt = pathlib.Path(home) / "production" / branch.split("/")[1]
+            receipt.parent.mkdir()
+            receipt.write_text(head)
+
+            def live():
+                if len(received) > 1:
+                    raise OSError("Projects queue unavailable")
+                return self.q
+
+            with self.assertRaisesRegex(OSError, "unavailable"):
+                p.process(self.q, pathlib.Path(home), api, agent.BILLING, live, vm, self.fail)
+            vm.assert_not_called()
+
+    def test_resume_existing_production_receipt_and_retry_lost_completion(self):
+        run, branch, head = self.verification_run()
+
+        def queued(name):
+            return dict(name=name, run_id=3, run_attempt=1, head_sha=head, labels=["stitch-pc-3"],
+                        status="queued", conclusion=None, steps=[], runner_id=0, runner_name="")
+
+        def passed(job, runner):
+            job.update(status="completed", conclusion="success", steps=[dict(conclusion="success")],
+                       runner_id=runner, runner_name="stitch-%016x" % runner)
+
+        rows = [queued(name) for name in sorted(p.JOBS[p.STORE])]
+        passed(rows[0], 1)
+        pending = dict(total_count=4, jobs=rows)
+        self.data["/actions/runs/3/attempts/1/jobs?per_page=100"] = pending
+        vm = Mock()
+        finish = Mock(side_effect=[TimeoutError("lost SSH response"), None])
+
+        def api(repo, path, data=None, method="GET"):
+            self.assertEqual((repo, method, data), (p.REPO, "GET", None))
+            return self.data[path]
+
+        with tempfile.TemporaryDirectory() as home, patch.object(p, "definition", return_value="workflow"):
+            receipt = pathlib.Path(home) / "production" / branch.split("/")[1]
+            receipt.parent.mkdir()
+            receipt.write_text(head)
+
+            def poll(live=True):
+                return p.process(self.q, pathlib.Path(home), api, agent.BILLING,
+                                 lambda: self.q if live else None, vm, finish)
+
+            with self.assertRaises(ValueError):
+                poll(live=False)
+            with patch.dict(rows[1], status="in_progress"):
+                self.assertEqual(poll(), "waiting")
+            vm.assert_not_called()
+            for runner, job in enumerate(rows[1:], 2):
+                self.assertEqual(poll(), "vm")
+                passed(job, runner)
+            self.assertEqual(poll(), "waiting")
+            rows.append(queued(p.SMOKE_JOB))
+            pending["total_count"] = 5
+            self.assertEqual(poll(), "vm")
+            finish.assert_not_called()
+            passed(rows[-1], 5)
+            run.update(status="completed", conclusion="success")
+            with self.assertRaises(TimeoutError):
+                poll()
+            with self.assertRaises(ValueError):
+                poll(live=False)
+            with patch.dict(rows[-1], conclusion="skipped"), self.assertRaises(ValueError):
+                poll()
+            self.assertEqual(poll(), "done")
+            self.assertEqual(finish.call_args_list, [call(self.q, head, 3)] * 2)
+            self.assertEqual(vm.call_args_list, [call(p.REPO, "stitch-pc-3")] * 4)
+            self.assertEqual(receipt.read_text(), head)
+
+    def failed_verification(self):
+        run, branch, head = self.verification_run()
+        self.q["recheckRun"] = run["id"]
+        run.update(status="completed", conclusion="failure")
+        self.data["/actions/runs/3"] = dict(run)
+        first = {}
+        for i, name in enumerate(sorted(p.ALL), 1):
+            job = dict(name=name, run_id=3, run_attempt=1, head_sha=head, labels=["stitch-pc-3"],
+                       status="completed", conclusion="success", runner_id=i, runner_name="stitch-%016x" % i,
+                       steps=[dict(name="Run actions/checkout@pin", status="completed", conclusion="success")])
+            if name == "Verify":
+                job["conclusion"] = "failure"
+                job["steps"].append(dict(name="Run bun run verify", status="completed", conclusion="failure"))
+            elif name == p.SMOKE_JOB:
+                job.update(conclusion="skipped", runner_id=None, runner_name=None, steps=[])
+            first[name] = job
+        self.data["/actions/runs/3/attempts/1/jobs?per_page=100"] = dict(total_count=5, jobs=list(first.values()))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = pathlib.Path(tmp.name)
+        receipt = home / "production" / branch.split("/")[1]
+        receipt.parent.mkdir()
+        receipt.write_text(head)
+        self.recheck = receipt.parent / "recheck-3"
+        self.vm = Mock()
+        self.finish = Mock()
+        self.post = Mock()
+
+        def api(repo, path, data=None, method="GET"):
+            self.assertEqual(repo, p.REPO)
+            if method == "POST":
+                return self.post(path, data)
+            self.assertEqual((method, data), ("GET", None))
+            return self.data[path]
+
+        def poll(live=lambda: self.q):
+            with patch.object(p, "definition", return_value="workflow"):
+                return p.process(self.q, home, api, agent.BILLING, live, self.vm, self.finish)
+
+        return run, first, poll
+
+    def test_full_recheck_once_restarts_after_lost_post_and_requires_five_fresh_jobs(self):
+        run, first, poll = self.failed_verification()
+        self.post.side_effect = TimeoutError("lost POST response")
+        with self.assertRaises(TimeoutError):
+            poll()
+        self.assertEqual(poll(), "waiting")
+        self.post.assert_called_once_with("/actions/runs/3/rerun", None)
+        self.vm.assert_not_called()
+
+        run.update(run_attempt=2, status="in_progress", conclusion=None)
+        rows = [dict(job, run_attempt=2, status="queued", conclusion=None, runner_id=0, runner_name="", steps=[])
+                for name, job in first.items() if name != p.SMOKE_JOB]
+        jobs = dict(total_count=4, jobs=rows)
+        self.data["/actions/runs/3/attempts/2/jobs?per_page=100"] = jobs
+        with patch.dict(rows[0], run_attempt=1), self.assertRaises(ValueError):
+            poll()
+        with self.assertRaises(ValueError):
+            poll(lambda: None)
+        self.vm.assert_not_called()
+        for runner in range(5):
+            if runner == 4:
+                self.assertEqual(poll(), "waiting")
+                rows.append(dict(first[p.SMOKE_JOB], run_attempt=2, status="queued", conclusion=None))
+                jobs["total_count"] = 5
+            self.assertEqual(poll(), "vm")
+            rows[runner].update(status="completed", conclusion="success", steps=[dict(conclusion="success")],
+                                runner_id=runner+10, runner_name="stitch-%016x" % (runner+10))
+        run.update(status="completed", conclusion="success")
+        for changed in (dict(run_attempt=1), dict(conclusion="skipped"), dict(head_sha=self.q["merge"])):
+            with patch.dict(rows[-1], changed), self.assertRaises(ValueError):
+                poll()
+        with patch.dict(run, run_attempt=3), self.assertRaises(ValueError):
+            poll()
+        with patch.dict(run, conclusion="failure"), self.assertRaises(ValueError):
+            poll()
+        with patch.dict(self.q, recheckRun=4), self.assertRaises(ValueError):
+            poll()
+        self.finish.assert_not_called()
+        self.assertEqual(poll(), "done")
+        self.assertEqual(self.vm.call_args_list, [call(p.REPO, "stitch-pc-3")] * 5)
+        self.finish.assert_called_once_with(self.q, run["head_sha"], 3)
+        self.post.assert_called_once()
+
+    def test_verify_failure_allows_only_unfinished_store_jobs_on_the_reserved_recheck(self):
+        run, first, poll = self.failed_verification()
+        self.assertEqual(poll(), "submitted")
+        run.update(run_attempt=2, status="queued", conclusion=None)
+        rows = {name: dict(job, run_attempt=2) for name, job in first.items()}
+        smoke = rows.pop(p.SMOKE_JOB)
+        integration = rows["Integration tests"]
+        queued = dict(status="queued", conclusion=None, runner_id=0, runner_name="", steps=[])
+        data = dict(total_count=4, jobs=list(rows.values()))
+        self.data["/actions/runs/3/attempts/2/jobs?per_page=100"] = data
+
+        with patch.dict(integration, queued):
+            with self.assertRaises(ValueError):
+                poll(lambda: None)
+            for job, change in (
+                (rows["Verify"], dict(run_attempt=1)),
+                (integration, dict(labels=["wrong"])),
+                (rows["Verify"], dict(runner_id=0)),
+                (self.q, dict(recheckRun=None)),
+            ):
+                with self.subTest(change=change), patch.dict(job, change), self.assertRaises(ValueError):
+                    poll()
+            with patch.dict(integration, status="in_progress"):
+                self.assertEqual(poll(), "waiting")
+            data["jobs"].append(smoke)
+            data["total_count"] = 5
+            with patch.dict(smoke, queued), self.assertRaises(ValueError):
+                poll()
+            data["jobs"].pop()
+            data["total_count"] = 4
+            self.vm.assert_not_called()
+            self.assertEqual(poll(), "vm")
+        self.assertEqual(poll(), "waiting")
+        data["jobs"].append(smoke)
+        data["total_count"] = 5
+        self.assertEqual(poll(), "waiting")
+        run.update(status="completed", conclusion="failure")
+        with self.assertRaises(ValueError):
+            poll()
+        self.vm.assert_called_once_with(p.REPO, "stitch-pc-3")
+        self.post.assert_called_once_with("/actions/runs/3/rerun", None)
+        self.finish.assert_not_called()
+
+    def test_recheck_requires_specific_failure_authority_and_last_minute_identity(self):
+        run, first, poll = self.failed_verification()
+        verify = first["Verify"]
+        smoke = first[p.SMOKE_JOB]
+        for entry, changed in (
+            (self.q, dict(recheckRun=None)), (self.q, dict(recheckRun=4)), (self.q, dict(recheckRun="3")),
+            (self.data["/actions/runs/3"], dict(run_attempt=2)),
+            (self.data["/actions/runs/3"], dict(head_sha="f"*40)),
+            (first["Security audit"], dict(conclusion="failure")),
+            (first["Container image"], dict(status="in_progress")),
+            (smoke, dict(runner_id=8)), (smoke, dict(steps=[{}])),
+            (verify, dict(labels=["ubuntu-latest"])), (verify, dict(run_attempt=2)),
+            (verify["steps"][-1], dict(name="Set up job")),
+            (verify["steps"][0], dict(conclusion="failure")),
+            (run, dict(run_attempt=2)), (run, dict(conclusion="cancelled")),
+        ):
+            with self.subTest(changed=changed), patch.dict(entry, changed), self.assertRaises(ValueError):
+                poll()
+        with self.assertRaises(ValueError):
+            poll(lambda: None)
+        self.vm.assert_not_called()
+        self.post.assert_not_called()
+        self.finish.assert_not_called()
+        self.assertEqual(poll(), "submitted")
+        self.post.assert_called_once_with("/actions/runs/3/rerun", None)
+
+    def test_recheck_exclusive_claim_and_foreign_receipt(self):
+        run, first, poll = self.failed_verification()
+
+        def competing_poll():
+            self.assertEqual(poll(), "submitted")
+            return self.q
+
+        self.assertEqual(poll(competing_poll), "waiting")
+        self.post.assert_called_once_with("/actions/runs/3/rerun", None)
+        self.assertEqual(self.recheck.read_text(), run["head_sha"])
+        self.recheck.write_text("e"*40)
+        run.update(run_attempt=2, status="in_progress", conclusion=None)
+        with self.assertRaises(ValueError):
+            poll()
+        self.vm.assert_not_called()
+        self.finish.assert_not_called()
 
     def test_production_module_imports_only_stdlib(self):
         path = pathlib.Path(p.__file__)
@@ -176,11 +440,12 @@ class Production(unittest.TestCase):
 
         pending_job = {"name": "Verify", "run_id": 5, "run_attempt": 1, "head_sha": sha}
         pending_get = Mock(return_value={"total_count": 1, "jobs": [pending_job]})
-        self.assertEqual(p.pending({"id": 5, "head_sha": sha}, pending_get), [pending_job])
-        pending_get.assert_called_once_with("/actions/runs/5/jobs?per_page=100")
+        pending_run = dict(run, run_attempt=1)
+        self.assertEqual(p.jobs(pending_run, p.ALL, pending_get, partial=True), [pending_job])
+        pending_get.assert_called_once_with("/actions/runs/5/attempts/1/jobs?per_page=100")
         for bad_job in (dict(pending_job, name="Unknown"), dict(pending_job, run_attempt=2)):
             with self.subTest(bad_job=bad_job), self.assertRaises(ValueError):
-                p.pending({"id": 5, "head_sha": sha}, Mock(return_value={"total_count": 1, "jobs": [bad_job]}))
+                p.jobs(pending_run, p.ALL, Mock(return_value={"total_count": 1, "jobs": [bad_job]}), partial=True)
 
         base = self.q["merge"]
         head = "d" * 40

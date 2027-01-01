@@ -31,3 +31,29 @@ Local verification passed with 1,332 Bun tests, 85 PC CI tests, Biome and TypeSc
 Thermal retry verification passed with 1,335 Bun tests, 93 PC tests, Biome and
 TypeScript. A read-only replay of the recorded stops and Actions annotations for
 Bookmark Save #167 matched the five-second timeout. The closed PR was not retried.
+
+## Per-job timings
+
+- [x] Verify journal correlation, failure paths and operator report.
+
+Verified 103 dispatcher tests, 1,382 Bun tests, typecheck and Biome. Replayed Bookmark Save run 52559663770 with the existing VM start log and Actions timestamps. The project check ran for 422 seconds, including approximately 140 throttled and 2 paused.
+
+- [x] Check private dashboard logs and local refresh.
+
+Verified 1,383 Bun tests, 104 dispatcher tests, Biome and typecheck. Local timer and live Actions steps verified. Hosted worker and UI deployment and SSH delivery remain pending.
+
+- [x] Test that dispatcher resume and guest admission use distinct cooldowns. Verify admission after recovery and fail closed on gaps or heat.
+
+- [x] Reproduce a failed assertion during a thermal pause and verify automatic group recovery, stale decisions, incomplete evidence and the one permitted retry.
+- [x] Verify dispatcher tests, worker tests, typecheck and formatting before rollout.
+
+Local verification passed with 1,473 Bun tests, 109 dispatcher tests, Biome and typecheck. Covered a direct group and a second project using billing fallback. Live rollout and the next naturally occurring failure are separate checks.
+
+## CI runtime follow-up
+
+- [x] Run strict Biome, typecheck and both test suites. All 1,494 Bun and 110 Python tests passed. Check that a failing parallel command returns a nonzero status.
+- [x] Include FFmpeg in the disposable image and check both media binaries at smoke time. Parse the cloud config and syntax-check both Bash scripts.
+
+## Rollout
+
+- [ ] At the next image refresh, build a separate base and record the image identifier and successful smoke checks for `ffmpeg` and `ffprobe` before switching the runner. Keep the per-job fallback on the existing base until then.

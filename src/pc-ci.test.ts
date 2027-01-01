@@ -1,12 +1,16 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { checks } from "./ci";
 import { retryRun, retryWait } from "./ci-retry";
 import { Dashboard } from "./dashboard";
+import { registeredProject } from "./fixtures/project";
 import { GitHubError } from "./github";
 import { GitHubLogin } from "./oauth";
 import { inspectWorkflow } from "./onboard";
 import { approvedBatch, batchBranch, pcTarget, pcWait, unstarted } from "./pc-ci";
-import { requests } from "./pc-queue";
+import { requests, runnerRouting, snapshot } from "./pc-queue";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { type Batch, Worker } from "./worker";
@@ -15,6 +19,45 @@ const repo = "asaichi-coffee";
 const dest = { full_name: "franprince/asaichi-coffee", private: true };
 const base = "a".repeat(40),
   head = "b".repeat(40);
+test("runner routing requires an active registered project and explicit PC selection", () => {
+  const q = new Queue();
+  const { db } = q;
+  const { controls } = new Worker(q);
+  const name = "bookmark-save";
+  registeredProject(db, name);
+  const active = {
+    billingManaged: ["franprince/" + name],
+    billingRouting: ["franprince/" + name],
+    pcOnly: [],
+  };
+  const inactive = { billingManaged: ["franprince/" + name], billingRouting: [], pcOnly: [] };
+  const scopes = [repo, name];
+  const save = (ci: string) =>
+    controls.changeProject(
+      new URLSearchParams({
+        action: "project",
+        revision: String(controls.read().revision),
+        repo: name,
+        ci,
+      }),
+      scopes,
+      [],
+      () => false,
+    );
+  expect(runnerRouting(db, scopes)).toEqual(active);
+  expect(save("pc")).toBe("project");
+  expect(runnerRouting(db, scopes)).toEqual({ ...active, pcOnly: active.billingRouting });
+  expect(runnerRouting(db, [repo])).toEqual({ ...active, pcOnly: active.billingRouting });
+  controls.change(new URLSearchParams("action=stop&scope=bookmark-save&revision=1"), scopes);
+  expect(runnerRouting(db, scopes)).toEqual(inactive);
+  controls.change(new URLSearchParams("action=start&scope=bookmark-save&revision=2"), scopes);
+  expect(runnerRouting(db, scopes)).toEqual({ ...active, pcOnly: active.billingRouting });
+  expect(save("github")).toBe("project");
+  expect(runnerRouting(db, scopes)).toEqual(inactive);
+  expect(save("auto")).toBe("project");
+  expect(runnerRouting(db, scopes)).toEqual(active);
+});
+
 function make(manual = false) {
   const q = new Queue();
   const b: Batch = {
@@ -186,9 +229,9 @@ test("only the authenticated dashboard may retry the current reviewed head once"
         body: new URLSearchParams({ batch: s.b.id, head: sha, csrf: token }),
       }),
     );
-  expect(panel.snapshot(csrf).currentBatches[0].retryHead).toBeUndefined();
+  expect(panel.snapshot(csrf).projectMap.items[0].retryHead).toBeUndefined();
   await s.worker.step(s.b);
-  expect(panel.snapshot(csrf).currentBatches[0].retryHead).toBe(head);
+  expect(panel.listBatches(new URLSearchParams({ latest: "1" })).items[0].retryHead).toBe(head);
   expect((await submit(origin, csrf, head, "")).status).toBe(403);
   expect((await submit("https://invalid.test", csrf)).status).toBe(403);
   expect((await submit(origin, "bad")).status).toBe(403);
@@ -202,7 +245,9 @@ test("only the authenticated dashboard may retry the current reviewed head once"
   expect((await submit(origin, csrf)).status).toBe(403);
   expect((await submit(origin, body.csrf)).status).toBe(409);
   expect(s.writes).toHaveLength(1);
-  expect(panel.snapshot(body.csrf).currentBatches[0].retryHead).toBeUndefined();
+  expect(
+    panel.listBatches(new URLSearchParams({ latest: "1" })).items[0].retryHead,
+  ).toBeUndefined();
 });
 test("a definite label refusal preserves a reviewed public batch for a later retry", async () => {
   const s = make(true);
@@ -935,4 +980,175 @@ test("retryRun checks reviews after run and PR validations and aborts if changes
   expect(checkedPRs).toEqual([multi.b.items[0].pr]);
   expect(multiReserved).toBe(false);
   expect(multi.writes).toEqual([]);
+});
+
+test("pc-queue snapshot mode matches the combined output of managed and default CLI modes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pc-queue-snap-"));
+  try {
+    const q = new Queue(join(dir, "queue.sqlite"));
+    const s = make();
+    await s.worker.step(s.b);
+    const worker = new Worker(
+      q,
+      () => async () => {
+        throw Error("unexpected");
+      },
+      fetch,
+      {},
+    );
+    worker.save(s.b, "hold", pcWait);
+    const releases = new Releases(q.db);
+    releases.enqueue(repo, "nightly");
+    const rel = releases.list()[0];
+    Object.assign(rel, {
+      merge: "1".repeat(40),
+      main: "2".repeat(40),
+      sha: "3".repeat(40),
+      pr: 353,
+      sourceVersion: "old",
+    });
+    releases.save(rel, "failed", "", {
+      code: "production_workflow_failed",
+      params: { workflow: "checks.yml", conclusion: "failure" },
+    });
+    const env = {
+      ...process.env,
+      DATA_DIR: dir,
+      ENABLED_REPOS: repo,
+      BATCH_REPOS: repo,
+      RELEASE_REPOS: repo,
+    };
+    const run = async (args: string[]) => {
+      const proc = Bun.spawn([process.execPath, "--no-env-file", "src/pc-queue.ts", ...args], {
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const out = await new Response(proc.stdout).text();
+      expect(await proc.exited).toBe(0);
+      return JSON.parse(out);
+    };
+    const [snapCli, managedCli, defaultCli] = await Promise.all([
+      run(["snapshot"]),
+      run(["managed"]),
+      run([]),
+    ]);
+    expect(snapCli).toEqual({ ...managedCli, requests: defaultCli });
+    expect(JSON.parse(JSON.stringify(snapshot(q.db, [repo], [repo], [repo])))).toEqual(snapCli);
+    expect(snapCli.requests).toHaveLength(1);
+    expect(snapCli.production).toMatchObject({ pr: 353, merge: "1".repeat(40) });
+    q.db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pc-queue CLI preserves read-only snapshot parity alongside decline-thermal validations", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pc-queue-thermal-"));
+  try {
+    const q = new Queue(join(dir, "queue.sqlite"));
+    new Worker(
+      q,
+      () => async () => {
+        throw Error("unexpected");
+      },
+      fetch,
+      {},
+    );
+    new Releases(q.db);
+    const now = Date.now();
+    q.db.run(
+      "CREATE TABLE IF NOT EXISTS loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER,PRIMARY KEY(repo,pr))",
+    );
+    q.db.run("INSERT INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
+      repo,
+      12,
+      "stitch/thermal-test",
+      head,
+      base,
+      JSON.stringify({
+        run: 42,
+        attempt: 1,
+        checkIds: [65],
+        thermal: { run: 43, job: 65, until: now + 300000 },
+      }),
+      now,
+    ]);
+    const env = {
+      ...process.env,
+      DATA_DIR: dir,
+      ENABLED_REPOS: repo,
+      BATCH_REPOS: repo,
+      RELEASE_REPOS: repo,
+    };
+    const run = async (args: string[]) => {
+      const proc = Bun.spawn([process.execPath, "--no-env-file", "src/pc-queue.ts", ...args], {
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { code, stdout, stderr };
+    };
+
+    const [snapBefore, managedBefore, defaultBefore] = await Promise.all([
+      run(["snapshot"]),
+      run(["managed"]),
+      run([]),
+    ]);
+    expect(snapBefore.code).toBe(0);
+    expect(managedBefore.code).toBe(0);
+    expect(defaultBefore.code).toBe(0);
+    const snapJson = JSON.parse(snapBefore.stdout);
+    expect(snapJson).toEqual({
+      ...JSON.parse(managedBefore.stdout),
+      requests: JSON.parse(defaultBefore.stdout),
+    });
+    expect(snapJson.requests).toHaveLength(1);
+    const id = snapJson.requests[0].thermalId as string;
+    expect(id).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      q.db
+        .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_thermal_declines'")
+        .get(),
+    ).toBeNull();
+
+    const invalid = await run(["decline-thermal", "not-a-valid-id"]);
+    expect(invalid.code).not.toBe(0);
+    expect(invalid.stderr).toContain("Invalid thermal inspection");
+
+    const unknown = await run(["decline-thermal", "0".repeat(64)]);
+    expect(unknown.code).not.toBe(0);
+    expect(unknown.stderr).toContain("Expired thermal inspection");
+
+    const declined = await run(["decline-thermal", id]);
+    expect(declined.code).toBe(0);
+    expect(declined.stdout).toBe("");
+
+    const duplicate = await run(["decline-thermal", id]);
+    expect(duplicate.code).not.toBe(0);
+    expect(duplicate.stderr).toContain("Expired thermal inspection");
+
+    const [snapAfter, managedAfter, defaultAfter] = await Promise.all([
+      run(["snapshot"]),
+      run(["managed"]),
+      run([]),
+    ]);
+    expect(snapAfter.code).toBe(0);
+    expect(managedAfter.code).toBe(0);
+    expect(defaultAfter.code).toBe(0);
+    const snapAfterJson = JSON.parse(snapAfter.stdout);
+    expect(snapAfterJson).toEqual({
+      ...JSON.parse(managedAfter.stdout),
+      requests: JSON.parse(defaultAfter.stdout),
+    });
+    expect(snapAfterJson.requests).toEqual([]);
+    q.db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

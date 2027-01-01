@@ -7,7 +7,7 @@ import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
-import { blockedReview } from "./review-report";
+import { blockedReview } from "./review/review-report";
 import type { Batch } from "./worker";
 
 const repo = "spoty-stats";
@@ -419,7 +419,9 @@ test("no Astra fallback on missing server key, ambiguous call, uncertainty or ch
 test("observation survives restarts, new commits and automatic planning until manual resume", async () => {
   const s = setup();
   expect((await s.send("observe")).status).toBe(200);
-  expect(s.data().currentBatches[0].state).toBe("observing");
+  expect(s.panel.listBatches(new URLSearchParams({ latest: "1" })).items[0].state).toBe(
+    "observing",
+  );
   const oldPlan = { repo, items: [s.parent.items[1]], base_sha: base, isolatedFrom: batch };
   await expect(s.boot().launch(oldPlan)).rejects.toThrow("Recovery already claimed");
   s.pull.head.sha = "d".repeat(40);

@@ -141,7 +141,7 @@ test("Metrics.stop drains in-flight refresh and prevents further poll scheduling
     return fetchGate.promise;
   }) as unknown as typeof fetch;
 
-  const polling = metrics.poll(["nihongo-renshuu"], () => false, request, 10);
+  const polling = metrics.poll(["nihongo-renshuu"], () => false, request, "loop");
   const stopping = metrics.stop();
   fetchGate.resolve(
     Response.json({
@@ -155,10 +155,33 @@ test("Metrics.stop drains in-flight refresh and prevents further poll scheduling
     }),
   );
   await Promise.all([stopping, polling]);
-  await metrics.poll(["nihongo-renshuu"], () => false, request, 10);
+  await metrics.poll(["nihongo-renshuu"], () => false, request, "loop");
 
   await metrics.refresh(["nihongo-renshuu"], () => false, request);
   expect(fetches).toBe(1);
+});
+
+test("startup work waits while the service is suspended and runs once after release", async () => {
+  const lifecycle = new ServiceLifecycle();
+  let held = true;
+  let runs = 0;
+  lifecycle.suspended = () => held;
+  const load = lifecycle.once(async () => {
+    runs++;
+  });
+  load();
+  expect(runs).toBe(0);
+  held = false;
+  load();
+  load();
+  expect(runs).toBe(1);
+  expect(lifecycle.busy).toBeTrue();
+  expect(await lifecycle.shutdown()).toBeTrue();
+  const late = lifecycle.once(async () => {
+    runs++;
+  });
+  late();
+  expect(runs).toBe(1);
 });
 
 test("shutdown waits for a review registered by an already running task", async () => {

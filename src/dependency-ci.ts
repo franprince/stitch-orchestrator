@@ -1,22 +1,23 @@
 import {
   attemptJobsPath,
-  checks,
-  inferredCI,
+  ciRequirements,
   matchesRunPR,
   prRunsPath,
   runJobsPath,
   unrelatedWorkflow,
-  workflows,
 } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
-import { managedJobs, managedWorkflow, trustedCI } from "./managed-ci";
+import type { HostedJob } from "./loop-checks";
+import { managedJobs, managedWorkflow, trustedWorkflow } from "./managed-ci";
 import { nativeRequest, nativeResult, pushOnly } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
-import { builtins, fullName } from "./queue";
+import { projectProfile } from "./project-profiles";
+import { fullName } from "./queue";
+import { integrationPrefix } from "./review/contract";
 
 export type FailedJob = {
   workflow: string;
@@ -31,10 +32,25 @@ type Gate =
   | {
       state: "passed" | "waiting" | "blocked";
       pc?: PCRequest;
+      pendingJobVerified?: boolean;
       replacement?: { run: number; job: number };
+      hosted?: HostedJob;
     }
   | { state: "failed"; failures: FailedJob[]; thermal?: PCRequest["thermal"] };
 const blocked: Gate = { state: "blocked" };
+
+// A setup failure still blocks CI, but it isn't a failed project assertion.
+export function installationFailure(gate: Gate) {
+  if (gate.state !== "failed" || gate.failures.length !== 1) return false;
+  const [failure] = gate.failures;
+  return (
+    failure.workflow === managedWorkflow &&
+    failure.name === managedJobs[0] &&
+    failure.steps.length === 1 &&
+    failure.steps[0].name === "Install media test dependencies"
+  );
+}
+
 // Only the latest run per workflow counts. A successful rollup can be
 // entirely skipped. Require an actual execution pinned to this PR and base.
 export async function dependencyCI(
@@ -42,13 +58,22 @@ export async function dependencyCI(
   x: Dependency,
   previous?: PCRequest,
   floor: RetryCursor[] = [],
+  policy:
+    | { workflow: string; jobs: readonly string[]; inferred?: boolean }
+    | undefined = ciRequirements(x.repo),
+  matchRequired?: (
+    workflow: string,
+    run: number,
+    job: { id: number; name: string; conclusion: string },
+  ) => boolean,
 ): Promise<Gate> {
   const { repo, pr, head, base, branch } = x;
   const required = new Map<string, readonly string[]>();
   if (repo === ownRepo) {
     for (const [path, name] of orchestratorJobs) required.set(".github/workflows/" + path, [name]);
-  } else if (workflows[repo]) required.set(".github/workflows/" + workflows[repo], checks[repo]);
+  } else if (policy) required.set(".github/workflows/" + policy.workflow, policy.jobs);
   let replacement: { run: number; job: number } | undefined;
+  let hosted: HostedJob | undefined;
   const failures: FailedJob[] = [];
   let thermal: PCRequest["thermal"];
   const runs = await api(prRunsPath(head));
@@ -72,10 +97,12 @@ export async function dependencyCI(
       return blocked;
     latest.set(r.path, Math.max(r.id, latest.get(r.path) ?? 0));
   }
-  const managed = !Object.hasOwn(builtins, repo) && repo !== ownRepo && latest.has(managedWorkflow);
-  if (managed && !(await trustedCI(api, base, head))) return blocked;
-  if (inferredCI.has(repo) && !latest.has(".github/workflows/ci.yml")) required.clear();
-  const custom = !managed && repo !== "asaichi-coffee";
+  const managed =
+    projectProfile(repo).fallback === "discover" && repo !== ownRepo && latest.has(managedWorkflow);
+  const workflow = managed ? await trustedWorkflow(api, base, head) : undefined;
+  if (managed && !workflow) return blocked;
+  if (policy?.inferred && !latest.has(".github/workflows/ci.yml")) required.clear();
+  const custom = !managed && !projectProfile(repo).releaseRunner;
   for (const path of required.keys()) if (!latest.has(path)) return blocked;
   for (const cursor of floor) {
     const id = latest.get(cursor.workflow) ?? 0;
@@ -144,7 +171,7 @@ export async function dependencyCI(
       return blocked;
     const shared = managed && r.path === managedWorkflow;
     const store =
-      (shared || repo === "asaichi-coffee") &&
+      (shared || projectProfile(repo).releaseRunner) &&
       required.has(r.path) &&
       r.head_repository.private === true;
     const retry =
@@ -156,13 +183,14 @@ export async function dependencyCI(
     const direct =
       shared &&
       store &&
-      repo === "bookmark-save" &&
+      workflow?.direct &&
       branch.startsWith("stitch/") &&
       (r.run_attempt === 1 || retry) &&
       r.pull_requests?.length === 1 &&
       (r.actor?.login === GITHUB_OWNER ||
         (r.actor?.login === "google-labs-stitch[bot]" && r.actor.id === 315546542));
-    if (direct && !retry && r.status === "queued") {
+    // GitHub can report a pending workflow with a queued, unassigned job.
+    if (direct && !retry && (r.status === "queued" || r.status === "pending")) {
       const pending = await api(runJobsPath(r.id));
       const job = pending?.jobs?.[0];
       if (
@@ -182,6 +210,7 @@ export async function dependencyCI(
       ) {
         return {
           state: "waiting",
+          ...(r.status === "pending" && { pendingJobVerified: true }),
           pc: { run: r.id, attempt: 1, checkIds: [job.id], direct: true },
         };
       }
@@ -215,7 +244,17 @@ export async function dependencyCI(
       return blocked;
     const names: string[] = [];
     let failed = false;
-    if (custom && !(await nativeResult(api, x, r, result.jobs, previous))) return blocked;
+    const pinnedSelection =
+      !!matchRequired &&
+      projectProfile(repo).fallback === "pinned" &&
+      branch.startsWith(integrationPrefix) &&
+      required.has(r.path);
+    const pinnedRetry = pinnedSelection && !!previous && !previous.custom;
+    if (
+      (custom || pinnedRetry) &&
+      !(await nativeResult(api, x, r, result.jobs, previous, pinnedRetry))
+    )
+      return blocked;
     for (const j of result.jobs) {
       if (
         repo === ownRepo &&
@@ -253,6 +292,19 @@ export async function dependencyCI(
         !["success", "failure"].includes(j.conclusion)
       )
         return blocked;
+      if (
+        pinnedSelection &&
+        (j.labels?.length !== 1 ||
+          (!["ubuntu-24.04", "ubuntu-latest"].includes(j.labels[0]) &&
+            !(pinnedRetry && j.labels[0] === "stitch-pc-" + r.id)))
+      )
+        return blocked;
+      if (
+        matchRequired &&
+        required.get(r.path)?.includes(j.name) &&
+        !matchRequired(r.path, r.id, j)
+      )
+        return blocked;
       if (shared) {
         if (
           result.jobs.length !== 1 ||
@@ -288,6 +340,15 @@ export async function dependencyCI(
         )
           replacement = { run: r.id, job: j.id };
         if (!directJob && !pc && j.labels[0] !== "ubuntu-24.04") return blocked;
+        if (
+          store &&
+          j.labels[0] === "ubuntu-24.04" &&
+          r.run_attempt === 1 &&
+          Number.isSafeInteger(j.id) &&
+          j.id > 0 &&
+          j.conclusion === "success"
+        )
+          hosted = { run: r.id, attempt: r.run_attempt, job: j.id };
         // The worker only asks for inspection. The local dispatcher must
         // separately prove the stop, annotations and exact guest identity.
         const ended = Date.parse(j.completed_at);
@@ -371,5 +432,5 @@ export async function dependencyCI(
       return { state: "failed", failures, thermal };
     return { state: "failed", failures: failures.sort((a, b) => a.id - b.id) };
   }
-  return { state: "passed", ...(replacement && { replacement }) };
+  return { state: "passed", ...(replacement && { replacement }), ...(hosted && { hosted }) };
 }

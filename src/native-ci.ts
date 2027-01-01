@@ -12,10 +12,33 @@ const selectors = new Set([
   "65877035f41515e8714eaf03fffa1e42882a63c7e912d1e107df5a4655a2e4c6",
   "71e3224325087a57473236e597b264fbd7c2fb254ab9ddefcf441d5fa8cdde9c",
 ]);
+// Workflows without integration or bootstrap branches accept only source PRs.
+const sourceSelectors = new Set([
+  "59b2d5b75f6cb23ab9a01d239505fa4a08758269d79c799fd84a4428b8fbf904",
+  "14d39d4127dd07ba8b9c26b2de45e05bf4ea8857adaa761dae89ecab3c07e89f",
+]);
+// The pinned integration selector predates native.py. Only recognize it
+// when reading a replacement job for a previously refused integration.
+// It never authorizes routing a new request to the PC.
+const integrationSelectors = new Set([
+  "a96849e6da7e7e36dc9aca5dc6b91b2bd262afdd357bbaa2ce517efe074f7507",
+  "5d39409c11626b14a94308b402ff9ddc127d84f13d79ea132d303322e05bfeb4",
+  // checks.yml also routes release builds on main.
+  "27898d1a7b40a26180590ad5a1604193822b03a8d542bb4a90041d3a7b97a1db",
+]);
+function supportsBranch(runner: unknown, branch: string, pinnedRetry: boolean) {
+  if (typeof runner !== "string") return false;
+  const hash = createHash("sha256").update(runner).digest("hex");
+  return (
+    (pinnedRetry && integrationSelectors.has(hash)) ||
+    selectors.has(hash) ||
+    (sourceSelectors.has(hash) && /^(stitch|dependabot)\//.test(branch))
+  );
+}
 const path = /^\.github\/workflows\/[\w.-]+\.ya?ml$/;
 const pending = new Set(["pending", "queued", "waiting", "in_progress", "requested"]);
 
-async function definition(api: API, x: Dependency, workflow: string) {
+async function definition(api: API, x: Dependency, workflow: string, pinnedRetry = false) {
   if (!path.test(workflow)) return;
   const prefix = "contents/" + workflow + "?ref=";
   const source = await api(prefix + x.base);
@@ -67,11 +90,7 @@ async function definition(api: API, x: Dependency, workflow: string) {
     // The host independently reconstructs the exact selector and matrix. Never
     // evaluate Actions expressions in the worker or trust a matching job name.
     const runner = job["runs-on"];
-    if (
-      typeof runner !== "string" ||
-      !selectors.has(createHash("sha256").update(runner).digest("hex"))
-    )
-      routed = false;
+    if (!supportsBranch(runner, x.branch, pinnedRetry)) routed = false;
     if (job.needs && !job.strategy?.matrix) dependent.add(name);
     if (!job.strategy?.matrix && !name.includes("$")) names.push(name);
   }
@@ -200,6 +219,7 @@ export async function nativeResult(
   run: any,
   jobs: any[],
   prior?: PCRequest,
+  pinnedRetry = false,
 ) {
   const label = "stitch-pc-" + run.id;
   const saved = prior?.custom?.find((f) => f.workflow === run.path);
@@ -208,10 +228,11 @@ export async function nativeResult(
     run.run_attempt !== 1 ||
     run.actor?.login !== GITHUB_OWNER ||
     run.head_repository?.private !== true ||
-    (saved && saved.run >= run.id)
+    (saved && saved.run >= run.id) ||
+    (pinnedRetry && (!prior || prior.custom || prior.run >= run.id))
   )
     return false;
-  const spec = await definition(api, x, run.path);
+  const spec = await definition(api, x, run.path, pinnedRetry);
   if (!spec?.routed) return false;
   const actual = jobs.filter((j) => !(j.conclusion === "skipped" && spec.ignored.has(j.name)));
   const names = new Set(actual.map((j) => j.name));
@@ -219,7 +240,7 @@ export async function nativeResult(
     return false;
   if (saved && (names.size !== saved.jobs.length || saved.jobs.some((n) => !names.has(n))))
     return false;
-  if (!saved && run.conclusion === "success") return false;
+  if (!saved && !pinnedRetry && run.conclusion === "success") return false;
   return actual.every(
     (j) =>
       j.labels?.length === 1 &&

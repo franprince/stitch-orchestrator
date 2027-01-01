@@ -83,7 +83,10 @@ export async function onlyBrowserGlobals(api: API, base: string, head: string) {
       throw Error("Invalid config");
     const config = JSON.parse(Buffer.from(file.content, "base64").toString("utf8"));
     for (const override of config.overrides) {
-      if (override.includes?.length !== 1 || !/^src\/ui\/[\w-]+\.js$/.test(override.includes[0]))
+      if (
+        override.includes?.length !== 1 ||
+        !/^src\/(?:review\/)?ui\/[\w-]+\.js$/.test(override.includes[0])
+      )
         continue;
       const names = override.javascript?.globals;
       if (

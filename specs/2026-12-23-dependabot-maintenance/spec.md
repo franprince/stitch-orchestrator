@@ -1,5 +1,7 @@
 # Dependabot maintenance
 
+Status — Done
+
 Fran authorized automatic review, correction, closure and CI-gated integration in registered projects, including future imports. Only verified same-repository Dependabot updates to develop are in scope. Keep publication, deployment, ordinary human PRs and unregistered projects separate.
 
 ## Acceptance
@@ -26,4 +28,4 @@ Retry verified transient CI failures automatically with bounded backoff. When Co
 
 ## Operator status and batch holds
 
-Surface active Dependabot updates across enabled repositories, `stitch-orchestrator`, and Loops imports alongside the last ten recent outcomes in **Estado del servicio** under **Mantenimiento de Dependabot**. When a batch-enabled repository has an active update deferring new batches (**Difiere lotes**), show the clickable **Dependabot activo** indicator in **Mapa de lotes** so operators can open **Estado del servicio** with **Mantenimiento de Dependabot** expanded. Expire the batch-hold flag and **Dependabot activo** indicator automatically after three minutes without updates on the active record. Removing an imported app from Loops hides it from the dashboard view while preserving its `dependency_prs` history.
+Read project membership from the [shared import registry](../2026-12-22-loops-to-great/spec.md#one-import-registry). Reserve the same [project turn](../2026-12-25-batch-planner/spec.md#one-pr-or-batch-at-a-time) as other work. A live Loop selection defers new Dependabot reviews, including pickup of a previous PC offer. After 15 minutes of confirmed Loop inactivity this restriction lifts unless a batch is integrating. When Loop resumes, collect any dispatched result without starting another review or acting on the result until the project is available. Surface active Dependabot updates across all imports alongside all current `blocked` and `unresolved` updates (with closed-vocabulary failure reasons formatted in Spanish) and the last ten other recent outcomes in **Estado del servicio** under **Mantenimiento de Dependabot**. Auto-expand **Mantenimiento de Dependabot** whenever active, blocked, or unresolved updates exist. When a project has an active update deferring new batches (**Difiere lotes**) or blocked/unresolved PRs, show the clickable **Dependabot activo** / alert indicator across **Mapa de lotes**, **Sin lote**, and `#prs` so operators can open **Estado del servicio** with **Mantenimiento de Dependabot** expanded. Expire the batch-hold flag and **Dependabot activo** indicator automatically after three minutes without updates on the active record. Removing an imported app from Loops hides it from the dashboard view while preserving its `dependency_prs` history.

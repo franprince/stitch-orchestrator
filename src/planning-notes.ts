@@ -1,10 +1,12 @@
 import type { Repo } from "./queue";
-import type { ReviewRequest } from "./review-requests";
+import type { ReviewRequest } from "./review/review-requests";
 
 export interface PlanNote {
   status: "blocked" | "eligible";
   reason: string;
   until?: number;
+  waitingForLoop?: true;
+  yieldedRetry?: string;
 }
 
 type StoredPlanNote = PlanNote & { at: number };
@@ -64,7 +66,13 @@ export class PlanningNotes {
     const note = notes?.get(key) ?? notes?.get("*");
     if (!note || Date.now() - note.at > 5 * 60_000 || (note.until && Date.now() >= note.until))
       return;
-    return { status: note.status, reason: note.reason, until: note.until };
+    return {
+      status: note.status,
+      reason: note.reason,
+      until: note.until,
+      ...(note.waitingForLoop && { waitingForLoop: true }),
+      ...(note.yieldedRetry && { yieldedRetry: note.yieldedRetry }),
+    };
   }
 
   hasAny(repo: Repo) {

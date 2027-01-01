@@ -47,7 +47,7 @@ function turnExplanation(turns) {
   }
   const reasons = [];
   for (const [status, wait] of [
-    ["active", "que termine otro lote"],
+    ["active", "que termine otra integración"],
     ["pc", "el CI en la PC"],
     ["loop", "la revisión de Loop"],
     ["full", "un turno libre"],
@@ -78,7 +78,8 @@ function turnExplanation(turns) {
 function projectTurn({ repo, status, eligible, reason, batchId }) {
   const batch =
     data.turnBatches?.[batchId] ||
-    (data.currentBatches || []).find((b) => b.id === batchId) ||
+    (data.projectMap?.items || []).find((b) => b.id === batchId) ||
+    (data.batchResults?.items || []).find((b) => b.id === batchId) ||
     (data.batches || []).find((b) => b.id === batchId) ||
     byBatch.get(batchId);
   const heading = div("turn-project flex", span(repo, icon(repo)), el("strong", "", repo));
@@ -99,7 +100,7 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
   }
   const entry = div("project-turn", heading);
   if (batch) {
-    const id = "Lote " + batch.id.slice(0, 7);
+    const id = batch.items.map((i) => "#" + i.pr).join(", ");
     const label = status === "pc" ? "Sin ocupar turno" : batchStage(batch)[0];
     const open = button(
       "turn-batch flex",
@@ -114,12 +115,14 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
     entry.append(open);
     if (!reason) {
       const n = batch.items.length;
-      entry.append(span("", n + plural(n, " PR", " PRs") + " en el lote · ", time(batch.started)));
+      entry.append(
+        span("", n + plural(n, " PR", " PRs") + " en integración · ", time(batch.started)),
+      );
     }
   } else if (status === "idle") {
     entry.append(span("", "Sin PRs elegibles"));
   } else if (status === "planning") {
-    entry.append(span("turn-reason", "El worker está evaluando el próximo lote."));
+    entry.append(span("turn-reason", "El worker está evaluando los próximos PRs."));
   } else if (status === "pending") {
     entry.append(
       span("turn-reason", "Sin motivo de espera registrado."),
@@ -147,15 +150,17 @@ function hasTurnWaits(turns) {
 }
 
 function waitSummaryText(turns) {
-  if (!hasTurnWaits(turns)) return "";
+  if (!hasTurnWaits(turns) && !data.quota?.reservedRepos?.length) return "";
   const explanation = turnExplanation(turns);
   const parts = [explanation];
   if (data.quota) {
     const { parallelBatches = 0, activeRepos = [] } = data.quota;
-    const free = parallelBatches - activeRepos.length;
+    const reserved = data.quota.reservedRepos?.length ?? 0;
+    if (reserved) parts.push(reserved + plural(reserved, " turno reservado", " turnos reservados"));
+    const free = parallelBatches - (data.quota.usedTurns ?? activeRepos.length) - reserved;
     parts.push(
       free < 0
-        ? "Se espera que terminen los lotes en curso"
+        ? "Se espera que terminen las integraciones en curso"
         : free
           ? free + plural(free, " turno libre", " turnos libres")
           : "Sin turnos libres",
@@ -179,35 +184,25 @@ function renderWaitSummary(groups) {
 // Capacity belongs to the whole worker, independent of map filters and pagination.
 function renderTurns() {
   const { parallelBatches = 0, activeRepos = [] } = data.quota ?? {};
-  const used = activeRepos.length;
-  const free = parallelBatches - used;
+  const used = data.quota?.usedTurns ?? activeRepos.length;
+  const free = parallelBatches - used - (data.quota?.reservedRepos?.length ?? 0);
   const pc = data.turns.filter((turn) => turn.status === "pc").length;
   $("turn-meter").replaceChildren(
     ...Array.from({ length: parallelBatches }, (_, i) => span(i < used ? "occupied" : "")),
   );
-  $("turn-count").textContent = "Global · " + used + "/" + parallelBatches + " lotes activos";
+  $("turn-count").textContent = "Global · " + used + "/" + parallelBatches + " turnos en uso";
   $("turn-free").textContent =
     (free < 0
-      ? "Se espera que terminen los lotes en curso"
+      ? "Se espera que terminen las integraciones en curso"
       : (free ? free + plural(free, " turno libre", " turnos libres") : "Sin turnos libres") +
-        " · 1 por proyecto") + (pc ? " · " + pc + " en CI de respaldo" : "");
+        " · 1 integración por proyecto") + (pc ? " · " + pc + " en CI de respaldo" : "");
   $("turn-explanation").textContent = turnExplanation(data.turns);
   $("turns").replaceChildren(...data.turns.map(projectTurn));
 }
 
 function processingOptions(source, groups, visible) {
   const options = $("processing-options");
-  const { activeRepos = [], parallelBatches = 0 } = data.quota ?? {};
-  $("processing-title").textContent = loose ? "PRs sin lote" : "PRs sin integrar";
-  $("processing-capacity").hidden = !data.quota || (groups && !!data.turns?.length);
-  const pc = data.turns?.filter((turn) => turn.status === "pc").length;
-  $("processing-capacity").textContent =
-    "Global · " +
-    activeRepos.length +
-    "/" +
-    parallelBatches +
-    " lotes activos · 1 por proyecto" +
-    (pc ? " · " + pc + " en CI de respaldo" : "");
+  $("processing-title").textContent = processingStates[processingFilter]?.[1] ?? "Procesamiento";
   const counts = new Map();
   let total = 0;
   if (Array.isArray(source)) {
@@ -227,7 +222,11 @@ function processingOptions(source, groups, visible) {
       const [, label, color] = processingStates[status] || ["", "Todos", "all"];
       const option = el("button", color, ...(status ? [span("dot")] : []), label, el("strong"));
       option.dataset.status = status;
-      option.onclick = () => setProcessing(status);
+      option.onclick = () => {
+        $("processing").open = false;
+        $("processing-trigger").focus();
+        setProcessing(status);
+      };
       options.append(option);
     }
   }

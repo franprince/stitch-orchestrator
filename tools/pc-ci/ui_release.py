@@ -1,4 +1,4 @@
-"""Read-only release checks for the independent dashboard timer. Never checkout PR code."""
+"""Read-only release checks for the installed timers. Never check out PR code."""
 import json
 import re
 import subprocess
@@ -22,6 +22,11 @@ VISUAL = {"src/page.ts"} | {"src/ui/" + name for name in (
 EXTRA = {"README.md", "src/dashboard.test.ts", "src/dashboard-ui.test.ts"}
 BUILD = {"Dockerfile.ui", ".dockerignore", "deploy/dokploy-ui.yml", RELEASE,
          "src/dashboard-http.ts", "src/dashboard-ui.ts", "src/page.ts"}
+UI_DIRECTORIES = {"src/ui", "src/review/ui"}
+
+
+def ui_input(path):
+    return path in BUILD or any(path.startswith(folder + "/") for folder in UI_DIRECTORIES)
 
 
 def require(ok, message):
@@ -81,7 +86,7 @@ class History:
 
     def latest_ui(self, tip):
         # A later backend-only merge must neither suppress nor replace a pending UI release.
-        paths = sorted(BUILD | {"src/ui"})
+        paths = sorted(BUILD | UI_DIRECTORIES)
         sha = self.git("log", "--first-parent", "-1", "--format=%H", tip, "--", *paths).strip()
         require(SHA.fullmatch(sha), "Missing UI history")
         require(not self.git("diff", "--name-only", sha, tip, "--", *paths), "UI inputs changed")
@@ -91,7 +96,7 @@ class History:
         parents = self.git("show", "-s", "--format=%P", sha).split()
         paths = set(self.git("diff", "--no-renames", "--name-only", "-z", sha + "^1", sha)
                     .rstrip("\0").split("\0"))
-        if pending and not (paths & BUILD or any(p.startswith("src/ui/") for p in paths)):
+        if pending and not any(map(ui_input, paths)):
             return True
 
         def globals_only():
@@ -111,11 +116,17 @@ class PendingChecks(ValueError):
     """A matching push run has not reached a terminal state."""
 
 
+class Cancelled(ValueError):
+    """A push run ended without a verdict, as when a newer push displaces a pending run."""
+
+
 def verified_run(sha):
     data = api(f"/actions/runs?head_sha={sha}&event=push&branch=develop&per_page=100")
     rows = data["workflow_runs"]
     require(len(rows) == data["total_count"], "Incomplete push history")
     found = {}
+    pending = []
+    cancelled = []
     for row in rows:
         path = row["path"]
         if path not in JOBS:
@@ -123,24 +134,39 @@ def verified_run(sha):
         require(path not in found and row["head_sha"] == sha and row["event"] == "push"
                 and row["head_branch"] == "develop" and row["head_repository"]["full_name"] == REPO,
                 "Unexpected push run")
-        if row["status"] in ("queued", "in_progress", "waiting", "pending", "requested"):
-            raise PendingChecks(path)
-        require(row["status"] == "completed" and row["conclusion"] == "success",
-                "Unsuccessful push checks")
         key = row["id"], row["run_attempt"]
+        found[path] = key
+        if row["status"] in ("queued", "in_progress", "waiting", "pending", "requested"):
+            pending.append(path)
+            continue
+        require(row["status"] == "completed" and row["conclusion"] in ("success", "cancelled"),
+                "Unsuccessful push checks")
+        interrupted = row["conclusion"] == "cancelled"
         result = api("/actions/runs/%d/attempts/%d/jobs?per_page=100" % key)
         jobs = result["jobs"]
+        if interrupted:
+            cancelled.append(path)
+            # A displaced pending run never received a runner. Once jobs
+            # exist, check the complete attempt, including partial failures.
+            if not jobs and result["total_count"] == 0:
+                continue
         require(len(jobs) == result["total_count"] == len(JOBS[path])
                 and {j["name"] for j in jobs} == JOBS[path]
-                and all(j["conclusion"] == "success" and j["head_sha"] == sha and j["steps"]
-                        and (j["run_id"], j["run_attempt"]) == key for j in jobs),
+                and all(j["head_sha"] == sha and (j["run_id"], j["run_attempt"]) == key
+                        and ((j["conclusion"] == "success" and j["steps"])
+                             or (interrupted and j["conclusion"] == "cancelled")) for j in jobs),
                 "Missing or unsuccessful push job")
-        found[path] = key
+    # A cancellation only allows an equivalent later build once all other
+    # evidence is accounted for, regardless of GitHub's result ordering.
     require(found.keys() == JOBS.keys(), "Waiting for CI and Container release")
+    if pending:
+        raise PendingChecks(", ".join(sorted(pending)))
+    if cancelled:
+        raise Cancelled("Cancelled push checks " + ", ".join(sorted(cancelled)) + " " + sha)
     return found[RELEASE]
 
 
-def checksum(text, sha, key):
+def checksum(text, sha, key, *, worker=False):
     fields = {}
     for line in text.splitlines():
         name, eq, value = line.partition("=")
@@ -153,15 +179,22 @@ def checksum(text, sha, key):
             and ref != fields["immutable_ref"] and fields["ui_tag"] == IMAGE + ":ui-" + sha
             and fields["commit"] == sha and (fields["run_id"], fields["run_attempt"]) == tuple(map(str, key)),
             "Unexpected UI checksum")
+    if worker:
+        ref = fields["immutable_ref"]
+        worker_digest = fields["digest"]
+        require(DIGEST.fullmatch(worker_digest) and ref == IMAGE + "@" + worker_digest
+                and fields["image"] == IMAGE and fields["tags"] == IMAGE + ":develop," + IMAGE + ":" + sha,
+                "Unexpected worker checksum")
+        return worker_digest
     return digest
 
 
-def release(sha):
+def release(sha, *, worker=False):
     key = verified_run(sha)
     artifact = "container-checksums-%d-%d" % key
     with tempfile.TemporaryDirectory() as folder:
         run("gh", "run", "download", str(key[0]), "--repo", REPO, "-n", artifact, "-D", folder)
-        digest = checksum((Path(folder) / (artifact + ".txt")).read_text(), sha, key)
+        digest = checksum((Path(folder) / (artifact + ".txt")).read_text(), sha, key, worker=worker)
     run("gh", "attestation", "verify", "oci://" + IMAGE + "@" + digest, "--repo", REPO,
         "--signer-workflow", REPO + "/" + RELEASE, "--source-ref", "refs/heads/develop",
         "--source-digest", sha, "--format", "json")

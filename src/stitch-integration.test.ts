@@ -14,11 +14,11 @@ import {
 import { LoopApps } from "./loop-apps";
 import { LoopDecisions } from "./loop-automation";
 import { type CycleConfig, LoopCycle } from "./loop-cycle";
-import { fingerprint, LoopEffects } from "./loop-effects";
 import { LoopRegressions } from "./loop-regression";
 import { LoopReview } from "./loop-review";
 import { Loops } from "./loops";
 import { notifyPolicy, syncPolicies } from "./policy";
+import { fingerprint, LoopEffects } from "./review/receipts";
 import { recordStitchBackoff, stitchBackoffUntil } from "./stitch";
 
 function makeLoopsDb() {
@@ -60,7 +60,7 @@ function makeGoogleMock(overrides: Partial<CycleConfig["google"]> = {}): CycleCo
 
 function makeCycle(db: Database, google: CycleConfig["google"]) {
   return new LoopCycle(db, {
-    batches: ["nihongo-renshuu"],
+    writer: (r) => r === "nihongo-renshuu",
     env: { OPENAI_API_KEY: "test" },
     google,
   });
@@ -536,7 +536,7 @@ test("loop_approvals is persisted by LoopCycle.advance handoff, survives restart
   const db = makeLoopsDb();
   const f = makeApprovalHandoffFixture();
   const config: CycleConfig = {
-    batches: [f.repo],
+    writer: (r) => r === f.repo,
     env: { OPENAI_API_KEY: "test" },
     client: () => f.client,
     request: f.request,
@@ -735,7 +735,7 @@ test("LoopReview surfaces terminal refused receipts for fix, repair-followup, an
       throw new Refused("Stitch 400", 400);
     });
     const review = new LoopReview(db, effects, {
-      batches: [f.repo],
+      writer: (r) => r === f.repo,
       env: { OPENAI_API_KEY: "test" },
       client: () => f.client,
       request: f.request,
@@ -768,7 +768,7 @@ test("LoopReview surfaces terminal refused receipts for fix, repair-followup, an
     throw new Refused("Stitch 400", 400);
   });
   const clarifyReview = new LoopReview(clarifyDb, clarifyEffects, {
-    batches: [f.repo],
+    writer: (r) => r === f.repo,
     env: {
       OPENAI_API_KEY: "test",
       SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "routine-1",
@@ -850,19 +850,15 @@ test("notifyPolicy and syncPolicies recheck cooldown, pause, and import removal 
   // Cooldown activated during verifyWritable
   const db1 = makeLoopsDb();
   const t0 = 5_000_000;
-  const r1 = await notifyPolicy(
-    db1,
-    "app-1",
-    "ws-1",
-    "AQ.key",
+  const r1 = await notifyPolicy(db1, "app-1", "ws-1", "AQ.key", {
     request,
-    t0,
-    async () => {
+    now: t0,
+    verifyWritable: async () => {
       recordStitchBackoff(db1, t0, 600_000);
       return true;
     },
-    () => true,
-  );
+    canSend: () => true,
+  });
   expect(r1).toBe("pending");
   expect(posts).toBe(0);
   expect(db1.query("SELECT * FROM policies").all()).toEqual([]);
@@ -986,12 +982,15 @@ test("notifyPolicy records loop_backoff on 429 and skips requests while cooldown
     });
   }) as unknown as typeof fetch;
 
-  const first = await notifyPolicy(db, "nihongo-renshuu", "ws-1", "AQ.key", request, now);
+  const first = await notifyPolicy(db, "nihongo-renshuu", "ws-1", "AQ.key", { request, now });
   expect(first).toBe("retry");
   expect(stitchBackoffUntil(db, now)).toBe(now + 180_000);
   expect(calls).toBe(1);
 
-  const second = await notifyPolicy(db, "nihongo-renshuu", "ws-1", "AQ.key", request, now + 60_000);
+  const second = await notifyPolicy(db, "nihongo-renshuu", "ws-1", "AQ.key", {
+    request,
+    now: now + 60_000,
+  });
   expect(second).toBe("pending");
   expect(calls).toBe(1);
 });
