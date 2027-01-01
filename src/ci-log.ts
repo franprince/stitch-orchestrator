@@ -2,7 +2,7 @@ import { renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 type Overlap = { throttled?: number; paused?: number };
-type Step = { name: string; duration_s?: number; result?: string; overlap_s?: Overlap };
+type Step = { name: string; duration_s?: number; result?: string | null; overlap_s?: Overlap };
 type Job = {
   repo: string;
   target: string;
@@ -11,7 +11,7 @@ type Job = {
   host: string;
   job?: string;
   job_id?: number;
-  conclusion?: string;
+  conclusion?: string | null;
   queue_s?: number;
   jit_s?: number;
   vm_to_job_s?: number;
@@ -119,15 +119,15 @@ function formatBuenosAiresTime(t: string | number, now = Date.now()) {
   return `${target.day}/${target.month} ${time}`;
 }
 
-function jobStatus(conclusion?: string, host?: string): StatusDisplay {
-  const key = conclusion?.trim().toLowerCase();
+function jobStatus(conclusion?: string | null, host?: string): StatusDisplay {
+  const key = typeof conclusion === "string" ? conclusion.trim().toLowerCase() : "";
   if (key) return CONCLUSION_STATUS[key] ?? { label: "Neutral", tone: "muted" };
-  const hostKey = host?.trim().toLowerCase() ?? "";
+  const hostKey = typeof host === "string" ? host.trim().toLowerCase() : "";
   return HOST_STATUS[hostKey] ?? { label: "Sin cierre", tone: "muted" };
 }
 
-function stepStatus(result?: string): StatusDisplay {
-  const key = result?.trim().toLowerCase();
+function stepStatus(result?: string | null): StatusDisplay {
+  const key = typeof result === "string" ? result.trim().toLowerCase() : "";
   if (!key) return { label: "—", tone: "muted" };
   return CONCLUSION_STATUS[key] ?? { label: "Neutral", tone: "muted" };
 }
@@ -140,6 +140,10 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isOptionalString(value: unknown): value is string | null | undefined {
+  return value === undefined || value === null || typeof value === "string";
+}
+
 function isValidJob(value: unknown): value is Job {
   if (!isPlainObject(value)) return false;
   if (
@@ -147,13 +151,15 @@ function isValidJob(value: unknown): value is Job {
     typeof value.target !== "string" ||
     typeof value.runner !== "string" ||
     typeof value.started !== "string" ||
-    typeof value.host !== "string"
+    typeof value.host !== "string" ||
+    !isOptionalString(value.conclusion)
   )
     return false;
   if (value.steps !== undefined) {
     if (!Array.isArray(value.steps)) return false;
     for (const step of value.steps) {
-      if (!isPlainObject(step) || typeof step.name !== "string") return false;
+      if (!isPlainObject(step) || typeof step.name !== "string" || !isOptionalString(step.result))
+        return false;
     }
   }
   return true;

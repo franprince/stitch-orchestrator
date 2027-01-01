@@ -141,6 +141,87 @@ test("malformed or truncated ci-log.json falls back cleanly with Spanish error b
   }
 });
 
+test("non-string job conclusion and step result are rejected as invalid report without throwing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "stitch-ci-log-types-"));
+  try {
+    const baseJob = {
+      repo: "o/r",
+      target: "stitch-pc-1",
+      runner: "pc-01",
+      started: "2026-05-10T17:00:00Z",
+      host: "returned",
+    };
+
+    const badConclusionPath = join(dir, "bad-conclusion.json");
+    writeFileSync(
+      badConclusionPath,
+      JSON.stringify({
+        updated: 1_700_000_000_000,
+        jobs: [{ ...baseJob, conclusion: 123 }],
+        events: [],
+      }),
+    );
+    expect(await loadCiReport(badConclusionPath)).toEqual({
+      updated: 0,
+      jobs: [],
+      events: [],
+      error: true,
+    });
+    const badConclusionHtml = await ciDashboard("nonce-bad-conclusion", badConclusionPath);
+    expect(badConclusionHtml).toContain('id="report-error"');
+    expect(badConclusionHtml).not.toContain(
+      'id="report-error" class="banner bad" role="alert" hidden',
+    );
+    expect(badConclusionHtml).toContain("No se pudo leer el último informe de CI");
+
+    const badStepResultPath = join(dir, "bad-step-result.json");
+    writeFileSync(
+      badStepResultPath,
+      JSON.stringify({
+        updated: 1_700_000_000_000,
+        jobs: [{ ...baseJob, steps: [{ name: "Build", result: 456 }] }],
+        events: [],
+      }),
+    );
+    expect(await loadCiReport(badStepResultPath)).toEqual({
+      updated: 0,
+      jobs: [],
+      events: [],
+      error: true,
+    });
+    const badStepHtml = await ciDashboard("nonce-bad-step", badStepResultPath);
+    expect(badStepHtml).toContain('id="report-error"');
+    expect(badStepHtml).not.toContain('id="report-error" class="banner bad" role="alert" hidden');
+    expect(badStepHtml).toContain("No se pudo leer el último informe de CI");
+
+    // In-progress reports from pc-ci can serialize conclusion/result as null.
+    const nullablePath = join(dir, "nullable.json");
+    writeFileSync(
+      nullablePath,
+      JSON.stringify({
+        updated: 1_700_000_000_000,
+        jobs: [
+          {
+            ...baseJob,
+            host: "running",
+            conclusion: null,
+            steps: [{ name: "Paso pendiente", result: null }],
+          },
+        ],
+        events: [],
+      }),
+    );
+    const nullableReport = await loadCiReport(nullablePath);
+    expect(nullableReport.error).toBe(false);
+    expect(nullableReport.jobs).toHaveLength(1);
+    const nullableHtml = await ciDashboard("nonce-null", nullablePath);
+    expect(nullableHtml).toContain('id="report-error" class="banner bad" role="alert" hidden');
+    expect(nullableHtml).toContain("En curso");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("maps all GitHub conclusions, host states, and step results to Argentine Spanish", () => {
   const now = Date.UTC(2026, 4, 10, 17, 30, 0); // 14:30:00 Buenos Aires
   const html = ciPage(
