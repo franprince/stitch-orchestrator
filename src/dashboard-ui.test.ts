@@ -358,6 +358,7 @@ async function tasksView(
   const requestHeaders: Array<string | null> = [];
   let jsonParses = 0;
   const timers: (() => void)[] = [];
+  const healthCalls: unknown[] = [];
   const clearedTimers: number[] = [];
   const now = Date.now();
   const activity = {
@@ -424,8 +425,19 @@ async function tasksView(
     },
     icon: () => "",
     link: (_repo: string, _pr: number, ...children: any[]) => node("", ...children),
+    githubLink: (repo: string, path: string, className: string, ...children: any[]) =>
+      Object.assign(node(className, ...children), {
+        href: "https://github.com/franprince/" + repo + path,
+      }),
     button: (className: string, _label: string, click: () => void, ...children: any[]) =>
       Object.assign(node(className, ...children), { onclick: click, click }),
+    healthDetail: (options?: unknown) => healthCalls.push(options),
+    rolloutAlert: (update: any = rollout) =>
+      update?.phase === "reverted"
+        ? { color: "pink", label: "Actualización revertida" }
+        : update?.phase === "offline"
+          ? { color: "orange", label: "Controlador sin respuesta" }
+          : null,
     workerForm: () => node("form"),
     stopped: () => false,
     plural: (n: number, one: string, many: string) => (n === 1 ? one : many),
@@ -464,6 +476,7 @@ async function tasksView(
     requestHeaders,
     jsonParses: () => jsonParses,
     timers,
+    healthCalls,
     clearedTimers,
     find,
     clean,
@@ -621,6 +634,58 @@ test("Tareas reports a closed queue with its latest reopening time", async () =>
   });
   expect(deploying.lane("wait")).toContain("Al actualizarse cola cerrada");
   expect(deploying.text()).not.toContain("Posponer 1 h");
+  const pending = await tasksView([taskPR(1, "blocked", approved)], {
+    rollout: { ...update, phase: "pending", drain: Date.now() + 1_200_000 },
+  });
+  expect(pending.text()).toContain("el worker deja de tomar trabajo para actualizarse");
+  expect(pending.text()).toContain("Posponer 1 h");
+});
+
+test("Tareas shows pink reverted and orange offline rollout alerts with status actions", async () => {
+  const base = {
+    repo: "stitch-orchestrator",
+    live: "a".repeat(40),
+    sha: "b".repeat(40),
+    projects: ["app"],
+    drain: Date.now() - 1_200_000,
+  };
+  const reverted = await tasksView([taskPR(1, "blocked", approved)], {
+    rollout: { ...base, phase: "reverted" },
+  });
+  const revertedAlert = reverted.find((n) => n.className === "task-alert pink")[0];
+  expect(revertedAlert).toBeDefined();
+  expect(reverted.text()).toContain("Revertida");
+  expect(reverted.text()).toContain("Se restauró la versión anterior del worker");
+  expect(reverted.text()).toContain("Falló la actualización. Revisá el registro del controlador.");
+  const statusBtn = reverted.find((n) => n.dataset?.focusKey === "task:status")[0];
+  expect(statusBtn).toBeDefined();
+  statusBtn.onclick();
+  expect(reverted.healthCalls).toEqual([{ tab: "status" }]);
+  const compareLink = reverted.find(
+    (n) => typeof n.href === "string" && n.href.includes("/compare/"),
+  )[0];
+  expect(compareLink?.href).toBe(
+    `https://github.com/franprince/stitch-orchestrator/compare/${base.live}...${base.sha}`,
+  );
+  expect(reverted.text()).not.toContain("Posponer 1 h");
+
+  const offline = await tasksView([taskPR(1, "blocked", approved)], {
+    rollout: { ...base, phase: "offline" },
+  });
+  const offlineAlert = offline.find((n) => n.className === "task-alert orange")[0];
+  expect(offlineAlert).toBeDefined();
+  expect(offline.text()).toContain("Sin respuesta");
+  expect(offline.text()).toContain("Esperando al controlador del worker");
+  expect(offline.text()).toContain(
+    "Hace más de cinco minutos que la PC no confirma la versión. La cola sigue activa.",
+  );
+  const offlineStatusBtn = offline.find((n) => n.dataset?.focusKey === "task:status")[0];
+  expect(offlineStatusBtn).toBeDefined();
+  offlineStatusBtn.onclick();
+  expect(offline.healthCalls).toEqual([{ tab: "status" }]);
+  expect(offline.find((n) => typeof n.href === "string" && n.href.includes("/compare/"))).toEqual(
+    [],
+  );
 });
 
 test("Tareas reads every page and stops polling when it closes", async () => {
