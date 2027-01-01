@@ -21,18 +21,77 @@ const managedHashes = new Set([
   "08a404e5877bb4553b7582456c2ac8e29ea9bb5a6702659cac9810b80f8317b7",
 ]);
 const workflowPath = "contents/" + managedWorkflow + "?ref=";
-async function trustedBlob(api: API, base: string) {
+const commitShaPattern = /^[a-f0-9]{40}$/;
+const maxWorkflowBlobCacheEntries = 256;
+
+type WorkflowBlob = { sha: string; direct: boolean };
+export type WorkflowBlobCache = Map<string, WorkflowBlob | undefined>;
+type Settled<T> = { ok: true; value: T } | { ok: false; reason: unknown };
+
+function settle<T>(run: () => Promise<T>): Promise<Settled<T>> {
+  try {
+    return Promise.resolve(run()).then(
+      (value): Settled<T> => ({ ok: true, value }),
+      (reason): Settled<T> => ({ ok: false, reason }),
+    );
+  } catch (reason) {
+    return Promise.resolve({ ok: false, reason });
+  }
+}
+
+async function trustedBlob(
+  api: API,
+  base: string,
+  repo?: string,
+  cache?: WorkflowBlobCache,
+): Promise<WorkflowBlob | undefined> {
+  const cacheKey = cache && repo && commitShaPattern.test(base) ? `${repo}\0${base}` : undefined;
+  if (cacheKey && cache?.has(cacheKey)) {
+    const cached = cache.get(cacheKey);
+    cache.delete(cacheKey);
+    cache.set(cacheKey, cached);
+    return cached;
+  }
   const source = await api(workflowPath + base);
-  if (source?.type !== "file" || source.encoding !== "base64" || !source.content || !source.sha)
+  if (
+    source?.type !== "file" ||
+    source.encoding !== "base64" ||
+    typeof source.content !== "string" ||
+    !source.content ||
+    typeof source.sha !== "string" ||
+    !source.sha
+  )
     return;
   const hash = createHash("sha256").update(Buffer.from(source.content, "base64")).digest("hex");
-  if (managedHashes.has(hash)) return { sha: source.sha as string, direct: routedHashes.has(hash) };
+  const result = managedHashes.has(hash)
+    ? { sha: source.sha, direct: routedHashes.has(hash) }
+    : undefined;
+  if (cacheKey && cache) {
+    cache.delete(cacheKey);
+    while (cache.size >= maxWorkflowBlobCacheEntries) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    cache.set(cacheKey, result);
+  }
+  return result;
 }
 
 // Discover eligibility from the live target. A PR still has to prove its own
 // workflow, sources and checks on the exact commits before integration.
-export async function managedProject(api: API, repo: string) {
-  const info = await api("");
+export async function managedProject(
+  api: API,
+  repo: string,
+  cache?: WorkflowBlobCache,
+): Promise<WorkflowBlob | undefined> {
+  const [infoResult, catalogResult, branchResult] = await Promise.all([
+    settle(() => api("")),
+    settle(() => api("actions/workflows?per_page=100")),
+    settle(() => api("branches/develop")),
+  ]);
+  if (!infoResult.ok) throw infoResult.reason;
+  const info = infoResult.value;
   if (
     info?.full_name !== fullName(repo) ||
     typeof info.private !== "boolean" ||
@@ -42,7 +101,8 @@ export async function managedProject(api: API, repo: string) {
   )
     throw Error("Unverified repository");
   if (!info.private) return;
-  const catalog = await api("actions/workflows?per_page=100");
+  if (!catalogResult.ok) throw catalogResult.reason;
+  const catalog = catalogResult.value;
   if (!Array.isArray(catalog?.workflows) || catalog.total_count !== catalog.workflows.length)
     throw Error("Incomplete workflow catalog");
   if (
@@ -51,10 +111,11 @@ export async function managedProject(api: API, repo: string) {
     )
   )
     return;
-  const branch = await api("branches/develop");
-  if (branch?.name !== "develop" || !/^[a-f0-9]{40}$/.test(branch?.commit?.sha))
+  if (!branchResult.ok) throw branchResult.reason;
+  const branch = branchResult.value;
+  if (branch?.name !== "develop" || !commitShaPattern.test(branch?.commit?.sha))
     throw Error("Unverified develop");
-  return trustedBlob(api, branch.commit.sha);
+  return trustedBlob(api, branch.commit.sha, repo, cache);
 }
 
 export async function trustedWorkflow(api: API, base: string, head: string) {
