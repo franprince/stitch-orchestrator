@@ -271,3 +271,4 @@ Strict Biome and TypeScript checks, 1,852 Bun tests and the offline PC CI tests 
 - [x] Reconcile failed integrations and verify that their originals return individually.
 - [x] Verify the parallel scheduler, operator help and CI suite.
 - [x] Revalidate green retries and confirmed failures against live PRs and exact jobs, including across restarts.
+- [x] Verify operator holds on source PRs and real pinned runner labels for green and failed replacement jobs.

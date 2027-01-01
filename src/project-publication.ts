@@ -230,6 +230,30 @@ export async function refreshSelection(db: Database, api: API, b: Batch, current
   }
 }
 
+// Apply operator holds to the sources as well as to the generated pull.
+export function unopposedSelectionPull(p: any) {
+  return (
+    !p.auto_merge &&
+    p.requested_reviewers?.length === 0 &&
+    p.requested_teams?.length === 0 &&
+    Array.isArray(p.labels) &&
+    !p.labels.some(holdLabel)
+  );
+}
+
+async function canSplitSources(api: API, b: Batch) {
+  const unopposed = await mapWithConcurrency(b.items, inspectConcurrency, async ({ pr }) => {
+    const source = await api("pulls/" + pr);
+    return (
+      source?.number === pr &&
+      source.head?.repo?.full_name === fullName(b.repo) &&
+      unopposedSelectionPull(source) &&
+      !(await changesRequested(api, pr, { blockPending: true }))
+    );
+  });
+  return unopposed.every(Boolean);
+}
+
 function ownedSelection(b: Batch, p: any) {
   return (
     p?.number === b.pr &&
@@ -242,11 +266,7 @@ function ownedSelection(b: Batch, p: any) {
     p.base?.repo?.full_name === fullName(b.repo) &&
     p.base.ref === "develop" &&
     p.base.sha === b.base_sha &&
-    !p.auto_merge &&
-    p.requested_reviewers?.length === 0 &&
-    p.requested_teams?.length === 0 &&
-    Array.isArray(p.labels) &&
-    !p.labels.some(holdLabel)
+    unopposedSelectionPull(p)
   );
 }
 
@@ -330,6 +350,7 @@ export async function reconcileFailedSelection(
     (gate.state !== "failed" && gate.state !== "green") ||
     !valid() ||
     !(await confirmedSelectionCI(api, b, gate.state)) ||
+    (gate.state === "failed" && !(await canSplitSources(api, b))) ||
     (await api("branches/develop")).commit.sha !== b.base_sha
   )
     return false;

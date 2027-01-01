@@ -19,6 +19,7 @@ import {
   resolveBatch,
   resultTimedOut,
   selectedCIFailure,
+  selectionRecheckWaiting,
   sourceCIWaiting,
   splitTimeoutRepair,
   staleApproval,
@@ -80,6 +81,7 @@ import {
   reconcileFailedSelection,
   refreshSelection,
   unconfirmedSelection,
+  unopposedSelectionPull,
 } from "./project-publication";
 import { collect, fullName as name, type Pull, type Queue, type Repo, targets } from "./queue";
 import { quota, ReviewControls } from "./quota";
@@ -3120,6 +3122,19 @@ export class Worker {
         stale = true;
         return;
       }
+      if (
+        b.selectionRecheck &&
+        (source.number !== i.pr ||
+          source.merged !== false ||
+          source.head.ref !== i.branch ||
+          source.base.sha !== b.base_sha ||
+          source.base.repo?.full_name !== name(b.repo) ||
+          source.mergeable !== true ||
+          !unopposedSelectionPull(source))
+      ) {
+        waiting = true;
+        return;
+      }
       if ((b.cloud || queued) && source.labels?.some(rejectionLabel)) {
         stale = true;
         return;
@@ -3134,9 +3149,11 @@ export class Worker {
         if (
           await changesRequested(limitedApi, i.pr, {
             ownerId: this.env.DASHBOARD_OWNER_ID,
+            blockPending: b.selectionRecheck,
           })
         ) {
-          stale = true;
+          if (b.selectionRecheck) waiting = true;
+          else stale = true;
           return;
         }
       }
@@ -3619,7 +3636,8 @@ export class Worker {
       return this.staleCandidate(b, api, p, "Candidate or inputs stale", {
         code: "candidate_or_inputs_stale",
       });
-    if (inputs === "waiting") return this.save(b, "hold", sourceCIWaiting);
+    const waitingReason = b.selectionRecheck ? selectionRecheckWaiting : sourceCIWaiting;
+    if (inputs === "waiting") return this.save(b, "hold", waitingReason);
     if (b.state !== "retryQueued" && b.state !== "waiting" && this.workflowElapsed(b) > 7200000)
       return this.save(b, "hold", "CI timeout", { code: "ci_timeout" });
     const gate = await this.verifyCI({
@@ -3723,7 +3741,7 @@ export class Worker {
       return this.staleCandidate(b, api, p, "Inputs changed", {
         code: "inputs_changed",
       });
-    if (latest === "waiting") return this.save(b, "hold", sourceCIWaiting);
+    if (latest === "waiting") return this.save(b, "hold", waitingReason);
     if (this.needsFix(b, latest.failures))
       return this.save(b, "retryQueued", "Falló el CI de origen antes del merge.");
     if (b.direct) {
@@ -3742,7 +3760,7 @@ export class Worker {
       if (await this.holdIfChangesRequested(b, api, b.pr!)) return;
     }
     if (b.selectionRecheck && !(await recheckSelection(api, b)))
-      return this.save(b, "hold", selectedCIFailure);
+      return this.save(b, "hold", selectionRecheckWaiting);
     this.save(b, "merging");
     const m = await api("pulls/" + b.pr + "/merge", "PUT", {
       sha: b.head,

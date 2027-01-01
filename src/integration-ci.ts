@@ -1,4 +1,5 @@
 import { actionsGate, checks, interruptedCI, latestRun } from "./ci";
+import { completeCheckRuns } from "./ci-config";
 import { dependencyCI } from "./dependency-ci";
 import type { API } from "./github";
 import { checkOriginal } from "./original-pr";
@@ -264,21 +265,10 @@ export async function confirmedSelectionCI(
   const verified = new Map<number, { name: string; conclusion: string }>();
   if (profile.gate === "checks") {
     const payload = await api("commits/" + head + "/check-runs?per_page=100");
-    const runs = payload?.check_runs;
-    if (!Array.isArray(runs) || payload.total_count !== runs.length || runs.length > 100)
-      return false;
-    const seen = new Set<number>();
+    const runs = completeCheckRuns(payload, head);
+    if (!runs) return false;
     for (const r of runs) {
-      if (
-        !Number.isSafeInteger(r?.id) ||
-        r.id < 1 ||
-        seen.has(r.id) ||
-        r.head_sha !== head ||
-        r.status !== "completed" ||
-        !["success", "failure", "neutral", "skipped"].includes(r.conclusion)
-      )
-        return false;
-      seen.add(r.id);
+      if (!["success", "failure", "neutral", "skipped"].includes(r.conclusion)) return false;
       if (r.app?.id === 15368) verified.set(r.id, r);
     }
     if (status(repo, runs) !== expected) return false;

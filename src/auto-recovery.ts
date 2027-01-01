@@ -273,6 +273,8 @@ export function projectOwner(reserved: Map<number, Batch>, yields?: (b: Batch) =
   for (const [pr, b] of reserved) if (!passiveReservation(b, pr) && !yields?.(b)) return b;
 }
 
+export const selectionRecheckWaiting =
+  "Falta confirmar los PRs de origen, las revisiones o el CI del lote. Se volverá a consultar GitHub.";
 export const sourceCIWaiting =
   "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
 export const baseChangedDuringCI =
@@ -339,6 +341,7 @@ export function resultTimedOut(b: Batch) {
 export function recheckExisting(b: Batch) {
   if (
     b.message === sourceCIWaiting ||
+    (b.selectionRecheck && b.message === selectionRecheckWaiting) ||
     b.reason?.code === "review_required" ||
     (!b.reason && b.message === "Review required")
   )

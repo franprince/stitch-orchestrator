@@ -17,6 +17,7 @@ import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
 import { projectProfile } from "./project-profiles";
 import { fullName } from "./queue";
+import { integrationPrefix } from "./review/contract";
 
 export type FailedJob = {
   workflow: string;
@@ -243,7 +244,17 @@ export async function dependencyCI(
       return blocked;
     const names: string[] = [];
     let failed = false;
-    if (custom && !(await nativeResult(api, x, r, result.jobs, previous))) return blocked;
+    const pinnedSelection =
+      !!matchRequired &&
+      projectProfile(repo).fallback === "pinned" &&
+      branch.startsWith(integrationPrefix) &&
+      required.has(r.path);
+    const pinnedRetry = pinnedSelection && !!previous && !previous.custom;
+    if (
+      (custom || pinnedRetry) &&
+      !(await nativeResult(api, x, r, result.jobs, previous, pinnedRetry))
+    )
+      return blocked;
     for (const j of result.jobs) {
       if (
         repo === ownRepo &&
@@ -279,6 +290,13 @@ export async function dependencyCI(
         !j.name ||
         j.name === "Await integration" ||
         !["success", "failure"].includes(j.conclusion)
+      )
+        return blocked;
+      if (
+        pinnedSelection &&
+        (j.labels?.length !== 1 ||
+          (!["ubuntu-24.04", "ubuntu-latest"].includes(j.labels[0]) &&
+            !(pinnedRetry && j.labels[0] === "stitch-pc-" + r.id)))
       )
         return blocked;
       if (

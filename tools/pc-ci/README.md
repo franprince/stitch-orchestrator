@@ -72,6 +72,8 @@ El respaldo privado funciona con las plantillas verificadas de CI administrado. 
 
 La plantilla comprueba si existen Go, Cargo, Rust, Make y el compilador de C cuando el repositorio los necesita. Instala las herramientas que falten dentro del runner descartable. Si un proyecto requiere otra versión o bibliotecas adicionales, la instalación queda pendiente hasta que pase su CI.
 
+Para retomar un lote fallido tras un respaldo en la PC, el worker vuelve a comprobar la rama de integración, el workflow, los jobs requeridos y el run posterior al rechazo. La etiqueta del runner debe ser `stitch-pc-<id del run>`. Esta lectura no inicia otro respaldo. Si hay un bloqueo manual o una revisión pendiente en los PRs originales o en la integración, el worker espera.
+
 ### Confirmar un job de GitHub
 
 Actualizá el agente junto con el worker. Si GitHub deniega al worker el resumen de checks por GraphQL y al menos una lectura de checks o estados por REST en un PR privado con CI administrado, la PC puede verificar el job exitoso de GitHub desde la cola `loopChecks`. La cuenta de `gh` necesita lectura de Actions, checks, estados, contenido y PRs. Esta operación solo consulta GitHub y confirma la solicitud al worker. No usa una VM ni cambia etiquetas.

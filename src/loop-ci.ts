@@ -1,5 +1,6 @@
 import {
   ciRequirements,
+  completeCheckRuns,
   matchesRunPR,
   prRunsPath,
   runJobsPath,
@@ -24,29 +25,14 @@ const restricted = (permission: string) => (error: unknown) => {
   return undefined;
 };
 
-type VisibleCheck = { id: number; head_sha: string; status: string; conclusion: string };
 function hostedChecks(
-  checks: { total_count: number; check_runs: VisibleCheck[] } | typeof denied,
+  checks: Parameters<typeof completeCheckRuns>[0] | typeof denied,
   head: string,
   job: number,
 ) {
   if (checks === denied) return true;
-  const entries = checks?.check_runs;
-  if (!Array.isArray(entries) || checks.total_count !== entries.length) return false;
-  const seen = new Set<number>();
-  for (const check of entries) {
-    if (
-      !Number.isSafeInteger(check?.id) ||
-      check.id <= 0 ||
-      seen.has(check.id) ||
-      check.head_sha !== head ||
-      check.status !== "completed" ||
-      check.conclusion !== "success"
-    )
-      return false;
-    seen.add(check.id);
-  }
-  return seen.has(job);
+  const runs = completeCheckRuns(checks, head);
+  return runs?.some((r) => r.id === job) && runs.every((r) => r.conclusion === "success");
 }
 
 // Imports do not necessarily have a declared workflow. A missing run is
