@@ -1280,7 +1280,14 @@ test("live activity uses keyed in-place updates, announces only state transition
   )(
     get,
     { querySelectorAll: (sel: string) => (sel === "[data-log]" ? [logTrigger] : []) },
-    { prRepos: ["alpha"], turns: [], currentBatches: [], batchProgress: [], stopped: [] },
+    {
+      prRepos: ["alpha"],
+      turns: [],
+      projectMap: { items: [] },
+      batchResults: { items: [] },
+      batchProgress: [],
+      stopped: [],
+    },
     { rows },
     (tag: string, cls = "", ...c: unknown[]) => new FakeNode(tag, cls, ...c),
     (cls = "", ...c: unknown[]) => new FakeNode("div", cls, ...c),
@@ -1606,7 +1613,14 @@ test("live activity bar collapses and expands while preserving the chosen state 
   )(
     get,
     { querySelectorAll: () => [] },
-    { prRepos: ["alpha"], turns: [], currentBatches: [], batchProgress: [], stopped: [] },
+    {
+      prRepos: ["alpha"],
+      turns: [],
+      projectMap: { items: [] },
+      batchResults: { items: [] },
+      batchProgress: [],
+      stopped: [],
+    },
     board,
     (tag: string, cls = "", ...c: unknown[]) => new ToggleNode(tag, cls, ...c),
     (cls = "", ...c: unknown[]) => new ToggleNode("div", cls, ...c),
