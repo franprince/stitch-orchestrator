@@ -6,7 +6,7 @@ import { GITHUB_OWNER } from "./config";
 import { type API, publicationAccess } from "./github";
 import { singlePRWorkflow } from "./onboard";
 import { createVerifiedCommit, mergeTree } from "./original-pr";
-import { combinedTree, compatible } from "./project-batch";
+import { checkBatchSources, combinedTree, compatible } from "./project-batch";
 import { currentProject, projectMap } from "./project-registry";
 import { fullName, targets } from "./queue";
 import { LoopEffects } from "./review/receipts";
@@ -76,12 +76,7 @@ export async function publishSelection(
     base,
     ...sources.map(({ item }) => item.head_sha),
   ]);
-  if (
-    !head ||
-    !(await mapWithConcurrency(sources, inspectConcurrency, (s) => s.check())).every(Boolean) ||
-    !(await live())
-  )
-    return;
+  if (!head || !(await checkBatchSources(sources)) || !(await live())) return;
   const ref = "refs/heads/" + branch;
   beforeRef();
   const tip = await api("git/refs", "POST", { ref, sha: head });

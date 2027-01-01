@@ -115,3 +115,5 @@ For the task view grouping in 43, key a group by the active batch from the activ
 ## Loop history across planning passes
 
 Capture the remote work signature at read time. Preserve it on failure and exercise the full Loop cycle with repeated fresh copies of a board.
+
+Keep task rows separate by owner and step. Include batch reasons in the render signature, retain each source’s explanation and test toggling short and long lists plus standalone Loop tasks (43).

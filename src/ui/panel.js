@@ -7147,18 +7147,28 @@ function collectTasks(rows, activity, now) {
   // Only a batch of the orchestrator is one piece of work. Other PRs of a
   // project held by the same reason share a row without a common path.
   const groups = new Map();
-  for (const task of tasks) {
-    const id = task.batch
-      ? ["batch", task.repo, task.batch].join("|")
-      : [task.lane, task.repo, task.title, task.how, task.since ?? ""].join("|");
+  for (const [index, task] of tasks.entries()) {
+    const key = [task.repo, task.lane, task.step, task.title];
+    if (!task.prs[0].num) key.push("task", index);
+    else if (task.batch) key.push("batch", task.batch);
+    else key.push("waiting", task.how, task.since);
+    const id = JSON.stringify(key);
     const group = groups.get(id);
-    if (!group) groups.set(id, { ...task, id });
+    if (!group) groups.set(id, { ...task, id, reasons: [task.how] });
     else {
-      group.prs = [...group.prs, ...task.prs];
+      group.prs.push(...task.prs);
+      group.reasons.push(task.how);
       if (task.until) group.until = Math.min(group.until ?? task.until, task.until);
     }
   }
-  return [...groups.values()].map((group) => ({ ...group, time: taskTiming(group, now) }));
+  return [...groups.values()].map((group) => ({
+    ...group,
+    how:
+      new Set(group.reasons).size === 1
+        ? group.how
+        : group.reasons.map((reason, i) => "#" + group.prs[i].num + " · " + reason).join(" · "),
+    time: taskTiming(group, now),
+  }));
 }
 
 function taskAlert(feed, now) {
@@ -7297,23 +7307,7 @@ function taskMerge(count) {
   return lines;
 }
 
-function renderTask(task, expanded, expand) {
-  const [, , color, symbol] = taskLanes[task.lane];
-  const max = 4;
-  const all = expanded || task.prs.length <= max;
-  const shown = all ? task.prs : task.prs.slice(0, max - 1);
-  const sources = shown.map(taskSource);
-  const loose = !task.batch && task.prs.length > 1;
-  if (!all) {
-    const more = button(
-      "task-source task-more",
-      "",
-      () => expand(task.id),
-      "Ver " + (task.prs.length - shown.length) + " más",
-    );
-    more.dataset.focusKey = "task:more:" + task.id;
-    sources.push(more);
-  }
+function taskFlow(task, symbol) {
   const flow = el("ol", "task-flow");
   flow.setAttribute("aria-label", "Recorrido");
   taskSteps.forEach((name, i) => {
@@ -7331,37 +7325,56 @@ function renderTask(task, expanded, expand) {
     if (state === "current") step.setAttribute("aria-current", "step");
     flow.append(step);
   });
+  return flow;
+}
+
+function renderTask(task, expanded, toggle) {
+  const [, , color, symbol] = taskLanes[task.lane];
+  const count = task.prs.length;
+  const loose = !task.batch && count > 1;
+  const all = count === 1 || (expanded ?? count <= 4);
+  const shown = all ? task.prs : task.prs.slice(0, Math.min(3, count - 1));
+  const sources = shown.map(taskSource);
+  const actions = [];
+  if (loose)
+    sources.unshift(
+      el("p", "task-count", count + " PRs con el mismo estado · " + taskSteps[task.step]),
+    );
+  if (loose || count > 4) {
+    const more = button(
+      "task-source task-more",
+      "",
+      () => toggle(!all),
+      all ? "Ver menos" : "Ver " + (count - shown.length) + " más",
+    );
+    more.dataset.focusKey = "task:more:" + task.id;
+    more.setAttribute("aria-expanded", String(all));
+    if (loose) sources.push(more);
+    else actions.push(more);
+  }
   const [value, note] = task.time;
   return el(
     "li",
     "task-row " + color + (loose ? " loose" : ""),
     div("task-project flex", span("project-icon " + task.repo, icon(task.repo)), task.repo),
-    loose
-      ? div(
-          "task-path",
-          div(
-            "task-sources",
-            el(
-              "p",
-              "task-count",
-              task.prs.length + " PRs con el mismo estado · " + taskSteps[task.step],
-            ),
-            ...sources,
-          ),
-        )
-      : div("task-path", div("task-sources", ...sources), taskMerge(sources.length), flow),
+    div(
+      "task-path",
+      div("task-sources", ...sources),
+      ...(loose ? [] : [taskMerge(shown.length), taskFlow(task, symbol)]),
+    ),
     div(
       "task-status",
       el("h3", "", task.title),
       div("task-time", el("strong", "", value), span("", note)),
       el("p", "", task.how),
+      ...actions,
     ),
   );
 }
 
 function createTasksPanel() {
   const feed = { rows: null, activity: null, at: 0, failed: false };
-  const expanded = new Set();
+  const expanded = new Map();
   const pageCache = new Map();
   let cachedRepo = null;
   let timer = null;
@@ -7508,7 +7521,12 @@ function createTasksPanel() {
       [...expanded],
       data.csrf,
       data.quota?.usedTurns,
-      tasks?.map((t) => [t.id, t.time, t.step, t.prs.map((p) => [p.num, p.title, p.sha])]),
+      tasks?.map((t) => [
+        t.id,
+        t.time,
+        t.how,
+        t.prs.map((p) => [p.num, p.title, p.sha, p.processing?.reason]),
+      ]),
     ]);
     if (view === signature) return;
     signature = view;
@@ -7562,8 +7580,8 @@ function createTasksPanel() {
             "ul",
             "",
             ...list.map((t) =>
-              renderTask(t, expanded.has(t.id), (id) => {
-                expanded.add(id);
+              renderTask(t, expanded.get(t.id), (open) => {
+                expanded.set(t.id, open);
                 render();
               }),
             ),

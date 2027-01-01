@@ -52,6 +52,11 @@ export type Approved = {
   check: () => Promise<unknown>;
   refresh?: (previous: string) => Promise<boolean>;
 };
+export async function checkBatchSources(sources: Approved[]) {
+  return (await mapWithConcurrency(sources, inspectConcurrency, (source) => source.check())).every(
+    Boolean,
+  );
+}
 type Member = { pr: number; sha: string };
 type Individual = Member & { reviewUntil?: number };
 type Group = {
@@ -679,14 +684,7 @@ export class ProjectBatch {
       // Decide once, before handing the selected sources to a writer. A
       // previous combined PR always stays with the publisher that opened it.
       if (admit && (chosen.length > 1 || this.collected(first))) {
-        if (
-          !this.current() ||
-          !(await mapWithConcurrency(chosen, inspectConcurrency, (o) => o.check())).every(
-            Boolean,
-          ) ||
-          !this.current()
-        )
-          return;
+        if (!this.current() || !(await checkBatchSources(chosen)) || !this.current()) return;
         if (chosen.length === 1) {
           state.separate = [member(first)];
           state.since = this.now;
@@ -794,9 +792,7 @@ export class ProjectBatch {
     }
     const head = g.head!;
     const checkSources = async () =>
-      complete &&
-      (await mapWithConcurrency(offered, inspectConcurrency, (o) => o.check())).every(Boolean) &&
-      (await current());
+      complete && (await checkBatchSources(offered)) && (await current());
     if (!g.pr) {
       if (!(await checkSources()) || !(await trustedCI(api, g.base, head)) || !this.current())
         return;

@@ -229,6 +229,7 @@ Verified locally with strict Biome checks (`bun run check`), TypeScript (`bun ru
 ## Task view grouping and navigation (43)
 
 - [x] Join only the PRs of an active batch into one path. List other PRs held by the same reason in one row without a shared path (43).
+- [x] Verify separate owners, live reasons, unlinked tasks and expanding and collapsing PR lists (43).
 - [x] Add the **Tareas** tab to the main navigation and the help entry (43).
 - [x] Keep the header within the window with five tabs from 360 to 1440 px (43).
 

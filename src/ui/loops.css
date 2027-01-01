@@ -1039,15 +1039,6 @@
   }
 }
 @media (max-width: 1180px) {
-  .top .wrap {
-    gap: 2.4vw;
-  }
-  nav {
-    gap: 16px;
-  }
-  .top .brand span {
-    display: none;
-  }
   .loop-row {
     gap: 10px;
   }
@@ -1081,9 +1072,6 @@
     max-width: 55%;
     min-width: 0;
     text-overflow: ellipsis;
-  }
-  nav a .icon {
-    display: none;
   }
   nav {
     gap: 10px;
