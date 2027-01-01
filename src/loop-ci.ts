@@ -1,5 +1,6 @@
 import {
   ciRequirements,
+  completeCheckRuns,
   matchesRunPR,
   prRunsPath,
   runJobsPath,
@@ -23,6 +24,16 @@ const restricted = (permission: string) => (error: unknown) => {
     return denied;
   return undefined;
 };
+
+function hostedChecks(
+  checks: Parameters<typeof completeCheckRuns>[0] | typeof denied,
+  head: string,
+  job: number,
+) {
+  if (checks === denied) return true;
+  const runs = completeCheckRuns(checks, head);
+  return runs?.some((r) => r.id === job) && runs.every((r) => r.conclusion === "success");
+}
 
 // Imports do not necessarily have a declared workflow. A missing run is
 // never proof of absent CI. Require complete lists and a clean GitHub gate.
@@ -172,8 +183,29 @@ export async function loopCI(
     if (gate.state !== "passed") return "blocked";
     // A green rollup alone cannot authorize a thermal replacement.
     const thermal = gate.replacement && fallback.previous?.thermal?.run === gate.replacement.run;
-    if (!thermal && !requireReplacement && (await api.confirmGreen?.(base, branch)))
-      return "passed";
+    if (!thermal && !requireReplacement) {
+      let restrictedRollup = false;
+      if (
+        await api.confirmGreen?.(base, branch, () => {
+          restrictedRollup = true;
+        })
+      )
+        return "passed";
+      // The PC can read the independent checks hidden from a fine-grained
+      // token. Only request confirmation of the exact verified hosted job.
+      if (
+        restrictedRollup &&
+        gate.hosted &&
+        // A previous base can have runs for the same head. dependencyCI
+        // already checked the newest run of each workflow against this base.
+        gate.hosted.run === latest.get(managedWorkflow)?.id &&
+        (checksForHead === denied || statuses === denied) &&
+        (statuses === denied || (Array.isArray(statuses) && statuses.length < 100)) &&
+        hostedChecks(checksForHead, head, gate.hosted.job)
+      ) {
+        if (fallback.confirm({ hosted: true, ...gate.hosted })) return "passed";
+      }
+    }
     if (
       gate.replacement &&
       fallback.previous &&

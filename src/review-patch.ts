@@ -99,17 +99,28 @@ export async function fromGitHub(
   base_sha: string,
   item: Item,
 ): Promise<Source> {
+  return (await readProposal(api, repo, base_sha, item)).forReview();
+}
+
+// An outdated protected head can request synchronization from its own
+// validated diff. Only forReview supplies the concurrent changes for a vote.
+export async function readProposal(api: API, repo: string, base_sha: string, item: Item) {
   const proposal = await compare(api, base_sha, item.head_sha);
   const fork = proposal.merge_base_commit.sha;
-  const updates: Patch[] =
-    fork === base_sha ? [] : (await compare(api, fork, base_sha, true)).files;
+  const files: Patch[] = proposal.files;
+  const source = { repo, base_sha, item, files, ...(fork !== base_sha && { behind: true }) };
   return {
-    repo,
-    base_sha,
-    item,
-    files: proposal.files,
-    ...(fork !== base_sha && { behind: true }),
-    concurrent: await concurrentPatch(api, fork, base_sha, item.paths, updates),
+    files,
+    behind: source.behind,
+    validateForSync: () => route({ ...source, concurrent: [] }),
+    async forReview(): Promise<Source> {
+      const updates: Patch[] =
+        fork === base_sha ? [] : (await compare(api, fork, base_sha, true)).files;
+      return {
+        ...source,
+        concurrent: await concurrentPatch(api, fork, base_sha, item.paths, updates),
+      };
+    },
   };
 }
 

@@ -807,6 +807,10 @@ def loop_check(request, get, *, pull=None):
             or not re.fullmatch("[0-9a-f]{64}", q["id"])):
         return
     pr = pull if pull is not None else get("/pulls/%d" % q["pr"])
+    hosted = "hosted" in q
+    if hosted and (q["hosted"] is not True or "original" in q or "refresh" in q
+                   or q.get("attempt") != 1):
+        return
     # A refresh can still show the base of the previous run on the PR.
     # Bind that snapshot to the latest run below. Confirmation stays exact.
     snapshot = pr["base"]["sha"]
@@ -835,13 +839,16 @@ def loop_check(request, get, *, pull=None):
                     and snapshot in (base, q["base"]) and same_run(dict(q, base=base), latest)):
                 return "refresh"
         return
-    retry = q["original"].get("thermal")
+    original = {} if hosted else q["original"]
+    retry = original.get("thermal")
     if (not same_run(q, latest) or latest["id"] != q["run"] or latest["run_attempt"] != (2 if retry else 1)
             or latest["conclusion"] != "success" or pr["mergeable_state"] != "clean"):
         return
-    original = q["original"]
     direct = original.get("direct") is True
-    if retry:
+    if hosted:
+        if not direct_run(q, latest):
+            return
+    elif retry:
         previous = dict(q, **original)
         if (not thermal_target(previous, history, base64.b64decode(candidate["content"]), get)
                 or not thermal_receipt(previous).is_file() or retry["job"] == q["job"]):
@@ -859,7 +866,7 @@ def loop_check(request, get, *, pull=None):
     if jobs["total_count"] != 1 or len(jobs["jobs"]) != 1:
         return
     job = jobs["jobs"][0]
-    expected = ("stitch-direct-%d" if direct else "stitch-pc-%d") % latest["id"]
+    expected = "ubuntu-24.04" if hosted else ("stitch-direct-%d" if direct else "stitch-pc-%d") % latest["id"]
     if (job["id"] != q["job"] or job["labels"] != [expected]
             or not green(latest, job, direct=direct)):
         return
@@ -868,6 +875,9 @@ def loop_check(request, get, *, pull=None):
     # check individually, and require the current pair's exact check IDs.
     path = "/commits/" + q["head"]
     status = get(path + "/status?per_page=100")
+    if hosted and (status.get("sha") != q["head"]
+                   or status.get("state") != ("success" if status["statuses"] else "pending")):
+        return
     if status["total_count"] != len(status["statuses"]) or any(s["state"] != "success" for s in status["statuses"]):
         return
     checks = get(path + "/check-runs?filter=all&per_page=100")
@@ -882,9 +892,10 @@ def loop_check(request, get, *, pull=None):
     if retry:
         # GitHub may omit superseded attempts. Only the proven timeout is exempt.
         failed.discard(retry["job"])
-    if not direct and not failed.issuperset(original["checkIds"]):
+    if not hosted and not direct and not failed.issuperset(original["checkIds"]):
         return
-    for run in history[1:]:
+    # No earlier refusal or replacement may excuse a failed hosted check.
+    for run in ([] if hosted else history[1:]):
         if run["conclusion"] != "failure":
             continue
         payload = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (run["id"], run["run_attempt"]))

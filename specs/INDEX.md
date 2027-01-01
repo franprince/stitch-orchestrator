@@ -10,7 +10,7 @@
 | 2026-12-23 | [Release PC CI](2026-12-23-release-pc-ci/spec.md)                   | Done   | Verify private Asaichi release PRs and post-merge checks after billing refusals.           |
 | 2026-12-23 | [Managed PRs](2026-12-23-managed-prs/spec.md)                       | Done   | Retry approved sources once after timeout while holding siblings with confirmed defects.   |
 | 2026-12-23 | [Dependabot maintenance](2026-12-23-dependabot-maintenance/spec.md) | Done   | Use the shared import registry and project turns for dependency updates.                   |
-| 2026-12-23 | [Managed CI](2026-12-23-managed-ci/spec.md)                         | Done   | Select grouped or individual CI by policy and verified capability for every import.        |
+| 2026-12-23 | [Managed CI](2026-12-23-managed-ci/spec.md)                         | Done   | Verify individual and combined CI, including restricted hosted checks via the PC.          |
 | 2026-12-24 | [Custom CI](2026-12-24-custom-ci/spec.md)                           | Done   | Measure job timings, size CI guests and retry confirmed thermal test timeouts.             |
 | 2026-12-24 | [Dashboard overview](2026-12-24-dashboard-overview/spec.md)         | Done   | Show PR turns, Loop tasks and GitHub merges. Reduce idle polling and empty log entries.    |
 | 2026-12-24 | [Independent dashboard](2026-12-24-independent-dashboard/spec.md)   | Done   | Automate verified dashboard-only releases with rollback and keep the worker manual.        |

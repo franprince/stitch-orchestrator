@@ -3,6 +3,7 @@ import {
   autonomousHold,
   passiveReservation,
   reservations,
+  selectedCIFailure,
   splitTimeoutRepair,
 } from "./auto-recovery";
 import { includesRevision } from "./candidate";
@@ -219,7 +220,9 @@ export class LoopCycle {
         .get(repo, Date.now() - 180000);
       if (pc) return pc.pr;
     }
-    return pendingChecks(this.db, [repo])[0]?.pr as number | undefined;
+    // A hosted confirmation only reads a finished run. Let it compete
+    // through freshChecks when the PC replies, even after a restart.
+    return pendingChecks(this.db, [repo]).find((check) => !check.hosted)?.pr as number | undefined;
   }
   reviewing(repo: string, id: string, sha: string) {
     return this.pending.get(repo)?.get(id) === sha;
@@ -320,6 +323,24 @@ export class LoopCycle {
   async advance(ctx: Context) {
     const { board, repo, current, tasks, history, signal } = ctx;
     const rows = new Map(classify(ctx.rows, history).map((r) => [r.num, r]));
+    // A head can change while the writer is closing a failed integration.
+    // Use the latest batch per PR, independently of SHA-based review evidence.
+    const split = new Map<number, Batch>();
+    const seenSources = new Set<number>();
+    for (const batch of history) {
+      if (batch.repo !== repo) continue;
+      const failed =
+        batch.state === "superseded" &&
+        batch.selected &&
+        batch.message === selectedCIFailure &&
+        batch.items.length > 1 &&
+        batch.recovery?.length === batch.items.length &&
+        batch.recovery.every((r) => r.status === "skipped" && !r.next);
+      for (const { pr } of batch.items) {
+        if (failed && !seenSources.has(pr)) split.set(pr, batch);
+        seenSources.add(pr);
+      }
+    }
     const reserved = reservations(history, repo);
     const active = new Set(board.activeInsights?.map((i) => i.id));
     const statuses = new Map<string, string>();
@@ -514,6 +535,10 @@ export class LoopCycle {
         const row = rows.get(pr);
         if (row?.state === "OPEN") available.set(pr, row.sha);
       }
+      const members = group.turnPRs;
+      const failed = split.get(members[0]);
+      if (failed && members.length > 1 && members.every((pr) => split.get(pr) === failed))
+        group.releaseFailedTurn();
       group.refreshTurn(available, retained);
     }
     const collectOnly = (t: LoopTask) =>
@@ -950,6 +975,7 @@ export class LoopCycle {
         !t.remoteArchived &&
         sourceHeads.has(row.num) &&
         !row.batchId &&
+        !split.has(row.num) &&
         !reserved.has(row.num) &&
         !row.integrated &&
         row.scope?.status === "ok" &&

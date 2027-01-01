@@ -84,3 +84,35 @@ export async function unrelatedWorkflow(api: API, path: string, base: string) {
   ]);
   return !!events.length && events.every((event) => unrelated.has(event));
 }
+
+type CheckRun = {
+  id: number;
+  app?: { id: number };
+  name: string;
+  head_sha: string;
+  status: string;
+  conclusion: string;
+};
+
+// A first page can prove a complete snapshot only when every ID is unique
+// and the count matches. Each caller separately evaluates conclusions.
+export function completeCheckRuns(
+  payload: { total_count: number; check_runs: CheckRun[] },
+  head: string,
+) {
+  const runs = payload?.check_runs;
+  if (!Array.isArray(runs) || payload.total_count !== runs.length || runs.length > 100) return;
+  const seen = new Set<number>();
+  for (const run of runs) {
+    if (
+      !Number.isSafeInteger(run?.id) ||
+      run.id < 1 ||
+      seen.has(run.id) ||
+      run.head_sha !== head ||
+      run.status !== "completed"
+    )
+      return;
+    seen.add(run.id);
+  }
+  return runs;
+}
