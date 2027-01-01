@@ -2014,3 +2014,76 @@ test("manual review --fire rejects alternative syncRepo substitution without que
     else process.env.NIHONGO_RENSHUU_ROUTINE_TOKEN = prevRoutineToken;
   }
 });
+
+test("feedback prefetch caps individual concurrent GitHub requests to maxConcurrent across PRs and repos", async () => {
+  const repos: Repo[] = ["nihongo-renshuu", "spoty-stats"];
+  const maxConcurrent = 5;
+  const pullsByRepo: Record<string, Pull[]> = {
+    "nihongo-renshuu": Array.from({ length: 4 }, (_, idx) =>
+      makePull("nihongo-renshuu", idx + 1, (idx + 1).toString(16).padStart(2, "0").repeat(20)),
+    ),
+    "spoty-stats": Array.from({ length: 4 }, (_, idx) =>
+      makePull("spoty-stats", idx + 11, (idx + 11).toString(16).padStart(2, "0").repeat(20)),
+    ),
+  };
+
+  let prefetchInFlight = 0;
+  let maxPrefetchInFlight = 0;
+  let totalPrefetchRequests = 0;
+  let gateReleased = false;
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = () => {
+      if (gateReleased) return;
+      gateReleased = true;
+      resolve();
+    };
+  });
+
+  const q = new Queue();
+  const request = (async (_url: string, init?: RequestInit) => {
+    const payload = JSON.parse(JSON.parse(String(init?.body)).text);
+    return Response.json({ claude_code_session_id: `session_${payload.pr}` });
+  }) as unknown as typeof fetch;
+
+  const res = await withCycleFetch(
+    repos,
+    (repo) => async (path) => {
+      if (path.startsWith("pulls?state=open")) return pullsByRepo[repo];
+      if (
+        /^issues\/\d+\/comments\?per_page=100$/.test(path) ||
+        /^pulls\/\d+\/reviews\?per_page=100$/.test(path)
+      ) {
+        totalPrefetchRequests++;
+        prefetchInFlight++;
+        if (prefetchInFlight > maxPrefetchInFlight) {
+          maxPrefetchInFlight = prefetchInFlight;
+        }
+        if (prefetchInFlight >= maxConcurrent && !gateReleased) {
+          // Allow any unthrottled sibling Promise.all requests from active PRs to enter
+          // before releasing the barrier so a missing shared request limiter deterministically overshoots.
+          setTimeout(releaseGate, 10);
+        }
+        if (!gateReleased) {
+          await gate;
+        }
+        prefetchInFlight--;
+        return [];
+      }
+      throw Error(`Unexpected path: ${path}`);
+    },
+    request,
+    () =>
+      runBatchReviewCycle({
+        q,
+        repos,
+        maxConcurrent,
+      }),
+  );
+
+  expect(res.ok).toBeTrue();
+  expect(totalPrefetchRequests).toBe(16);
+  expect(res.snapshot.feedback.size).toBe(8);
+  expect(maxPrefetchInFlight).toBe(maxConcurrent);
+  expect(maxPrefetchInFlight).toBeLessThanOrEqual(maxConcurrent);
+});

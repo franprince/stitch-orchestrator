@@ -1,5 +1,5 @@
 import { inspectConcurrency } from "./batch-limits";
-import { mapWithConcurrency } from "./concurrency";
+import { createLimiter, mapWithConcurrency } from "./concurrency";
 import { type API, github, githubCli } from "./github";
 import { collect, type Job, type Pull, type Queue, type Repo, targets } from "./queue";
 import { quota } from "./quota";
@@ -269,8 +269,10 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
     addPrefetch(job);
   }
 
+  const limitPrefetch = createLimiter(maxConcurrent);
   await mapWithConcurrency(toPrefetch, maxConcurrent, async (job) => {
-    const api = clients.get(job.repo)!;
+    const rawApi = clients.get(job.repo)!;
+    const api: API = (path, method, data) => limitPrefetch(() => rawApi(path, method, data));
     try {
       const fb = await githubFeedback(api, { pr: job.num, head_sha: job.sha });
       snapshot.feedback.set(jobKey(job.repo, job.num, job.sha), fb);
