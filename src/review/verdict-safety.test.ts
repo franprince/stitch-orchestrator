@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { sensitivePatch } from "../eligibility";
 import type { Board, LoopTask } from "../loop-api";
 import { LoopRegressions } from "../loop-regression";
 import type { Row } from "../metrics";
@@ -11,9 +12,13 @@ import { routineVote } from "./sessions";
 import { isSafeVerdictReason } from "./verdict-safety";
 import { completeCodex } from "./workstation";
 
+const syntheticTokenReason = ["Revisar con token", ["ghp", "x".repeat(20)].join("_")].join(" ");
+const syntheticBearerReason = ["Revisar con", "Bearer", "x".repeat(24)].join(" ");
+
 const unsafeCases: Array<[string, string]> = [
   ["over 500 characters", "a".repeat(501)],
-  ["secret token (sensitivePatch)", "Revisar con token ghp_1234567890abcdef123456"],
+  ["secret token (sensitivePatch)", syntheticTokenReason],
+  ["bearer token (sensitivePatch)", syntheticBearerReason],
   ["less-than markup", "Evitar <script> en el motivo."],
   ["greater-than markup", "Salida > límite esperado."],
   ["backtick markup", "Revisar `src/app.ts` primero."],
@@ -36,6 +41,11 @@ describe("isSafeVerdictReason", () => {
 
   test("rejects empty strings", () => {
     expect(isSafeVerdictReason("")).toBe(false);
+  });
+
+  test("exercises sensitivePatch with synthetic inputs", () => {
+    expect(sensitivePatch(syntheticTokenReason)).toBe(true);
+    expect(sensitivePatch(syntheticBearerReason)).toBe(true);
   });
 
   for (const [label, reason] of unsafeCases) {
