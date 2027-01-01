@@ -211,3 +211,9 @@ Verified locally with strict Biome checks (`bun run check`), TypeScript (`bun ru
 - [x] Add `#tareas` with the PR path, blocker, resolution and next attempt, leaving existing views unchanged (43).
 - [x] Cover classification, a closed queue, pagination and polling, update the operator guide and run local checks (43).
 - [ ] Fran compares it with Resumen and decides whether it replaces it (43).
+
+## Mobile touch targets
+
+- [x] Define shared `--touch-min: 44px` under `@media (max-width: 760px), (pointer: coarse)` in `src/ui/panel.css` and consume it across `src/ui/panel.css`, `src/ui/processing.css`, and `src/ui/loops.css` (44).
+- [x] Remove mobile shrink rules below `44px` and expand `.loop-row input` checkboxes to `44x44px` hit areas with an `18px` visible box while preserving `16px` mobile input font size and desktop density (44).
+- [x] Add automated CSS contract checks in `src/dashboard-assets.test.ts` and a Playwright mobile viewport audit in `tools/check-mobile-touch-targets.py` covering Resumen, Pull requests, Releases, Loops, and Tareas at `390x844` and `360x844` (44).

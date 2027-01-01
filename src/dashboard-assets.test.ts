@@ -1938,3 +1938,273 @@ test("GET /dashboard/activity returns weak ETag, 304 on unchanged state, and bat
   expect(third.headers.get("etag")).not.toBe(etag);
   expect(perRepoPendingCalls).toBe(0);
 });
+
+test("mobile stylesheets enforce 44px touch targets via shared --touch-min token", () => {
+  const panelCss = readFileSync(join(import.meta.dir, "ui", "panel.css"), "utf8");
+  const processingCss = readFileSync(join(import.meta.dir, "ui", "processing.css"), "utf8");
+  const loopsCss = readFileSync(join(import.meta.dir, "ui", "loops.css"), "utf8");
+
+  expect(panelCss).toContain(
+    "@media (max-width: 760px), (pointer: coarse) {\n  :root {\n    --touch-min: 44px;\n  }",
+  );
+  expect(panelCss).toContain("min-height: var(--touch-min);");
+  expect(panelCss).toContain("min-width: var(--touch-min);");
+  expect(panelCss).not.toContain("min-height: 27px;");
+  expect(panelCss).not.toMatch(/\.actions \.btn\s*\{[^}]*height:\s*38px/);
+  expect(panelCss).not.toContain("min-width: 26px;");
+
+  expect(processingCss).toContain("min-height: var(--touch-min);");
+  expect(processingCss).toContain("min-width: var(--touch-min);");
+  expect(processingCss).not.toContain("height: 32px;");
+
+  expect(loopsCss).toContain("min-height: var(--touch-min);");
+  expect(loopsCss).toContain("min-width: var(--touch-min);");
+  expect(loopsCss).toContain(".loop-row input::before");
+});
+
+test("mobile touch-target audit requires 44px in both dimensions and verifies required selectors at 390px and 360px", () => {
+  const scriptPath = join(import.meta.dir, "..", "tools", "check-mobile-touch-targets.py");
+  const harness = `
+import importlib.util
+import io
+import json
+import sys
+import types
+from contextlib import redirect_stderr, redirect_stdout
+
+script_path = sys.argv[1]
+
+class FakePage:
+    def __init__(self, viewport, scenario):
+        self.vp = viewport
+        self.scenario = scenario
+        self.view = ""
+        self.checked_selectors = []
+
+    def goto(self, url, wait_until=None):
+        self.view = url.split("#", 1)[1] if "#" in url else ""
+
+    def wait_for_timeout(self, ms):
+        pass
+
+    def evaluate(self, script, min_px):
+        small = []
+        target = self.scenario.get("undersized_audit")
+        if target and target["vp"] == self.vp["width"] and target["view"] == self.view:
+            w, h = target["w"], target["h"]
+            if w < min_px or h < min_px:
+                small.append({"tag": "button", "id": "#tiny", "cls": "", "text": "Tiny", "w": w, "h": h})
+        return {
+            "scrollWidth": self.vp["width"],
+            "clientWidth": self.vp["width"],
+            "overflow": False,
+            "small": small,
+            "smallFonts": [],
+        }
+
+    def eval_on_selector_all(self, sel, script, min_px):
+        self.checked_selectors.append((self.vp["width"], self.view, sel))
+        missing = self.scenario.get("missing_required")
+        if missing and missing["vp"] == self.vp["width"] and missing["view"] == self.view and missing["sel"] == sel:
+            return []
+        undersized = self.scenario.get("undersized_required")
+        if undersized and undersized["vp"] == self.vp["width"] and undersized["view"] == self.view and undersized["sel"] == sel:
+            w, h = undersized["w"], undersized["h"]
+            return [{"w": w, "h": h, "ok": w >= min_px and h >= min_px}]
+        return [{"w": 44.0, "h": 44.0, "ok": 44.0 >= min_px and 44.0 >= min_px}]
+
+class FakeContext:
+    def __init__(self, viewport, scenario, pages):
+        self.vp = viewport
+        self.scenario = scenario
+        self.pages = pages
+
+    def new_page(self):
+        page = FakePage(self.vp, self.scenario)
+        self.pages.append(page)
+        return page
+
+    def close(self):
+        pass
+
+class FakeBrowser:
+    def __init__(self, scenario, pages):
+        self.scenario = scenario
+        self.pages = pages
+
+    def new_context(self, viewport):
+        return FakeContext(viewport, self.scenario, self.pages)
+
+    def close(self):
+        pass
+
+def run_scenario(scenario):
+    pages = []
+    pw_mod = types.ModuleType("playwright")
+    sync_mod = types.ModuleType("playwright.sync_api")
+
+    class FakePW:
+        def __enter__(self):
+            class P:
+                class chromium:
+                    @staticmethod
+                    def launch(headless=True):
+                        return FakeBrowser(scenario, pages)
+            return P()
+
+        def __exit__(self, *args):
+            return False
+
+    sync_mod.sync_playwright = lambda: FakePW()
+    pw_mod.sync_api = sync_mod
+    sys.modules["playwright"] = pw_mod
+    sys.modules["playwright.sync_api"] = sync_mod
+
+    spec = importlib.util.spec_from_file_location("check_mobile_touch_targets", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    old_argv = sys.argv
+    sys.argv = [script_path, "--url", "http://127.0.0.1:1/dashboard"]
+    out = io.StringIO()
+    err = io.StringIO()
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            code = mod.main()
+    finally:
+        sys.argv = old_argv
+
+    checked_widths = sorted({w for page in pages for (w, _, _) in page.checked_selectors})
+    return {
+        "min_touch_px": mod.MIN_TOUCH_PX,
+        "audit_js": mod.AUDIT_JS,
+        "code": code,
+        "stderr": err.getvalue(),
+        "checked_widths": checked_widths,
+    }
+
+results = {
+    "baseline": run_scenario({}),
+    "undersized_width_390": run_scenario({"undersized_audit": {"vp": 390, "view": "", "w": 43.5, "h": 44.0}}),
+    "undersized_height_360": run_scenario({"undersized_audit": {"vp": 360, "view": "tareas", "w": 44.0, "h": 43.5}}),
+    "missing_required_390": run_scenario({"missing_required": {"vp": 390, "view": "tareas", "sel": ".task-source"}}),
+    "missing_required_360": run_scenario({"missing_required": {"vp": 360, "view": "tareas", "sel": ".task-source"}}),
+    "undersized_required_360": run_scenario({"undersized_required": {"vp": 360, "view": "loops", "sel": ".loop-row input", "w": 43.5, "h": 44.0}}),
+}
+print(json.dumps(results))
+`;
+
+  const proc = Bun.spawnSync(["python3", "-B", "-c", harness, scriptPath], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(proc.exitCode).toBe(0);
+  const results = JSON.parse(proc.stdout.toString());
+
+  expect(results.baseline.min_touch_px).toBe(44);
+  expect(results.baseline.code).toBe(0);
+  expect(results.baseline.checked_widths).toEqual([360, 390]);
+
+  expect(results.undersized_width_390.code).toBe(1);
+  expect(results.undersized_width_390.stderr).toContain("390x844");
+
+  expect(results.undersized_height_360.code).toBe(1);
+  expect(results.undersized_height_360.stderr).toContain("360x844");
+
+  expect(results.missing_required_390.code).toBe(1);
+  expect(results.missing_required_390.stderr).toContain("390x844");
+  expect(results.missing_required_390.stderr).toContain(".task-source");
+
+  expect(results.missing_required_360.code).toBe(1);
+  expect(results.missing_required_360.stderr).toContain("360x844");
+  expect(results.missing_required_360.stderr).toContain(".task-source");
+
+  expect(results.undersized_required_360.code).toBe(1);
+  expect(results.undersized_required_360.stderr).toContain("360x844");
+  expect(results.undersized_required_360.stderr).toContain(".loop-row input");
+
+  // Also execute the actual AUDIT_JS in JS with a minimal DOM mock to confirm 43.5px fails and 44px passes.
+  const auditFn = new Function("window", "document", `return (${results.baseline.audit_js});`);
+  const runAuditJs = (width: number, height: number) => {
+    const fakeEl = {
+      tagName: "BUTTON",
+      id: "btn",
+      className: "action",
+      innerText: "Guardar",
+      getAttribute: () => null,
+      getBoundingClientRect: () => ({ width, height }),
+      closest: () => null,
+    };
+    const fakeWindow = {
+      getComputedStyle: () => ({
+        display: "inline-flex",
+        visibility: "visible",
+        opacity: "1",
+        fontSize: "16px",
+      }),
+    };
+    const fakeDocument = {
+      querySelectorAll: (sel: string) => (sel === ".search input" ? [] : [fakeEl]),
+      documentElement: { scrollWidth: 360, clientWidth: 360 },
+    };
+    return auditFn(fakeWindow, fakeDocument)(results.baseline.min_touch_px) as {
+      small: Array<{ w: number; h: number }>;
+    };
+  };
+
+  expect(runAuditJs(43.5, 44).small).toHaveLength(1);
+  expect(runAuditJs(44, 43.5).small).toHaveLength(1);
+  expect(runAuditJs(44, 44).small).toHaveLength(0);
+});
+
+function extractMediaBlocks(css: string, query: string): string[] {
+  const blocks: string[] = [];
+  const token = `@media ${query}`;
+  let index = css.indexOf(token);
+  while (index !== -1) {
+    const open = css.indexOf("{", index + token.length);
+    if (open === -1) break;
+    let depth = 1;
+    let i = open + 1;
+    while (i < css.length && depth > 0) {
+      if (css[i] === "{") depth++;
+      else if (css[i] === "}") depth--;
+      i++;
+    }
+    blocks.push(css.slice(open + 1, i - 1));
+    index = css.indexOf(token, i);
+  }
+  return blocks;
+}
+
+test("project cards use a two-column grid on tablets and scope the horizontal strip to phones", () => {
+  const css = uiText("panel.css");
+  const tabletCss = extractMediaBlocks(css, "(max-width: 900px)").join("\n");
+  const phoneCss = extractMediaBlocks(css, "(max-width: 690px)").join("\n");
+
+  expect(css).toMatch(
+    /\.project-cards\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/,
+  );
+  expect(css).toMatch(/\.project-cards\s*>\s*:only-child\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+
+  // Tablet (691px-900px): 2-column grid without horizontal flex strip.
+  expect(tabletCss).toMatch(
+    /\.project-cards\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)[^}]*gap:\s*8px/,
+  );
+  expect(tabletCss).not.toMatch(/\.project-cards\s*\{[^}]*display:\s*flex/);
+  expect(tabletCss).not.toMatch(/\.project-cards\s*\{[^}]*overflow-x:\s*auto/);
+  expect(tabletCss).not.toContain("flex: 0 0 47%");
+  expect(tabletCss).toMatch(/#overview\s+\.board-sub\s*\{[^}]*flex-wrap:\s*wrap/);
+
+  // Phone (<= 690px): horizontal snap-scrolling strip with subtle right-edge fade mask.
+  expect(phoneCss).toMatch(
+    /\.project-cards\s*\{[^}]*display:\s*flex[^}]*overflow-x:\s*auto[^}]*scroll-snap-type:\s*x\s+mandatory[^}]*scrollbar-width:\s*thin[^}]*padding-bottom:\s*4px/,
+  );
+  expect(phoneCss).toMatch(
+    /\.project-cards:has\(>\s*:nth-child\(2\)\)\s*\{[^}]*mask-image:\s*linear-gradient\(/,
+  );
+  expect(phoneCss).toMatch(
+    /\.project-cards\s*>\s*\*\s*\{[^}]*flex:\s*0\s+0\s+89%[^}]*scroll-snap-align:\s*start/,
+  );
+  expect(phoneCss).toMatch(/\.project-cards\s*>\s*:only-child\s*\{[^}]*flex-basis:\s*100%/);
+});

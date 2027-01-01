@@ -1,3 +1,4 @@
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { inspectSource } from "./candidate";
 import { sensitivePatch } from "./eligibility";
@@ -8769,4 +8770,201 @@ test("undated approvals break ties by PR number before the pre-sync limit", asyn
   s.db.run("UPDATE loop_effects SET created=created-500 WHERE id='receipt16'");
   expect((await tick()).slice(0, 2)).toEqual([8, 16]);
   expect((await tick())[0]).toBe(17);
+});
+
+test("recentReviews scopes to active PRs, deduplicates input, respects shadowing and includePCResults", () => {
+  const db = new Database(":memory:");
+  try {
+    const effects = new LoopEffects(db);
+    const now = Date.now();
+    const hour = 3_600_000;
+    const insert = (
+      id: string,
+      pr: number,
+      created: number,
+      state: string,
+      result: Record<string, unknown>,
+    ) => {
+      db.run(
+        "INSERT INTO loop_effects(id,repo,kind,subject,created,attempts,state,result) VALUES(?,?,?,?,?,1,?,?)",
+        [id, repo, "routine-review", `${repo}/${pr}`, created, state, JSON.stringify(result)],
+      );
+    };
+
+    // PR 1: recent Claude pending review
+    insert("r1", 1, now - 60_000, "sent", {
+      pr: 1,
+      sha: head,
+      base,
+      provider: "claude",
+      id: "claude-1",
+    });
+    // PR 2: older (>1h) approved Codex review
+    insert("r2", 2, now - 2 * hour, "sent", {
+      pr: 2,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+      claim: "c".repeat(32),
+      vote: { verdict: "approve" },
+    });
+    // PR 3: recent Codex repair review
+    insert("r3", 3, now - 30_000, "sent", {
+      pr: 3,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+      claim: "c".repeat(32),
+      vote: { verdict: "repair" },
+    });
+    // PR 4: older sent approval shadowed by a newer retry row
+    insert("r4-sent", 4, now - 90_000, "sent", {
+      pr: 4,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+      claim: "c".repeat(32),
+      vote: { verdict: "approve" },
+    });
+    insert("r4-retry", 4, now - 20_000, "retry", {
+      pr: 4,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+    });
+    // PR 5: older sent Claude review shadowed by a newer unknown row
+    insert("r5-sent", 5, now - 80_000, "sent", {
+      pr: 5,
+      sha: head,
+      base,
+      provider: "claude",
+      id: "claude-5",
+    });
+    insert("r5-unknown", 5, now - 10_000, "unknown", {
+      pr: 5,
+      sha: head,
+      base,
+      provider: "claude",
+    });
+    // PR 6: historical approved review not in active PR list
+    insert("r6", 6, now - 3 * hour, "sent", {
+      pr: 6,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+      claim: "c".repeat(32),
+      vote: { verdict: "approve" },
+    });
+    // PR 7: recent failed Codex review (must be excluded even with includePCResults=true)
+    insert("r7", 7, now - 15_000, "sent", {
+      pr: 7,
+      sha: head,
+      base,
+      provider: "codex",
+      purpose: "review",
+      autonomous: true,
+      claim: "c".repeat(32),
+      failed: true,
+      vote: { verdict: "approve" },
+    });
+    // PR 8: older (>1h) approved Claude review
+    insert("r8", 8, now - 2 * hour - 1000, "sent", {
+      pr: 8,
+      sha: head,
+      base,
+      provider: "claude",
+      vote: { verdict: "approve" },
+    });
+
+    // Empty PR list returns [] without querying SQLite.
+    let queries = 0;
+    const origQuery = db.query.bind(db);
+    db.query = ((...args: Parameters<typeof db.query>) => {
+      queries++;
+      return origQuery(...args);
+    }) as typeof db.query;
+    expect(effects.recentReviews(repo, true, [])).toEqual([]);
+    expect(effects.recentReviews(repo, false, new Set())).toEqual([]);
+    expect(queries).toBe(0);
+    db.query = origQuery;
+
+    // Scoped with includePCResults=true deduplicates PRs, includes older approvals and recent PC repairs,
+    // respects retry/unknown shadowing, and omits non-active PR 6 and failed PR 7.
+    const withPC = effects.recentReviews(repo, true, [1, 2, 2, 3, 4, 5, 7, 8, 1]);
+    expect(withPC.map((r) => r.pr)).toEqual([8, 2, 1, 3]);
+    expect(withPC.find((r) => r.pr === 1)?.pending).toBe(1);
+    expect(withPC.find((r) => r.pr === 2)?.approved).toBe(1);
+    expect(withPC.find((r) => r.pr === 2)?.pcResult).toBe(1);
+    expect(withPC.find((r) => r.pr === 3)?.approved).toBe(0);
+
+    // Scoped with includePCResults=false excludes Codex rows and older (>1h) rows.
+    const withoutPC = effects.recentReviews(repo, false, [1, 2, 2, 3, 4, 5, 8]);
+    expect(withoutPC.map((r) => r.pr)).toEqual([1]);
+
+    // Unscoped calls preserve existing semantics.
+    expect(effects.recentReviews(repo, false).map((r) => r.pr)).toEqual([1]);
+    expect(effects.recentReviews(repo, true).map((r) => r.pr)).toEqual([6, 8, 2, 1, 3]);
+  } finally {
+    db.close();
+  }
+});
+
+test("recentReviews uses covering index for scoped calls and created range bound for unscoped non-PC calls", () => {
+  const db = new Database(":memory:");
+  try {
+    const effects = new LoopEffects(db);
+    const origQuery = db.query.bind(db);
+    const explain = (run: () => void) => {
+      let captured: { sql: string; params: SQLQueryBindings[] } | undefined;
+      db.query = ((sql: string) => {
+        const stmt = origQuery(sql);
+        const origAll = stmt.all.bind(stmt);
+        stmt.all = ((...params: SQLQueryBindings[]) => {
+          captured = { sql, params };
+          return origAll(...(params as []));
+        }) as typeof stmt.all;
+        return stmt;
+      }) as typeof db.query;
+      try {
+        run();
+      } finally {
+        db.query = origQuery;
+      }
+      expect(captured).toBeDefined();
+      return origQuery<{ detail: string }, SQLQueryBindings[]>(
+        `EXPLAIN QUERY PLAN ${captured!.sql}`,
+      )
+        .all(...captured!.params)
+        .map((r) => r.detail)
+        .join(" | ");
+    };
+
+    const scopedPCPlan = explain(() => effects.recentReviews(repo, true, [1, 2]));
+    expect(scopedPCPlan).toContain("SEARCH loop_effects USING COVERING INDEX loop_effects_subject");
+    expect(scopedPCPlan).not.toContain("SCAN loop_effects");
+
+    const scopedNonPCPlan = explain(() => effects.recentReviews(repo, false, [1, 2]));
+    expect(scopedNonPCPlan).toContain(
+      "SEARCH loop_effects USING COVERING INDEX loop_effects_subject",
+    );
+    expect(scopedNonPCPlan).not.toContain("SCAN loop_effects");
+
+    const unscopedNonPCPlan = explain(() => effects.recentReviews(repo, false));
+    expect(unscopedNonPCPlan).toContain(
+      "idx_loop_effects_repo_kind_created (repo=? AND kind=? AND created>?)",
+    );
+    expect(unscopedNonPCPlan).not.toContain("SCAN loop_effects");
+  } finally {
+    db.close();
+  }
 });
