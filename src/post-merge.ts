@@ -298,6 +298,28 @@ export async function readPostMerge(
   return { branch, sha, at: Date.now(), runs: original, original: [] };
 }
 
+function pendingWorkflow(run: Workflow) {
+  const pending = (state: State) =>
+    state === "pending" || state === "running" || state === "unknown";
+  return (
+    pending(run.state) ||
+    (run.state === "success" && !run.jobs.length) ||
+    run.jobs.some((job) => pending(job.state))
+  );
+}
+
+// API order can vary between reads. Preserve the original dashboard order.
+function workflowHistory(runs: Workflow[]) {
+  return JSON.stringify(
+    runs
+      .toSorted((a, b) => a.id - b.id)
+      .map((run) => ({
+        ...run,
+        jobs: run.jobs.toSorted((a, b) => a.id - b.id),
+      })),
+  );
+}
+
 export class PostMergeChecks {
   private latest = new Map<string, PostMerge>();
   constructor(
@@ -374,6 +396,33 @@ export class PostMergeChecks {
         }
       }
     }
+  }
+  async poll(repos: string[], publish: string[], activity: import("./activity").Activity) {
+    const previous = new Map(this.latest);
+    await this.refresh(repos, publish);
+    let pending = false;
+    for (const [repo, entry] of this.latest) {
+      const old = previous.get(repo);
+      // Ignore the read time. Only a new revision or a change in CI is news.
+      if (entry.error) {
+        pending = true;
+        if (old?.error?.code !== entry.error.code)
+          activity.record(repo + " · Error al verificar CI después del merge");
+        continue;
+      }
+      if (entry.runs.some(pendingWorkflow)) pending = true;
+      if (
+        !old
+          ? entry.runs.length > 0
+          : old.error ||
+            old.sha !== entry.sha ||
+            old.branch !== entry.branch ||
+            workflowHistory(old.runs) !== workflowHistory(entry.runs) ||
+            workflowHistory(old.original) !== workflowHistory(entry.original)
+      )
+        activity.record(repo + " · CI después del merge actualizado");
+    }
+    return pending ? 180_000 : 300_000;
   }
   snapshot(repos: string[], now = Date.now()): Record<string, PostMerge> {
     return Object.fromEntries(
