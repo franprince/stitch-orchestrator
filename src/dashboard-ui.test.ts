@@ -321,6 +321,7 @@ async function tasksView(
     rollout,
     loops = [],
     background = [],
+    batches = [],
     initialRepo = "",
     withEtags = false,
     timeOfDay = () => "20:00",
@@ -364,6 +365,7 @@ async function tasksView(
     worker: { state: "active", updated: new Date(now).toISOString() },
     usage: { background },
     loops,
+    batches,
   };
   const activityBoard = {
     rows: new Map(),
@@ -422,11 +424,8 @@ async function tasksView(
     },
     icon: () => "",
     link: (_repo: string, _pr: number, ...children: any[]) => node("", ...children),
-    button: (className: string, _label: string, click: () => void, ...children: any[]) => {
-      const b = node(className, ...children);
-      b.onclick = click;
-      return b;
-    },
+    button: (className: string, _label: string, click: () => void, ...children: any[]) =>
+      Object.assign(node(className, ...children), { onclick: click, click }),
     workerForm: () => node("form"),
     stopped: () => false,
     plural: (n: number, one: string, many: string) => (n === 1 ? one : many),
@@ -475,6 +474,16 @@ async function tasksView(
     text: () => clean(view),
     lane: (name: string) => clean(find((n) => n.id === "task-lane-" + name)[0]),
     rows: () => find((n) => n.className.startsWith("task-row")).map(clean),
+    toggleList: (lane = "wait") => {
+      const section = find((n) => n.id === "task-lane-" + lane)[0];
+      find((n) => n.className.includes("task-more"), section)[0].click();
+    },
+    rowNodes: () =>
+      find((n) => n.className.startsWith("task-row")).map((row) => ({
+        text: clean(row),
+        loose: row.className.split(" ").includes("loose"),
+        path: find((n) => n.className === "task-flow", row).length,
+      })),
     steps: () => find((n) => n.attrs["aria-current"] === "step").map(clean),
   };
 }
@@ -525,6 +534,77 @@ test("Tareas says what each PR is doing, what holds it and when it resumes", asy
   expect(view.steps()).toContain("CI · Aprobado, espera CI");
   expect(view.steps()).toContain("Código · Stitch escribe código");
   expect(view.text()).toContain("Sin tareas: idle.");
+});
+
+test("Tareas joins only the PRs of one batch and lists the rest without a shared path", async () => {
+  const queued = "Espera a que termine la integración de #9.";
+  const view = await tasksView(
+    [
+      taskPR(1, "blocked", "Motivo del primero."),
+      taskPR(2, "blocked", "Motivo del segundo."),
+      taskPR(3, "eligible", queued),
+      taskPR(4, "eligible", queued),
+      taskPR(5, "eligible", queued),
+      taskPR(6, "blocked", "Motivo suelto."),
+    ],
+    { batches: [{ repo: "app", prs: [1, 2], state: "checking", started: Date.now() - 60_000 }] },
+  );
+  const rows = view.rowNodes();
+  const batch = rows.filter((row) => row.text.includes("#1"));
+  expect(batch).toHaveLength(1);
+  expect(batch[0].text).toContain("#2");
+  expect(batch[0].text).toContain("Motivo del primero.");
+  expect(batch[0].text).toContain("Motivo del segundo.");
+  expect(batch[0]).toMatchObject({ loose: false, path: 1 });
+  view.toggleList("change");
+  expect(view.lane("change")).toContain("Ver 1 más");
+  view.toggleList("change");
+  expect(view.lane("change")).toContain("Ver menos");
+  const waiting = rows.filter((row) => row.text.includes("#3"));
+  expect(waiting).toHaveLength(1);
+  expect(waiting[0].text).toContain("3 PRs con el mismo estado");
+  expect(waiting[0].text).toContain("#4");
+  expect(waiting[0].text).toContain("#5");
+  expect(waiting[0]).toMatchObject({ loose: true, path: 0 });
+  const single = rows.filter((row) => row.text.includes("#6"));
+  expect(single).toHaveLength(1);
+  expect(single[0]).toMatchObject({ loose: false, path: 1 });
+});
+
+test("Tareas updates batch reasons and keeps owners and unlinked tasks separate", async () => {
+  const view = await tasksView(
+    [taskPR(1, "blocked", "Inicial"), taskPR(2, "manual", "Requiere intervención")],
+    {
+      batches: [{ repo: "app", prs: [1, 2], state: "checking", started: Date.now() }],
+      loops: ["Primera", "Segunda"].map((title) => ({ repo: "app", title, state: "PENDING" })),
+    },
+  );
+  expect(view.lane("you")).toContain("#2");
+  expect(view.lane("change")).toContain("Inicial");
+  expect(view.lane("wait")).not.toContain("PRs con el mismo estado");
+  expect(view.lane("wait")).toContain("Segunda");
+  view.state.rows[0].processing.reason = "Actualizado";
+  await view.timers.shift()?.();
+  expect(view.lane("change")).toContain("Actualizado");
+  expect(view.lane("change")).not.toContain("Inicial");
+});
+
+test("Tareas can collapse and reopen both short and long waiting lists", async () => {
+  for (const count of [2, 7]) {
+    const view = await tasksView(
+      Array.from({ length: count }, (_, i) => taskPR(i + 1, "eligible", "En espera")),
+    );
+    if (count > 4) view.toggleList();
+    expect(view.text()).toContain("#" + count);
+    view.toggleList();
+    expect(view.text()).not.toContain("#" + count);
+    view.toggleList();
+    expect(view.text()).toContain("#" + count);
+    view.toggleList();
+    view.state.rows = view.state.rows.slice(0, 1);
+    await view.timers.shift()?.();
+    expect(view.text()).toContain("#1");
+  }
 });
 
 test("Tareas reports a closed queue with its latest reopening time", async () => {
@@ -618,6 +698,11 @@ test("Tareas toggles Ver N más to Ver menos and back while preserving focus key
   const pending = "Pendiente de verificación antes de enviarlo a la rutina de Claude.";
   const view = await tasksView(
     Array.from({ length: 5 }, (_, i) => taskPR(i + 1, "eligible", pending)),
+    {
+      batches: [
+        { repo: "app", prs: [1, 2, 3, 4, 5], state: "checking", started: Date.now() - 60_000 },
+      ],
+    },
   );
   const toggleBtn = () => view.find((n) => n.className === "task-source task-more")[0];
   const mergeSvg = () => view.find((n) => n.className === "task-merge")[0];
@@ -626,23 +711,26 @@ test("Tareas toggles Ver N más to Ver menos and back while preserving focus key
   expect(view.clean(toggleBtn())).toBe("Ver 2 más");
   const focusKey = toggleBtn().dataset.focusKey;
   expect(focusKey).toMatch(/^task:more:/);
-  expect(mergeSvg().children).toHaveLength(4);
+  expect(toggleBtn().attrs["aria-expanded"]).toBe("false");
+  expect(mergeSvg().children).toHaveLength(3);
   expect(view.lane("wait")).not.toContain("#4");
   expect(view.lane("wait")).not.toContain("#5");
 
-  // Expanding shows all 5 PRs plus Ver menos with the same focusKey and 6 merge paths.
+  // Expanding shows all 5 PRs plus Ver menos with the same focusKey and 5 merge paths.
   toggleBtn().onclick();
   expect(view.clean(toggleBtn())).toBe("Ver menos");
   expect(toggleBtn().dataset.focusKey).toBe(focusKey);
-  expect(mergeSvg().children).toHaveLength(6);
+  expect(toggleBtn().attrs["aria-expanded"]).toBe("true");
+  expect(mergeSvg().children).toHaveLength(5);
   expect(view.lane("wait")).toContain("#4");
   expect(view.lane("wait")).toContain("#5");
 
-  // Collapsing returns to 3 PRs plus Ver 2 más and 4 merge paths.
+  // Collapsing returns to 3 PRs plus Ver 2 más and 3 merge paths.
   toggleBtn().onclick();
   expect(view.clean(toggleBtn())).toBe("Ver 2 más");
   expect(toggleBtn().dataset.focusKey).toBe(focusKey);
-  expect(mergeSvg().children).toHaveLength(4);
+  expect(toggleBtn().attrs["aria-expanded"]).toBe("false");
+  expect(mergeSvg().children).toHaveLength(3);
   expect(view.lane("wait")).not.toContain("#4");
   expect(view.lane("wait")).not.toContain("#5");
 });
@@ -1620,4 +1708,33 @@ test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and
   } finally {
     spy.mockRestore();
   }
+});
+
+test("settings modal CSS top-aligns settings-grid fields and adds subtle scroll cues", () => {
+  const css = uiText("panel.css");
+  expect(css).toMatch(/\.settings-grid\s*\{[^}]*align-items:\s*start;/s);
+  expect(css).toMatch(/\.settings-grid\s+\.setting\s*\{[^}]*align-content:\s*start;/s);
+  expect(css).toMatch(
+    /\.dialog-body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--border\)\s+transparent;/s,
+  );
+  expect(css).toMatch(
+    /\.service-panel:not\(\[hidden\]\)\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--border\)\s+transparent;/s,
+  );
+  expect(css).toMatch(
+    /\.dialog-body:not\(:has\(\.resolution-panel\s+\.dialog-actions\)\)::after,\s*\.service-panel:not\(\[hidden\]\):not\(:has\(\.review-controls\)\)::after\s*\{[^}]*position:\s*sticky;[^}]*pointer-events:\s*none;/s,
+  );
+  expect(css).toMatch(
+    /@media\s*\(max-height:\s*560px\)\s*\{[\s\S]*dialog\s+\.dialog-body:not\(:has\(\.resolution-panel\s+\.dialog-actions\)\)::after,\s*dialog\s+\.service-panel:not\(\[hidden\]\):not\(:has\(\.review-controls\)\)::after\s*\{\s*display:\s*none;\s*\}/,
+  );
+});
+
+test("service modal titleForTab keeps Configuración on projects, limits, and pause tabs", () => {
+  const js = uiText("panel.js");
+  const match = js.match(/const titleForTab = \(id\) => ([^;]+);/);
+  expect(match).not.toBeNull();
+  const titleForTab = new Function("id", `return (${match?.[1]});`) as (id: string) => string;
+  expect(titleForTab("status")).toBe("Estado del servicio");
+  expect(titleForTab("projects")).toBe("Configuración");
+  expect(titleForTab("limits")).toBe("Configuración");
+  expect(titleForTab("pause")).toBe("Configuración");
 });
