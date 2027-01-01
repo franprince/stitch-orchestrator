@@ -135,85 +135,37 @@ function createLoopPanel() {
     onSuccess?.(r.data);
     if (location.hash === "#loops") display();
   }
-  async function retryConsultation(p, s, btn) {
+  async function runInlineLoopMutation({
+    button,
+    siblings = [],
+    busyContent,
+    idleContent,
+    isDisabled = () => false,
+    buildBody,
+    onSuccess,
+  }) {
     if (saving || !board) return;
     saving = true;
     let needsRefresh = false;
-    const label = "Reintentar consulta";
-    const restoreButton = () => {
-      if (!btn?.isConnected) return;
-      btn.replaceChildren(icon("refresh"), label);
-      btn.disabled = false;
-    };
-    if (btn) {
-      btn.disabled = true;
-      btn.replaceChildren(icon("refresh"), "Reintentando…");
-    }
-    try {
-      const body = new URLSearchParams({
-        action: "retry",
-        revision: String(board.revision),
-        pick: s.key,
-        confirm: "retry:" + s.key,
-      });
-      await postLoopMutation(body, {
-        onStale() {
-          needsRefresh = true;
-          loopNotice(
-            "Cambió el estado del panel. Actualizá los loops antes de volver a intentar.",
-            true,
-          );
-        },
-        onSuccess() {
-          loopNotice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
-        },
-      });
-    } catch {
-      restoreButton();
-      loopNotice(
-        "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a intentar.",
-        true,
-      );
-    } finally {
-      saving = false;
-    }
-    if (needsRefresh) {
-      await refresh();
-      restoreButton();
-    }
-  }
-  async function mutateDismissal(action, p, d, btn, { closeDetail = false, siblings = [] } = {}) {
-    if (saving || !board || !p.ready || p.readOnly) return;
-    saving = true;
-    let needsRefresh = false;
-    const isRetry = action === "retry_dismissal";
-    const controls = siblings.length ? siblings : btn ? [btn] : [];
+    const controls = siblings.length ? siblings : button ? [button] : [];
     const restoreControls = () => {
+      const disabled = isDisabled();
       for (const control of controls) {
         if (!control?.isConnected) continue;
-        control.disabled = !p.ready || !!p.readOnly || !!error;
+        control.disabled = disabled;
       }
-      if (btn?.isConnected) {
-        if (isRetry) btn.replaceChildren(icon("refresh"), "Reintentar descarte");
-        else btn.replaceChildren("Ocultar aviso");
+      if (button?.isConnected) {
+        button.replaceChildren(...idleContent());
       }
     };
     for (const control of controls) {
       if (control) control.disabled = true;
     }
-    if (btn) {
-      if (isRetry) btn.replaceChildren(icon("refresh"), "Reintentando…");
-      else btn.replaceChildren("Ocultando…");
+    if (button) {
+      button.replaceChildren(...busyContent());
     }
     try {
-      const body = new URLSearchParams({
-        action,
-        revision: String(board.revision),
-        repo: p.repo,
-        insight: d.insight,
-        confirm: action + ":" + p.repo + ":" + d.insight,
-      });
-      await postLoopMutation(body, {
+      await postLoopMutation(buildBody(), {
         onStale() {
           needsRefresh = true;
           loopNotice(
@@ -221,14 +173,7 @@ function createLoopPanel() {
             true,
           );
         },
-        onSuccess() {
-          if (closeDetail) $("detail")?.close?.();
-          loopNotice(
-            isRetry
-              ? "Descarte reencolado para " + p.repo + ". El worker volverá a intentarlo."
-              : "Aviso de descarte ocultado para " + p.repo + ".",
-          );
-        },
+        onSuccess,
       });
     } catch {
       restoreControls();
@@ -243,6 +188,50 @@ function createLoopPanel() {
       await refresh();
       restoreControls();
     }
+  }
+  async function retryConsultation(p, s, btn) {
+    await runInlineLoopMutation({
+      button: btn,
+      busyContent: () => [icon("refresh"), "Reintentando…"],
+      idleContent: () => [icon("refresh"), "Reintentar consulta"],
+      buildBody: () =>
+        new URLSearchParams({
+          action: "retry",
+          revision: String(board.revision),
+          pick: s.key,
+          confirm: "retry:" + s.key,
+        }),
+      onSuccess() {
+        loopNotice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
+      },
+    });
+  }
+  async function mutateDismissal(action, p, d, btn, { closeDetail = false, siblings = [] } = {}) {
+    if (!p.ready || p.readOnly) return;
+    const isRetry = action === "retry_dismissal";
+    await runInlineLoopMutation({
+      button: btn,
+      siblings,
+      busyContent: () => (isRetry ? [icon("refresh"), "Reintentando…"] : ["Ocultando…"]),
+      idleContent: () => (isRetry ? [icon("refresh"), "Reintentar descarte"] : ["Ocultar aviso"]),
+      isDisabled: () => !p.ready || !!p.readOnly || !!error,
+      buildBody: () =>
+        new URLSearchParams({
+          action,
+          revision: String(board.revision),
+          repo: p.repo,
+          insight: d.insight,
+          confirm: action + ":" + p.repo + ":" + d.insight,
+        }),
+      onSuccess() {
+        if (closeDetail) $("detail")?.close?.();
+        loopNotice(
+          isRetry
+            ? "Descarte reencolado para " + p.repo + ". El worker volverá a intentarlo."
+            : "Aviso de descarte ocultado para " + p.repo + ".",
+        );
+      },
+    });
   }
   function dismissalRecoveryButtons(p, d, { detail = false } = {}) {
     if (d.state !== "REFUSED" && d.state !== "UNKNOWN") return [];
