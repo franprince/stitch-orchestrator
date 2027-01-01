@@ -165,3 +165,7 @@ Fran requested compact project cards above a single list and then clarified that
 
 47. An open Dependabot PR excluded by a human hold can settle. A failed read or another pending candidate still needs the short interval. Keep bounded reconciliation and stop scheduling reads when another flow takes the project. For post-merge checks, treat missing jobs on a successful workflow and unconfirmed or running jobs as pending. Reordering the same jobs must leave history unchanged.
 48. Record accepted manual Loop requests once, including sync and cancellation. Exclude rejected, stale and throttled requests. Report failures at verification or submission without sensitive details. Distinguish board read recovery from task changes. Record changes to a release wait even within one phase. Keep the operator guide and dashboard in sync about the GitHub history requirement.
+
+## Loop history across planning passes
+
+49. Both worker roles compare successive remote boards before local planning annotates tasks. Identical reads with local progress or a transient read failure yield no task update. Retain real changes, failures, recoveries and manual events.

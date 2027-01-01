@@ -111,3 +111,7 @@ Use the shared service scheduler in both roles. Derive the next delay from local
 For 47–48, aggregate retry signals from bounded Dependabot reads, compare post-merge jobs by identity and use job evidence to select the interval. Record manual Loop outcomes and operation errors at the point of acceptance or failure. Track board read errors separately. Compare release wait reasons and messages without exposing arbitrary text. Cover the cases with fixture tests, including conflicting and concurrent signals, and check both help surfaces.
 
 For the task view grouping in 43, key a group by the active batch from the activity snapshot when the PR belongs to one, and by the wait reason otherwise. Render the second kind without the merge lines or the step path. Add the tab to the shared navigation markup, which already marks the current section. Cover both kinds of row and a single PR in `src/dashboard-ui.test.ts`.
+
+## Loop history across planning passes
+
+Capture the remote work signature at read time. Preserve it on failure and exercise the full Loop cycle with repeated fresh copies of a board.

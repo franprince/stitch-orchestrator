@@ -8,7 +8,7 @@ import { claimGroup, declineThermal, releaseGroup, requests } from "./pc-queue";
 import { type Approved, combinedTree, compatible, ProjectBatch } from "./project-batch";
 import { recordSourceCheck } from "./project-evidence";
 import { occupiedSlots, projectUsage, reserveProject } from "./project-planner";
-import { publishSelection } from "./project-publication";
+import { absentSelection, publishSelection, unconfirmedSelection } from "./project-publication";
 import { removeProjects } from "./project-registry";
 import { fullName, Queue } from "./queue";
 import { ReviewControls } from "./quota";
@@ -1219,4 +1219,71 @@ test("reobserving source CI after a restart protects its peers without renewing 
   expect(poll(now + 2)).toEqual([8, 9]);
   recordSourceCheck(s.db, repo, 8, sha(8), false);
   expect(poll(now + 3)).toEqual([]);
+});
+
+test("Loop groups compatible sources through the configured limit while keeping the anchor", () => {
+  const list = Array.from({ length: 16 }, (_, i) => ({
+    item: {
+      pr: i + 8,
+      head_sha: sha(i + 8),
+      paths: ["src/" + i + ".ts"],
+      lines: 10,
+      branch: "stitch/t" + i,
+    },
+    base,
+  }));
+  expect(compatible(list, 15, true)).toEqual(list.slice(0, 15));
+  expect(compatible(list, 5, true)).toEqual(list.slice(0, 5));
+  list[1].item.paths = list[0].item.paths;
+  expect(compatible(list.slice(0, 6), 6, true)).toEqual([list[0], ...list.slice(2, 6)]);
+  list[0].item.paths = [];
+  expect(compatible(list, 5, true)).toHaveLength(0);
+});
+
+test("unconfirmed selections recover through 15 sources with bounded reads and live heads", async () => {
+  const items = Array.from({ length: 15 }, (_, i) => ({
+    pr: i + 8,
+    head_sha: sha(i + 8),
+    paths: ["src/" + i + ".ts"],
+    branch: "stitch/task-" + i,
+    lines: 10,
+  }));
+  const batch = {
+    id: "d".repeat(32),
+    started: Date.now() - 300001,
+    repo,
+    state: "waiting" as const,
+    selected: true as const,
+    message: unconfirmedSelection,
+    attempt: 1,
+    items,
+    base_sha: base,
+  };
+  const branch = "stitch/integration-" + batch.id;
+  let active = 0,
+    peak = 0;
+  let changed = false;
+  const api: API = async (path) => {
+    if (!path.startsWith("pulls/")) return [];
+    const n = Number(path.slice(6));
+    const item = items[n - 8];
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    return {
+      number: n,
+      state: "open",
+      merged: false,
+      labels: [],
+      draft: false,
+      head: { ref: item.branch, sha: changed && n === 22 ? sha(88) : item.head_sha, repo: origin },
+      base: { ref: "develop", sha: n === 22 ? sha(55) : base },
+    };
+  };
+  expect(await absentSelection(api, batch, branch)).toBeTrue();
+  expect(peak).toBeLessThanOrEqual(5);
+  changed = true;
+  expect(await absentSelection(api, batch, branch)).toBeFalse();
+  changed = false;
+  expect(await absentSelection(api, { ...batch, items: [...items, items[0]] }, branch)).toBeFalse();
 });

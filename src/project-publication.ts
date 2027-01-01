@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
+import { inspectConcurrency, maxBatchSize } from "./batch-limits";
 import { changesRequested, writablePR } from "./candidate";
+import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type API, publicationAccess } from "./github";
 import { singlePRWorkflow } from "./onboard";
@@ -76,7 +78,7 @@ export async function publishSelection(
   ]);
   if (
     !head ||
-    !(await Promise.all(sources.map((s) => s.check()))).every(Boolean) ||
+    !(await mapWithConcurrency(sources, inspectConcurrency, (s) => s.check())).every(Boolean) ||
     !(await live())
   )
     return;
@@ -134,7 +136,7 @@ export async function absentSelection(api: API, b: Batch, branch: string) {
     !Number.isSafeInteger(b.started) ||
     Date.now() - b.started < 300000 ||
     !b.items.length ||
-    b.items.length > 4 ||
+    b.items.length > maxBatchSize ||
     b.items.some((i) => i.queuedReview || !i.branch?.startsWith("stitch/") || !oid.test(i.head_sha))
   )
     return false;
@@ -143,7 +145,7 @@ export async function absentSelection(api: API, b: Batch, branch: string) {
     api("pulls?state=all&head=" + GITHUB_OWNER + ":" + branch),
   ]);
   if (!Array.isArray(refs) || refs.length || !Array.isArray(prs) || prs.length) return false;
-  const pulls = await Promise.all(b.items.map((i) => api("pulls/" + i.pr)));
+  const pulls = await mapWithConcurrency(b.items, inspectConcurrency, (i) => api("pulls/" + i.pr));
   return (
     pulls.every((p, index) => {
       const item = b.items[index];
