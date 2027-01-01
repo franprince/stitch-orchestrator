@@ -6,6 +6,7 @@ import { approvedBatch, batchBranch } from "./pc-ci";
 import type { Processing } from "./processing";
 import { collect, fullName, type Pull, type Repo } from "./queue";
 import { integrationId } from "./review/contract";
+import { blocked, manual } from "./review/progress";
 import { oid } from "./review-patch";
 import { type Batch, resultError, type Worker } from "./worker";
 
@@ -154,9 +155,6 @@ async function delivered(b: Batch, history: Batch[], api: API) {
   );
   return !undelivered;
 }
-
-const manual = (reason: string): Processing => ({ status: "manual", reason });
-const blocked = (reason: string): Processing => ({ status: "blocked", reason });
 
 // Older workers could mark an integration superseded before reserving
 // its replacement. Only an approved original source can leave that state.

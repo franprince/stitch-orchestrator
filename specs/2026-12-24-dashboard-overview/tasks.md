@@ -210,6 +210,7 @@ Verified locally with strict Biome checks (`bun run check`), TypeScript (`bun ru
 
 - [x] Add `#tareas` with the PR path, blocker, resolution and next attempt, leaving existing views unchanged (43).
 - [x] Cover classification, a closed queue, pagination and polling, update the operator guide and run local checks (43).
+- [x] Add immediate `#tareas` reload on manual refresh / tab refocus (awaiting in-flight loads while holding `aria-busy`), **Reintentar** recovery on feed-failure alerts (retrying both PR rows and offline activity via `activityBoard.poll`), and **Ver menos** collapse on expanded PR groups with unit tests and operator docs (43).
 - [ ] Fran compares it with Resumen and decides whether it replaces it (43).
 
 ## Mobile touch targets
