@@ -850,19 +850,15 @@ test("notifyPolicy and syncPolicies recheck cooldown, pause, and import removal 
   // Cooldown activated during verifyWritable
   const db1 = makeLoopsDb();
   const t0 = 5_000_000;
-  const r1 = await notifyPolicy(
-    db1,
-    "app-1",
-    "ws-1",
-    "AQ.key",
+  const r1 = await notifyPolicy(db1, "app-1", "ws-1", "AQ.key", {
     request,
-    t0,
-    async () => {
+    now: t0,
+    verifyWritable: async () => {
       recordStitchBackoff(db1, t0, 600_000);
       return true;
     },
-    () => true,
-  );
+    canSend: () => true,
+  });
   expect(r1).toBe("pending");
   expect(posts).toBe(0);
   expect(db1.query("SELECT * FROM policies").all()).toEqual([]);
@@ -986,12 +982,15 @@ test("notifyPolicy records loop_backoff on 429 and skips requests while cooldown
     });
   }) as unknown as typeof fetch;
 
-  const first = await notifyPolicy(db, "nihongo-renshuu", "ws-1", "AQ.key", request, now);
+  const first = await notifyPolicy(db, "nihongo-renshuu", "ws-1", "AQ.key", { request, now });
   expect(first).toBe("retry");
   expect(stitchBackoffUntil(db, now)).toBe(now + 180_000);
   expect(calls).toBe(1);
 
-  const second = await notifyPolicy(db, "nihongo-renshuu", "ws-1", "AQ.key", request, now + 60_000);
+  const second = await notifyPolicy(db, "nihongo-renshuu", "ws-1", "AQ.key", {
+    request,
+    now: now + 60_000,
+  });
   expect(second).toBe("pending");
   expect(calls).toBe(1);
 });

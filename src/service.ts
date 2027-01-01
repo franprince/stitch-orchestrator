@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { mapWithConcurrency } from "./concurrency";
 import { coordinateWork } from "./coordinate-work";
 import { Dashboard } from "./dashboard";
-import { Dependencies } from "./dependabot";
+import { Dependencies, dependencyRetryMs } from "./dependabot";
 import { projectAPI } from "./github";
 import { statusResponse } from "./health";
 import { ServiceLifecycle } from "./lifecycle";
@@ -252,6 +252,8 @@ if (cmd === "refresh-release") {
     process.env,
   );
   dependencies.draining = draining;
+  dependencies.activity = worker.activity;
+  releases.activity = worker.activity;
   coordinateWork(worker, releases, dependencies, panel.loops, () => panel.reviewOwner());
   if (panel.loopApps?.unified)
     worker.turns.planner = {
@@ -276,11 +278,11 @@ if (cmd === "refresh-release") {
   panel.loops?.poll();
   const dependenciesTask = lifecycle.schedule({
     name: "dependencies",
-    intervalMs: 45_000,
+    intervalMs: dependencyRetryMs,
     run: () =>
-      worker.activity.run("Revisar actualizaciones de Dependabot", async () => {
+      worker.activity.poll("Revisar actualizaciones de Dependabot", async () => {
         try {
-          await dependencies.tick(
+          return await dependencies.tick(
             (r) =>
               releases.listActive().some((x) => x.repo === r && publishing(x)) ||
               worker.findActive().some((b) => b.repo === r) ||
@@ -289,6 +291,7 @@ if (cmd === "refresh-release") {
         } catch {
           worker.activity.record("Dependabot · Comprobación aplazada");
           console.warn("Dependabot scan deferred");
+          return undefined;
         }
       }),
   });
@@ -297,9 +300,9 @@ if (cmd === "refresh-release") {
     name: "post-merge",
     intervalMs: 180_000,
     run: () =>
-      worker.activity.run("Verificar CI después del merge", async () => {
-        await panel.postMerge.refresh(panel.scopes, releaseRepos);
-      }),
+      worker.activity.poll("Verificar CI después del merge", () =>
+        panel.postMerge.poll(panel.scopes, releaseRepos, worker.activity),
+      ),
   });
   if (configured && panel.login.ready) void postMergeTask.start();
   // Background work is independent from the release/CI cycle.
@@ -313,7 +316,7 @@ if (cmd === "refresh-release") {
     name: "onboard",
     intervalMs: 600_000,
     run: () =>
-      worker.activity.run("Configurar proyectos importados", async () => {
+      worker.activity.poll("Configurar proyectos importados", async () => {
         for (const r of additions) {
           if (lifecycle.isStopping || draining()) return;
           if (stopped(r)) continue;
@@ -323,6 +326,7 @@ if (cmd === "refresh-release") {
               const moved = await prepareRepository(r, worker.client(r));
               prepared.set(r, moved.length);
               preparedRepos.add(r);
+              worker.activity.record(r + " · Proyecto configurado");
               console.log("Onboarded", r, moved);
             }
             const ready = routinesReady(r, process.env);
@@ -334,16 +338,11 @@ if (cmd === "refresh-release") {
               writers.push(r);
             if (writeStopped(r)) continue;
             const ws = resolvedWorkspace(r);
-            const delivery = await notifyPolicy(
-              worker.q.db,
-              r,
-              ws,
-              token,
-              fetch,
-              undefined,
-              () => verifyWritable(r, ws),
-              () => !writeStopped(r) && resolvedWorkspace(r) === ws,
-            );
+            const delivery = await notifyPolicy(worker.q.db, r, ws, token, {
+              verifyWritable: () => verifyWritable(r, ws),
+              canSend: () => !writeStopped(r) && resolvedWorkspace(r) === ws,
+              activity: worker.activity,
+            });
             panel.onboarding[r] = {
               status: "ok",
               routinesReady: ready,
@@ -356,6 +355,7 @@ if (cmd === "refresh-release") {
               status: "error",
               errorCode: classifyOnboardingError(e),
             };
+            worker.activity.record(r + " · Error al configurar el proyecto");
             console.warn("Onboarding", r, raw);
           }
         }
@@ -365,7 +365,7 @@ if (cmd === "refresh-release") {
     name: "reconcile-pulls",
     intervalMs: 300_000,
     run: () =>
-      worker.activity.run("Revisar destinos de PRs e integraciones anteriores", async () => {
+      worker.activity.poll("Revisar destinos de PRs e integraciones anteriores", async () => {
         if (draining()) return;
         await mapWithConcurrency(
           [...writers],
@@ -375,8 +375,12 @@ if (cmd === "refresh-release") {
             try {
               if (stopped(r)) return;
               const moved = await retarget(r, worker.client(r));
-              if (moved.length) console.log("Stitch fallback", r, "main -> develop", moved);
+              if (moved.length) {
+                worker.activity.record(r + " · PRs redirigidos a develop · " + moved.length);
+                console.log("Stitch fallback", r, "main -> develop", moved);
+              }
             } catch (e) {
+              worker.activity.record(r + " · Error al revisar destinos de PRs");
               console.warn(
                 "Cannot route Stitch PRs",
                 r,
@@ -386,8 +390,14 @@ if (cmd === "refresh-release") {
             try {
               if (lifecycle.isStopping) return;
               const closed = await maintainPulls(worker, r);
-              if (closed.length) console.log("Retired superseded integrations", r, closed);
+              if (closed.length) {
+                worker.activity.record(
+                  r + " · Integraciones anteriores cerradas · " + closed.length,
+                );
+                console.log("Retired superseded integrations", r, closed);
+              }
             } catch {
+              worker.activity.record(r + " · Mantenimiento de PRs aplazado");
               console.warn("PR maintenance deferred", r);
             }
           },
@@ -402,7 +412,10 @@ if (cmd === "refresh-release") {
             Boolean(worker.projectCIWait(r)) ||
             worker.findActive().some((b) => b.repo === r),
           onEnqueued: () => panel.wake(),
-          onError: (r) => console.warn("Release maintenance deferred", r),
+          onError: (r) => {
+            worker.activity.record(r + " · Mantenimiento de releases aplazado");
+            console.warn("Release maintenance deferred", r);
+          },
         });
       }),
   });
@@ -411,7 +424,7 @@ if (cmd === "refresh-release") {
     name: "feedback",
     intervalMs: 300_000,
     run: () =>
-      worker.activity.run("Sincronizar políticas y comentarios de Stitch", async () => {
+      worker.activity.poll("Sincronizar políticas y comentarios de Stitch", async () => {
         if (draining()) return;
         const policyRepos = panel.scopes.filter((r) => r !== ownRepo);
         await syncPolicies({
@@ -422,11 +435,13 @@ if (cmd === "refresh-release") {
           verifyImportedWritable: verifyWritable,
           token,
           stopped: writeStopped,
+          activity: worker.activity,
         });
         if (lifecycle.isStopping) return;
         await sweepFeedback(worker.q.db, panel.scopes, resolvedWorkspace, token, {
           request: fetch,
           stopped: writeStopped,
+          activity: worker.activity,
           verifyWritable,
         });
       }),
@@ -439,7 +454,7 @@ if (cmd === "refresh-release") {
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Discover PRs for every import, regardless of integration capabilities.
     panel.metrics.activity = worker.activity;
-    void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
+    void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? "loop" : "standard");
   }
   const releaseHistory =
     process.env.GITHUB_TOKEN && panel.login.ready
@@ -474,20 +489,37 @@ if (cmd === "refresh-release") {
     "Nightly 23:00 America/Argentina/Buenos_Aires",
     releaseRepos.join(","),
   );
+  const pauses = {
+    unconfigured: [
+      "Faltan credenciales o proyectos",
+      "Paused: credentials or enabled repositories missing",
+    ],
+    paused: ["Pausa global", "Worker tick skipped: global pause active"],
+  };
+  let lastPause: keyof typeof pauses | undefined;
+  let lastCycle: string | undefined;
   const mainTask = lifecycle.schedule({
     name: "worker",
     intervalMs: 120_000,
     run: async () => {
       let delay = 120_000;
       try {
-        if (!configured) {
-          worker.activity.record("Ciclo omitido · Faltan credenciales o proyectos");
-          console.log("Paused: credentials or enabled repositories missing");
-        } else if (worker.controls.stopped("*")) {
-          worker.activity.record("Ciclo omitido · Pausa global");
-          console.log("Worker tick skipped: global pause active");
+        const pause = !configured
+          ? "unconfigured"
+          : worker.controls.stopped("*")
+            ? "paused"
+            : undefined;
+        if (pause) {
+          if (lastPause !== pause) {
+            const [description, diagnostic] = pauses[pause];
+            worker.activity.record("Ciclo omitido · " + description);
+            console.log(diagnostic);
+            lastPause = pause;
+            lastCycle = undefined;
+          }
         } else {
-          await worker.activity.run("Comprobar releases y despliegues", () =>
+          lastPause = undefined;
+          await worker.activity.poll("Comprobar releases y despliegues", () =>
             releases.tick(releaseRepos),
           );
           if (lifecycle.isStopping) return delay;
@@ -498,30 +530,23 @@ if (cmd === "refresh-release") {
               releaseRepos.includes(x.repo) &&
               !stopped(x.repo),
           );
-          await worker.activity.run("Procesar lotes de integración", () =>
+          await worker.activity.poll("Procesar lotes de integración", () =>
             worker.tick(writers, panel.participants),
           );
           if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
           const budget = worker.budget(panel.participants);
-          if (panel.loopApps) {
-            const usage = projectUsage(worker.q.db);
-            budget.activeRepos = usage.active.map((p) => p.repo);
-            console.log("Planner projects", JSON.stringify(usage));
-          }
+          const usage = panel.loopApps && projectUsage(worker.q.db);
+          if (usage) budget.activeRepos = usage.active.map((p) => p.repo);
           delay = worker.delayMs(panel.participants, releasePending, budget);
-          worker.activity.record(
-            "Ciclo terminado · " +
-              budget.activeRepos.length +
-              "/" +
-              budget.parallelBatches +
-              " turnos en uso · Próximo ciclo previsto en " +
-              (mainTask.isWakeRequested() ? 0 : delay / 1000) +
-              " s",
-          );
-          console.log(
-            "Worker tick complete",
-            JSON.stringify({ ...budget, nextDelayMs: mainTask.isWakeRequested() ? 0 : delay }),
-          );
+          const cycle = JSON.stringify({
+            ...budget,
+            nextDelayMs: mainTask.isWakeRequested() ? 0 : delay,
+          });
+          if (cycle !== lastCycle) {
+            if (usage) console.log("Planner projects", JSON.stringify(usage));
+            console.log("Worker tick complete", cycle);
+            lastCycle = cycle;
+          }
         }
       } catch (e) {
         worker.activity.record("Error en el ciclo del worker");

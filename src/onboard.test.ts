@@ -153,8 +153,8 @@ test("policy supports API key and OAuth, retries rejected authorization and neve
     if (calls === 3) throw Error("timeout");
     return Response.json({});
   }) as unknown as typeof fetch;
-  const send = (r = repo) => notifyPolicy(db, r, "test", "AQ.mock", post);
-  expect(await notifyPolicy(db, repo, "", "AQ.mock", post)).toBe("pending");
+  const send = (r = repo) => notifyPolicy(db, r, "test", "AQ.mock", { request: post });
+  expect(await notifyPolicy(db, repo, "", "AQ.mock", { request: post })).toBe("pending");
   expect(await send()).toBe("retry");
   expect(await send()).toBe("sent");
   expect(await send()).toBe("sent");
