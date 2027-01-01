@@ -118,17 +118,13 @@ export function releaseSelection(state: BatchState, pr: number, sha: string, now
 
 // A new Stitch task would occupy the project before the selected PR's
 // next poll. Keep existing reviews and CI eligible during the reservation.
-export function hasIndividualTurn(
-  db: Database,
-  repo: string,
-  workspace?: string,
-  now = Date.now(),
-) {
+export function hasReviewTurn(db: Database, repo: string, workspace?: string, now = Date.now()) {
   if (!workspace) return false;
   const state = batchState(db, repo, workspace);
   if (!state) return false;
   const selected = state.separate?.[0];
-  return !!selected && !individualExpired(selected, state.since, now);
+  if (selected) return !individualExpired(selected, state.since, now);
+  return !!state.turn?.some((m) => now - m.since < individualMs || hasPending(m));
 }
 
 type Candidate = Pick<Approved, "item" | "base">;
@@ -326,6 +322,9 @@ export class ProjectBatch {
   yielded(pr: number) {
     return this.expired.has(pr);
   }
+  retainedTurn(pr: number) {
+    return this.retained.has(pr);
+  }
   // Reconcile each operation independently. Completing a review releases
   // its protection without clearing a pending check or an uncertain merge.
   setPending(pr: number, sha: string, operation: Pending, active: boolean, observed = this.now) {
@@ -454,6 +453,17 @@ export class ProjectBatch {
     this.lockTurn(selection);
     this.save();
     return "selected";
+  }
+  releaseFailedTurn(items: Item[]) {
+    const turn = this.state.turn;
+    if (
+      !this.integrating &&
+      this.current() &&
+      turn &&
+      turn.length === items.length &&
+      turn.every((m) => !hasPending(m) && items.some((item) => matches(m, item)))
+    )
+      this.setTurn([]);
   }
   leaveTurn(pr: number) {
     if (this.current() && this.state.turn?.some((m) => m.pr === pr))

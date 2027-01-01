@@ -187,3 +187,8 @@ With a batch size of four and the default threshold, nine open sources allow an 
 ## Scope retries after routine errors
 
 On both workers, wait five minutes after a scope routine throws for the same evidence. Preserve the wait on restart, allow changed inputs immediately and keep the normal collection interval for a pending vote. A failed call grants no approval.
+
+## Keep eligible projects moving
+
+38. Fran wants four projects progressing together when four are eligible. Use the configured project limit on both workers. Start no new automatic Stitch task over a live selection, including a batch still collecting reviews. Existing tasks, manual controls, active checks and uncertain writes keep their protections. A protected PR that needs a branch update can request it before reconstructing concurrent edits for review. Incomplete comparison evidence grants no approval and must let unrelated PRs proceed.
+39. If a selected multi-source integration fails CI, recheck its ownership, immutable selection, current failure and review state before closing only the generated PR. On confirmed unmerged closure, return the originals to individual selection with fresh admissions. Recover across restart, never repeat an uncertain close, preserve unrelated work and never abandon an integration with an unresolved write or operator hold. Revalidate each PR, review and CI against the current base.

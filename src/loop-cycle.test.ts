@@ -24,7 +24,7 @@ import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
 import { prBlocks, savePRBlock } from "./pr-blocks";
-import { ProjectBatch } from "./project-batch";
+import { hasReviewTurn, ProjectBatch } from "./project-batch";
 import { batchState } from "./project-evidence";
 import { occupiedSlots, projectUsage, recordTasks } from "./project-planner";
 import { Queue } from "./queue";
@@ -8014,7 +8014,7 @@ test("a recheck waits for the selected PR to finish CI and merge before starting
   expect(s.fired).toEqual([9]);
 });
 
-for (const mode of ["direct", "background", "diverged"] as const) {
+for (const mode of ["direct", "background", "diverged", "truncated"] as const) {
   test("an outdated protected PR defers Loop review before sync in mode " + mode, async () => {
     const s =
       mode === "background"
@@ -8029,6 +8029,8 @@ for (const mode of ["direct", "background", "diverged"] as const) {
     s.cycle.client =
       (...args) =>
       async (path, method, data) => {
+        if (mode === "truncated" && path === "compare/" + fork + "..." + base + "?per_page=1")
+          throw Error("Concurrent comparison truncated");
         if (path === "compare/" + fork + "..." + base + "?per_page=1")
           return {
             base_commit: { sha: fork },
@@ -8970,3 +8972,85 @@ test("recentReviews uses covering index for scoped calls and created range bound
     db.close();
   }
 });
+
+test("a selected PR or batch has priority over starting another Stitch task", async () => {
+  for (const project of [ownRepo, "spoty-stats"]) {
+    const { s, tick, retain } = selectionRotation(project);
+    retain();
+    await tick(project === ownRepo ? 1 : 4);
+    expect(hasReviewTurn(s.db, project, "w")).toBeTrue();
+    expect(hasReviewTurn(s.db, project, "other")).toBeFalse();
+    expect(hasReviewTurn(s.db, project, "w", Date.now() + 46 * 60000)).toBeFalse();
+  }
+});
+
+test("an unmerged failed selection cannot reform on the same heads after restart", async () => {
+  const { project, s, rows, retain, visited, tick } = selectionRotation();
+  retain();
+  await tick(4);
+  expect(visited).toEqual([8, 9, 10, 11]);
+  const failed: Batch = {
+    id: "failed",
+    repo: project,
+    base_sha: base,
+    attempt: 1,
+    started: Date.now(),
+    state: "superseded",
+    pr: 42,
+    selected: true,
+    reviewVerdict: "ok",
+    message: "Falló el CI del lote. Se requiere una corrección.",
+    items: visited.map((pr) => ({
+      pr,
+      head_sha: rows.find((r) => r.num === pr)!.sha,
+      paths: ["src/" + pr + ".ts"],
+    })),
+    recovery: visited.map((pr) => ({ pr, status: "skipped", reason: "split" })),
+  };
+  s.board.tasks = s.board.tasks.filter((t) => visited.includes(t.pr!));
+  visited.length = 0;
+  await tick(1, [failed]);
+  expect(visited).toHaveLength(1);
+  expect(batchState(s.db, project, "w")?.turn?.map((m) => m.pr)).toEqual(visited);
+});
+
+test.each([false, true])(
+  "an incomplete diff yields to another PR unless a check is live (pending %s)",
+  async (pending) => {
+    const s = parallelFixture(2);
+    registeredProject(s.db, repo, "w", false);
+    if (pending) {
+      const group = new ProjectBatch(s.db, new LoopEffects(s.db), repo, "w", 1, () => true);
+      await group.select([{ pr: 8, sha: head }], s.cycle.client!, false);
+      group.setPending(8, head, "sourceCI", true);
+    }
+    const client = s.cycle.client!;
+    const cycle = new LoopCycle(s.db, {
+      ...s.cycle,
+      batchSize: () => 1,
+      client: (r, n, h) => async (path, method, data) => {
+        const response = await client(r, n, h)(path, method, data);
+        if (n === 8 && path === "compare/" + base + "..." + head + "?per_page=1")
+          return {
+            ...response,
+            files: response.files.map((f: object) => ({ ...f, patch: undefined })),
+          };
+        return response;
+      },
+    });
+    const rows = new Metrics(s.db).rowsForRepos([repo]);
+    await cycle.advance({
+      repo,
+      rows,
+      board: s.board,
+      tasks: s.board.tasks,
+      history: [],
+      current: () => true,
+      claimReview: () => true,
+    });
+    expect(s.board.tasks.find((t) => t.pr === 8)?.progress).toContain("verificar el diff");
+    expect(cycle.admitted(s.board, repo, 8, head, base)).toBeFalse();
+    expect(s.fired).toEqual(pending ? [] : [9]);
+    expect(batchState(s.db, repo, "w")?.turn?.map((m) => m.pr)).toEqual([pending ? 8 : 9]);
+  },
+);

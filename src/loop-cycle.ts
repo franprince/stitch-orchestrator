@@ -3,6 +3,7 @@ import {
   autonomousHold,
   passiveReservation,
   reservations,
+  selectedCIFailure,
   splitTimeoutRepair,
 } from "./auto-recovery";
 import { includesRevision } from "./candidate";
@@ -513,6 +514,21 @@ export class LoopCycle {
       for (const pr of retained) {
         const row = rows.get(pr);
         if (row?.state === "OPEN") available.set(pr, row.sha);
+      }
+      // The batch writer may have confirmed a failed integration's closure
+      // while Loop still remembers its full turn. The batch history keeps
+      // each unchanged source out of groupable() on the next selection.
+      if (group.turnPRs.length > 1 && !group.integrating) {
+        const previous = history.find(
+          (b) => b.repo === repo && b.id === rows.get(group.turnPRs[0])?.batchId,
+        );
+        if (
+          previous?.state === "superseded" &&
+          previous.selected &&
+          previous.message === selectedCIFailure &&
+          previous.recovery?.every((r) => r.status === "skipped" && !r.next)
+        )
+          group.releaseFailedTurn(previous.items);
       }
       group.refreshTurn(available, retained);
     }

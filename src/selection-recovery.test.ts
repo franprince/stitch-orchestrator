@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
+import { selectedCIFailure } from "./auto-recovery";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { registeredProject } from "./fixtures/project";
 import type { API } from "./github";
+import type { IntegrationGate } from "./integration-ci";
 import { selectionProof } from "./pc-ci";
 import { fullName, Queue } from "./queue";
 import { LoopEffects } from "./review/receipts";
@@ -98,13 +100,13 @@ function fixture(count = 1) {
     if (path.startsWith("pulls/")) return pulls[Number(path.split("/")[1]) - 1];
     throw Error(path);
   };
-  const boot = () => {
-    const w = new ApprovedWorker(q, () => api);
+  const boot = (client: API = api, gate?: IntegrationGate) => {
+    const w = new ApprovedWorker(q, () => client, undefined, {}, undefined, gate);
     w.turns.planner = { db: q.db, limit: () => 4 };
     w.loopAdmission = w.loopSelected = () => state.approved;
     return w;
   };
-  return { q, held, pulls, state, writes, boot };
+  return { q, held, pulls, state, writes, boot, api };
 }
 
 test("unpublished legacy selections return all sources to ordinary admission after restart", async () => {
@@ -294,5 +296,106 @@ test("only obsolete pre-publication backend holds re-enter normal selection afte
     if (expected) expect(q.list().every((j) => j.state === "queued")).toBeTrue();
     if (mode === "newer") expect(q.list()[0].state).toBe("done");
     expect(writes).toEqual([]);
+  }
+});
+
+test("a failed selected integration closes once before its sources return to separate review", async () => {
+  for (const mode of [
+    "failed",
+    "lost",
+    "manual",
+    "changed",
+    "review",
+    "requested",
+    "paused",
+    "fork",
+    "merged",
+    "proof",
+    "other",
+    "recheck",
+    "newer",
+    "pending",
+    "removed",
+    "moved",
+    "reopened",
+  ]) {
+    const { q, held, pulls, state, boot, api } = fixture(3);
+    held.items.pop();
+    held.recovery!.pop();
+    held.message = selectedCIFailure;
+    held.pr = 42;
+    held.head = sha(42);
+    held.reviewVerdict = "ok";
+    held.selectionProof = mode === "proof" ? "bad" : selectionProof(held);
+    if (mode === "manual") held.manual = true;
+    if (mode === "pending") held.publication = "sending";
+    const p = {
+      ...pulls[1],
+      number: 42,
+      user: { login: mode === "other" ? "other" : "franprince" },
+      head: {
+        ref: "claude/stitch-" + held.id,
+        sha: held.head,
+        repo: { full_name: fullName(repo) },
+      },
+      auto_merge: null,
+      mergeable_state: "unstable",
+    };
+    if (mode === "review") state.changes = true;
+    if (mode === "requested") p.requested_reviewers = ["owner"];
+    if (mode === "fork") p.head.repo.full_name = "elsewhere/fork";
+    if (mode === "merged") p.merged = true;
+    if (mode === "removed") q.db.run("UPDATE project_registry SET status='removed'");
+    let writes = 0;
+    const client: API = async (path, method = "GET", body) => {
+      if (path === "pulls/42") {
+        if (method === "GET") return structuredClone(p);
+        expect([method, body]).toEqual(["PATCH", { state: "closed" }]);
+        writes++;
+        if (mode === "lost" || mode === "reopened") throw Error("lost response");
+        p.state = "closed";
+        return structuredClone(p);
+      }
+      if (path === "branches/develop" && mode === "moved") return { commit: { sha: old } };
+      return api(path, method, body);
+    };
+    const verify: IntegrationGate = async () => {
+      if (mode === "changed") p.head.sha = sha(99);
+      if (mode === "paused")
+        boot().controls.change(new URLSearchParams("action=stop&scope=*&revision=0"), [repo]);
+      return { state: mode === "recheck" ? "green" : "failed" };
+    };
+    const start = () => boot(client, verify);
+    const initial = start();
+    initial.save(held, "waiting", selectedCIFailure);
+    if (mode === "newer") initial.save({ ...held, id: "new", recovery: undefined }, "done");
+    await start().tick([repo]);
+    const result = () => start().findById(held.id);
+    const closes = ["failed", "lost", "reopened"].includes(mode);
+    expect(writes, mode).toBe(closes ? 1 : 0);
+    expect(result()?.state === "superseded", mode).toBe(mode === "failed" || mode === "newer");
+    if (mode === "failed") {
+      expect(
+        q
+          .list()
+          .filter((j) => j.num <= 2)
+          .map((j) => j.state),
+      ).toEqual(["queued", "queued"]);
+      expect(start().findHeld([repo])).toHaveLength(0);
+      expect(pulls.map((pr) => pr.state)).toEqual(["open", "open", "open"]);
+    }
+    if (mode === "lost" || mode === "reopened") {
+      const retry = async () => {
+        start().save({ ...result()!, recoveryChecked: 0 }, "waiting", selectedCIFailure);
+        await start().tick([repo]);
+      };
+      await retry();
+      expect(result()?.state).toBe("waiting");
+      p.state = "closed";
+      if (mode === "reopened") p.head.sha = sha(93);
+      await retry();
+      expect(result()?.state).toBe(mode === "reopened" ? "waiting" : "superseded");
+      expect(writes).toBe(1);
+    }
   }
 });

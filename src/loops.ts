@@ -28,7 +28,7 @@ import {
 import { LoopCycle } from "./loop-cycle";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
-import { hasIndividualTurn } from "./project-batch";
+import { hasReviewTurn } from "./project-batch";
 import {
   liveSelection,
   queueReason,
@@ -191,7 +191,7 @@ export class Loops {
     if (this.draining()) return false;
     return (
       !this.occupied(repo) &&
-      !hasIndividualTurn(this.db, repo, this.boards.get(repo)?.board.workspace) &&
+      !hasReviewTurn(this.db, repo, this.boards.get(repo)?.board.workspace) &&
       !this.batches?.([repo]).some((batch) => {
         if (batch.repo !== repo) return false;
         if (batch.state !== "waiting" && batch.state !== "recovering")

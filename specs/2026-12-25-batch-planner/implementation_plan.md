@@ -153,3 +153,7 @@ Resolve the project owner in one worker method used by `nextPlan` and the dashbo
 ## Scope retries after routine errors
 
 Reuse the durable scope receipt for unavailable evidence. Preserve verdicts and the evidence hash across concurrent operations.
+
+## Recover project capacity
+
+Reproduce stalled turns from a failed combined CI, an incomplete comparison and a task started over a selection. Guard the shared scheduler, separate branch synchronization from review, reconcile the exact failed integration and persist its individual queue. Test concurrent projects, changed evidence and restart boundaries.

@@ -77,6 +77,7 @@ import {
   absentSelection,
   publishSelection,
   refreshSelection,
+  retireFailedSelection,
   unconfirmedSelection,
 } from "./project-publication";
 import { collect, fullName as name, type Pull, type Queue, type Repo, targets } from "./queue";
@@ -984,6 +985,19 @@ export class Worker {
           return;
         }
         if (this.releaseThrottled(b)) return;
+        if (b.selected && b.message === selectedCIFailure && b.items.length > 1) {
+          const current = () =>
+            !this.controls.stopped(b.repo) &&
+            !this.controls.read().paused &&
+            !this.draining() &&
+            this.canReplanReview(b);
+          if (
+            await retireFailedSelection(this.q.db, limitedClient(b.repo), b, this.verifyCI, current)
+          ) {
+            this.replanSelection(b, "Falló el lote. Cada PR vuelve a revisión individual.");
+            return;
+          }
+        }
         if (
           b.selected &&
           !b.publication &&

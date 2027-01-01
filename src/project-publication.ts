@@ -1,15 +1,19 @@
 import type { Database } from "bun:sqlite";
+import { selectedCIFailure } from "./auto-recovery";
 import { inspectConcurrency, maxBatchSize } from "./batch-limits";
 import { changesRequested, writablePR } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { GITHUB_OWNER } from "./config";
 import { type API, publicationAccess } from "./github";
+import type { IntegrationGate } from "./integration-ci";
 import { singlePRWorkflow } from "./onboard";
 import { createVerifiedCommit, mergeTree } from "./original-pr";
+import { approvedBatch, batchBranch } from "./pc-ci";
 import { checkBatchSources, combinedTree, compatible } from "./project-batch";
 import { currentProject, projectMap } from "./project-registry";
 import { fullName, targets } from "./queue";
 import { LoopEffects } from "./review/receipts";
+import { rejectionLabel } from "./review/review-report";
 import { oid } from "./review-patch";
 import type { Batch } from "./worker";
 
@@ -224,4 +228,97 @@ export async function refreshSelection(db: Database, api: API, b: Batch, current
           " con develop. El nuevo commit requiere revisión y CI."
       : "Falta confirmar la actualización del PR #" + item.pr + " con develop.";
   }
+}
+
+// Only the worker that published this exact multi-source integration may
+// retire it. A lost PATCH can be reconciled by reading the closed PR, never
+// by sending the request a second time.
+export async function retireFailedSelection(
+  db: Database,
+  api: API,
+  batch: Batch,
+  verify: IntegrationGate,
+  current: () => boolean,
+) {
+  const b = structuredClone(batch);
+  const project = projectMap(db)?.get(b.repo);
+  if (
+    !project ||
+    project.workflow_sha ||
+    !Object.hasOwn(targets, b.repo) ||
+    !b.selected ||
+    !approvedBatch(b) ||
+    b.reason ||
+    b.message !== selectedCIFailure ||
+    !["hold", "waiting"].includes(b.state) ||
+    b.items.length < 2 ||
+    b.attempt !== 1 ||
+    !oid.test(b.head) ||
+    !oid.test(b.base_sha) ||
+    b.manual ||
+    b.publication ||
+    b.direct ||
+    b.previous_pr ||
+    b.recoveredFrom ||
+    b.isolatedFrom ||
+    b.session ||
+    b.pc ||
+    b.cloud ||
+    b.localDispatchPending ||
+    b.publishingSince ||
+    b.scopeRepair ||
+    b.items.some((i) => i.pr === b.pr || i.queuedReview) ||
+    b.recovery?.some((r) => r.status !== "waiting" || r.next)
+  )
+    return false;
+  const valid = () => current() && currentProject(db, project);
+  if (!valid()) return false;
+  const path = "pulls/" + b.pr;
+  const owned = (p: any) =>
+    p?.number === b.pr &&
+    p.merged === false &&
+    p.draft === false &&
+    p.user?.login === GITHUB_OWNER &&
+    p.head?.repo?.full_name === fullName(b.repo) &&
+    p.head.ref === batchBranch(b) &&
+    p.head.sha === b.head &&
+    p.base?.repo?.full_name === fullName(b.repo) &&
+    p.base.ref === "develop" &&
+    p.base.sha === b.base_sha &&
+    !p.auto_merge &&
+    p.requested_reviewers?.length === 0 &&
+    p.requested_teams?.length === 0 &&
+    Array.isArray(p.labels) &&
+    !p.labels.some(rejectionLabel);
+  const p = await api(path);
+  if (!owned(p) || !valid()) return false;
+  const effects = new LoopEffects(db);
+  const key = [b.repo, "failed-selection-close", b.id, b.selectionProof!] as const;
+  const receipt = effects.receipt(...key);
+  if (receipt) return ["unknown", "sent"].includes(receipt.state) && p.state === "closed";
+  if (p.state !== "open" || (await changesRequested(api, b.pr)) || !valid()) return false;
+  const gate = await verify({
+    batch: b,
+    pull: p,
+    api,
+    needsFix: false,
+    checkpoint: () => {
+      throw Error("Unexpected CI write");
+    },
+  });
+  if (
+    gate.state !== "failed" ||
+    !valid() ||
+    (await api("branches/develop")).commit.sha !== b.base_sha
+  )
+    return false;
+  const latest = await api(path);
+  if (!owned(latest) || latest.state !== "open" || (await changesRequested(api, b.pr)) || !valid())
+    return false;
+  const result = await effects.once(...key, async () => {
+    const closed = await api(path, "PATCH", { state: "closed" });
+    if (!owned(closed) || closed.state !== "closed") throw Error("Unconfirmed integration close");
+    return "closed";
+  });
+  return result.state === "sent" && result.result === "closed" && valid();
 }
