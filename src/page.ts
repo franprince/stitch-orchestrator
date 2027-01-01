@@ -40,13 +40,15 @@ export function errorPage(
   );
 }
 
-const navigation = `<nav aria-label="Panel">
+const compact = (html: string) => html.replace(/>\n[ \t]+</g, "><").replace(/\n[ \t]+/g, "\n");
+
+const navigation = compact(`<nav aria-label="Panel">
   <a href="#resumen">${icon("dashboard")}Resumen</a>
   <a href="#tareas">${icon("layers")}Tareas</a>
   <a href="#loops">${icon("loops")}Loops</a>
   <a href="#prs">${icon("pull")}Pull requests</a>
   <a href="#releases">${icon("rocket")}Releases</a>
-</nav>`;
+</nav>`);
 
 const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
   <aside class="card">
@@ -238,7 +240,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
   </details>
 </section>`;
 
-const releases = `<section id="publication" class="card">
+const releases = compact(`<section id="publication" class="card">
   <div class="toolbar flex">
     <div class="release-title flex">
       <h2 id="release-heading">Releases</h2>
@@ -261,10 +263,10 @@ const releases = `<section id="publication" class="card">
     <p>Las 12 solicitudes más recientes de cada proyecto.</p>
     <div id="deploys"></div>
   </div>
-</section>`;
+</section>`);
 
 const close = `<button class="quiet dismiss" type="button" aria-label="Cerrar">${icon("close")}</button>`;
-const help = `<dialog id="help" aria-labelledby="guide">
+const help = compact(`<dialog id="help" aria-labelledby="guide">
   <div class="dialog-header help-header">
     <div class="help-header-row">
       <h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>
@@ -328,7 +330,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
               <p>Si falta evidencia en una tarea fallida o sigue pendiente una prueba tras la aclaración, el worker puede pedir cambios a la tarea original después de 15 minutos. Comprueba la entrega del pedido anterior y registra cada envío por commit. Si la tarea terminó con la revisión en espera, puede recordar una vez una prueba pendiente. Si se retira una edición ajena en pruebas, verifica la reversión y exige cobertura de la tarea original. Un fallo al instalar dependencias impide integrar hasta que pasen las pruebas.</p>
               <p>Si un recordatorio anterior pasó por alto una regla de ESLint en la primera línea de una prueba, el worker compara las importaciones prohibidas con el commit rechazado. Una prohibición nueva en el archivo señalado permite otra revisión. La integración sigue requiriendo aprobación y CI.</p>
               <p>Un commit de revisión sin mensaje deja la sesión sin verificar. El worker vuelve a consultarla sin repetir el pedido. Si Stitch retoma una tarea tras el CI aprobado, conserva su turno individual hasta 15 minutos mientras responde. La confirmación de la PC debe seguir vigente para integrar.</p>
-              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta el resultado. Puede actualizar la rama aprobada con develop si el proyecto cumple los requisitos. El nuevo commit requiere revisión y CI. Si la preparación falla antes de publicar, el proyecto cede el turno y el mismo commit espera cinco minutos. Un envío sin confirmar conserva la reserva.</p>
+              <p>Si GitHub calculó el lote con una versión anterior de develop, el worker descarta el resultado. Puede actualizar la rama aprobada con develop si el proyecto cumple los requisitos. El nuevo commit requiere revisión y CI. Si la preparación falla antes de publicar, el proyecto cede el turno y el mismo commit espera cinco minutos. Un envío sin confirmar conserva la reserva. Cola en PC (≥5m) y STITCH_PC_BILLING.</p>
               ${reviewHelp.limit}
             </div>
           </details>
@@ -482,7 +484,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       </div>
     </div>
   </div>
-</dialog>`.replace(/\n[ \t]+/g, "\n");
+</dialog>`);
 
 export function dashboardPage(
   data: DashboardSnapshot,
@@ -501,7 +503,7 @@ export function dashboardPage(
   return frame(
     "Panel",
     `${symbols}
-<header class="top">
+${compact(`<header class="top">
   <div class="wrap flex">
     <a class="home" href="#resumen">${brand}</a>
     ${navigation}
@@ -520,9 +522,9 @@ export function dashboardPage(
       </details>
     </div>
   </div>
-</header>
+</header>`)}
 <main class="wrap">
-  <div id="notice-live" class="sr-only">
+${compact(`  <div id="notice-live" class="sr-only">
     <div id="notice-status" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="notice-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
   </div>
@@ -571,15 +573,15 @@ export function dashboardPage(
       <button id="actionable-pr" class="text-link" title="Ver PRs que podés desbloquear"></button>
       <button id="integration-pr" class="text-link" hidden></button>
     </section>
-  </section>
+  </section>`)}
   ${loops}
   <section id="tasks-view" aria-label="Tareas" hidden></section>
   ${flow}
-  <div id="overview-schedule" class="flex" hidden>
+${compact(`  <div id="overview-schedule" class="flex" hidden>
     ${icon("rocket")}<span>Próxima ventana</span>
     <strong id="overview-next-release"></strong>
     <a class="text-link" id="overview-releases-link" href="#releases">Ver releases ${icon("arrow")}</a>
-  </div>
+  </div>`)}
   ${releases}
   <footer class="bottom flex">
     <span>Stitch Orchestrator</span>
@@ -594,7 +596,7 @@ ${help}
   </div>
   <div id="detail-content"></div>
 </dialog>
-<dialog id="modal" aria-labelledby="create-title">
+${compact(`<dialog id="modal" aria-labelledby="create-title">
   <div class="dialog-header">
     <h2 id="create-title" tabindex="-1">Crear release manual</h2>
     ${close}
@@ -616,7 +618,7 @@ ${help}
       </div>
     </div>
   </form>
-</dialog>
+</dialog>`)}
 <script id="dashboard-data" type="application/json">${JSON.stringify(data).replaceAll("<", "\\u003c")}</script>
 <script src="${assets.js}" nonce="${nonce}" defer></script>`,
     assets.css,

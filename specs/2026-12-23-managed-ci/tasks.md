@@ -104,3 +104,8 @@ Local verification passed on Bun 1.4.5 with the frozen install, strict Biome che
 - [x] Check complete independent results on the PC without dispatching work.
 - [x] Verify expiry, negative evidence and operator instructions.
 - [x] Reject contradictory states and verify that a pending read-only request allows rotation.
+
+## Dashboard visibility for Bookmark Save batching and billing routing
+
+- [x] Verify read-only `STITCH_PC_BILLING` polling (`auto` only, ETag, 404/expiry clearing, rate-limit respect), `loop_pc` `firstSeen` wait tracking, `bookmark_groups` / `reviewUntil` status descriptions, live in-dialog timer refresh, and zero changes to `tools/pc-ci/`.
+- [x] Update operator guides (`README.md`, `tools/pc-ci/README.md`) and dashboard `#help` (`src/page.ts`) with exact labels, 5-minute warning behavior, refresh cadence, and lack of host telemetry. Production rollout remains separate from local verification.

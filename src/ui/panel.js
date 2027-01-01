@@ -2758,6 +2758,7 @@ function showDetail(title, ...content) {
   detailDialog++;
   setDetailBeforeClose(null);
   abortReleaseNotes();
+  if (typeof clearPcStatusTimer === "function") clearPcStatusTimer();
   const detail = $("detail");
   const detailContent = $("detail-content");
   if (!detail.open) {
@@ -2788,6 +2789,7 @@ function showDetail(title, ...content) {
     detailContent.classList?.toggle("dialog-shell", false);
     detailContent.replaceChildren(body, ...footerItems);
   }
+  if (typeof clearDetachedBillingTimer === "function") clearDetachedBillingTimer(detailContent);
   if (!detail.open) detail.showModal();
   detail.scrollTop = 0;
   const scroller = detailContent.querySelector?.(".dialog-body");
@@ -5545,6 +5547,7 @@ function projectControls(initialRepo) {
     run();
   }
   function render(repo) {
+    clearBillingTimer();
     if (!choices.some(([key]) => key === repo)) repo = choices[0]?.[0] ?? "";
     repoSelect.value = active = repo;
     limitFields = [];
@@ -5691,6 +5694,9 @@ function projectControls(initialRepo) {
       ci,
     );
     const hint = note("");
+    const activeBilling = activeBillingRoute(repo);
+    const billingCallout = activeBilling ? billingRouteCallout(activeBilling) : null;
+    const billingBox = billingCallout ? billingCallout.node : null;
     const describe = () => {
       hint.textContent = {
         auto: entry.directPC
@@ -5700,6 +5706,12 @@ function projectControls(initialRepo) {
           "Si GitHub no ejecuta los checks, el PR queda pendiente. Los trabajos ya enviados pueden terminar.",
         pc: "Los nuevos PRs de Stitch esperan a la PC desde el primer intento. Se aplica tras la próxima sincronización con GitHub. No cambia Dependabot ni las publicaciones.",
       }[policy.value];
+      if (billingBox && billingCallout) {
+        const now = Date.now();
+        const alive = Boolean(activeBilling && activeBilling.until > now);
+        if (alive) billingCallout.update(now);
+        billingBox.hidden = policy.value !== "auto" || !alive;
+      }
     };
     policy.onchange = () => {
       describe();
@@ -5711,6 +5723,7 @@ function projectControls(initialRepo) {
       "CI de pull requests",
       field("Ejecución de checks", policy),
       hint,
+      ...(billingBox ? [billingBox] : []),
       ...(workflows.length
         ? workflows.map(({ file, jobs }) =>
             div("project-workflow", el("code", "", file), span("muted", jobs.join(" · "))),
@@ -5722,6 +5735,23 @@ function projectControls(initialRepo) {
           ]),
       externalLink(githubBase(repo) + "/actions", "Ver ejecuciones en GitHub", icon("external")),
     );
+    if (billingBox && billingCallout && activeBilling) {
+      const scheduleBillingTick = () => {
+        clearBillingTimer();
+        const now = Date.now();
+        const remainingMs = activeBilling.until - now;
+        if (remainingMs <= 0) {
+          billingBox.remove();
+          return;
+        }
+        billingCallout.update(now);
+        const remainingMin = Math.max(1, Math.ceil(remainingMs / 60000));
+        const nextBoundaryMs = remainingMs - (remainingMin - 1) * 60000;
+        billingTimerOwner = form;
+        billingTimer = setTimeout(scheduleBillingTick, boundedTimerDelay(nextBoundaryMs));
+      };
+      scheduleBillingTick();
+    }
     if (Object.hasOwn(data.quota.counts, repo)) {
       const links = [];
       if (data.selectors?.some((s) => s.repo === repo)) {
@@ -5812,6 +5842,235 @@ function projectControls(initialRepo) {
   };
 }
 
+const maxTimerDelayMs = 2147483647;
+function boundedTimerDelay(delay) {
+  return Math.min(maxTimerDelayMs, Math.max(1, delay) + 250);
+}
+let pcStatusTimer = 0;
+function clearPcStatusTimer() {
+  if (pcStatusTimer) {
+    clearTimeout(pcStatusTimer);
+    pcStatusTimer = 0;
+  }
+}
+let billingTimer = 0;
+let billingTimerOwner = null;
+function clearBillingTimer() {
+  if (billingTimer) {
+    clearTimeout(billingTimer);
+    billingTimer = 0;
+  }
+  billingTimerOwner = null;
+}
+function isDescendant(parent, node) {
+  for (let cur = node; cur; cur = cur.parentNode) {
+    if (cur === parent) return true;
+  }
+  return false;
+}
+function clearDetachedBillingTimer(container) {
+  if (billingTimerOwner && !isDescendant(container, billingTimerOwner)) {
+    clearBillingTimer();
+  }
+}
+function activeBillingRoute(repo, now = Date.now()) {
+  const billing = data.pcStatus?.billing;
+  if (!billing || billing.until <= now) return null;
+  if (repo && billing.repo !== repo) return null;
+  return billing;
+}
+function billingRouteBodyText(billing, now = Date.now()) {
+  const remaining = Math.max(1, Math.ceil((billing.until - now) / 60000));
+  return (
+    "GitHub rechazó la ejecución por facturación. Los PRs de Loop se verifican directo en la PC durante esta ventana (quedan " +
+    remaining +
+    " min); al vencer se reintenta en GitHub."
+  );
+}
+function billingRouteCallout(billing) {
+  const body = el("p", "github-limit-body", billingRouteBodyText(billing));
+  const box = div(
+    "github-limit-callout",
+    el(
+      "p",
+      "github-limit-title",
+      "Ruta directa a la PC por facturación activa hasta las " + timeOfDay(billing.until) + " ART",
+    ),
+    body,
+  );
+  box.setAttribute("role", "status");
+  box.title = date(billing.until) + " · Buenos Aires";
+  return {
+    node: box,
+    update(now = Date.now()) {
+      body.textContent = billingRouteBodyText(billing, now);
+    },
+  };
+}
+function nextPcStatusTickMs(now = Date.now()) {
+  let next = Number.POSITIVE_INFINITY;
+  const consider = (delay) => {
+    if (typeof delay === "number" && Number.isFinite(delay) && delay > 0 && delay < next) {
+      next = delay;
+    }
+  };
+  const billing = activeBillingRoute(undefined, now);
+  if (billing) consider(billing.until - now);
+  const queue = data.pcStatus?.queue;
+  if (queue && queue.count > 0 && queue.oldestSince) {
+    const elapsed = Math.max(0, now - queue.oldestSince);
+    const waitMin = Math.floor(elapsed / 60000);
+    consider((waitMin + 1) * 60000 - elapsed);
+  }
+  const group = data.pcStatus?.bookmarkGroup;
+  if (!group?.active && group?.waiting && group.waiting.until > now) {
+    const remainingMs = group.waiting.until - now;
+    const remainingMin = Math.ceil(remainingMs / 60000);
+    consider(remainingMs - (remainingMin - 1) * 60000);
+  }
+  if (group?.separate?.members?.length && !group.active) {
+    const reviewUntil = group.separate.reviewUntil;
+    if (typeof reviewUntil === "number") {
+      if (reviewUntil > now) {
+        const remainingMs = reviewUntil - now;
+        const remainingMin = Math.ceil(remainingMs / 60000);
+        consider(remainingMs - (remainingMin - 1) * 60000);
+      }
+    } else if (typeof group.separate.until === "number" && group.separate.until > now) {
+      const remainingMs = group.separate.until - now;
+      const remainingMin = Math.ceil(remainingMs / 60000);
+      consider(remainingMs - (remainingMin - 1) * 60000);
+    }
+  }
+  return Number.isFinite(next) ? next : 0;
+}
+function schedulePcStatusRefresh(container) {
+  const scheduleNext = (now) => {
+    const delay = nextPcStatusTickMs(now);
+    if (delay > 0) pcStatusTimer = setTimeout(tick, boundedTimerDelay(delay));
+  };
+  const tick = () => {
+    clearPcStatusTimer();
+    if (!$("detail")?.open || container.isConnected === false) return;
+    const now = Date.now();
+    container.replaceChildren(...pcStatusSection(now));
+    scheduleNext(now);
+  };
+  clearPcStatusTimer();
+  scheduleNext(Date.now());
+}
+function pcStatusSection(now = Date.now()) {
+  const billing = activeBillingRoute(undefined, now);
+  let billingValue;
+  if (billing) {
+    billingValue = span(
+      "orange",
+      billing.repo + " · Directo en PC hasta " + timeOfDay(billing.until) + " ART",
+    );
+    billingValue.title = date(billing.until) + " · Buenos Aires";
+  } else if (data.pcStatus?.billingUnauthorized) {
+    billingValue = span("orange", "No disponible · consulta sin permiso en GitHub");
+    billingValue.title =
+      "GitHub rechazó la lectura de STITCH_PC_BILLING por permisos del token del worker. No implica ausencia de ventana activa.";
+  } else {
+    billingValue = span("muted", "Sin ventana activa");
+  }
+  const queue = data.pcStatus?.queue;
+  let queueValue;
+  let longWaitMinutes = 0;
+  if (queue && queue.count > 0 && queue.oldestSince) {
+    const waitMin = Math.max(0, Math.floor((now - queue.oldestSince) / 60000));
+    const longWait = waitMin >= 5;
+    if (longWait) longWaitMinutes = waitMin;
+    const waitText =
+      queue.count === 1
+        ? waitMin < 1
+          ? "Esperando runner de PC (< 1 min)"
+          : "Esperando runner de PC hace " + waitMin + " min"
+        : queue.count +
+          " " +
+          plural(queue.count, "PR esperando", "PRs esperando") +
+          " " +
+          (waitMin < 1 ? "(el más antiguo < 1 min)" : "(el más antiguo hace " + waitMin + " min)");
+    queueValue = span(longWait ? "orange" : "", waitText + " · sin telemetría directa de la PC");
+  } else {
+    queueValue = span("muted", "Sin pedidos pendientes");
+  }
+  const group = data.pcStatus?.bookmarkGroup;
+  let batchValue;
+  if (group?.active) {
+    const members = group.active.members.map((n) => "#" + n).join(", ");
+    batchValue = group.active.pr
+      ? "Integrando " + members + " en PR #" + group.active.pr
+      : "Preparando integración de " + members;
+  } else if (group?.waiting) {
+    const remaining = Math.max(0, Math.ceil((group.waiting.until - now) / 60000));
+    batchValue =
+      remaining > 0
+        ? "Reuniendo PR #" + group.waiting.pr + " · faltan " + remaining + " min para integrar"
+        : "Reuniendo PR #" + group.waiting.pr + " · esperando turno";
+  } else {
+    batchValue = span("muted", "Sin lote activo");
+  }
+  let separateValue;
+  if (group?.separate?.members?.length) {
+    const [first, ...queued] = group.separate.members;
+    const queuedList = queued.map((n) => "#" + n).join(", ");
+    if (!group.active) {
+      const reviewUntil = group.separate.reviewUntil;
+      if (typeof reviewUntil === "number" && Number.isFinite(reviewUntil)) {
+        const reviewText =
+          now >= reviewUntil
+            ? "#" + first + " · revisión pendiente · turno individual vencido"
+            : "#" +
+              first +
+              " · revisión pendiente · quedan " +
+              Math.ceil((reviewUntil - now) / 60000) +
+              " min";
+        separateValue = queuedList ? reviewText + " · en cola: " + queuedList : reviewText;
+      } else {
+        const until = group.separate.until;
+        const activeText =
+          typeof until !== "number" || !Number.isFinite(until)
+            ? "#" + first + " · en curso"
+            : now >= until
+              ? "#" + first + " · ventana vencida"
+              : "#" + first + " · quedan " + Math.ceil((until - now) / 60000) + " min de ventana";
+        separateValue = queuedList ? activeText + " · en cola: " + queuedList : activeText;
+      }
+    } else {
+      const members = group.separate.members.map((n) => "#" + n).join(", ");
+      separateValue = members + " en cola";
+    }
+  } else {
+    separateValue = span("muted", "Sin PRs separados");
+  }
+  return [
+    el("h3", "", "Respaldo en PC y lotes"),
+    fields(
+      ["Ruta por facturación", billingValue],
+      ["Cola en PC", queueValue],
+      ["Lote de bookmark-save", batchValue],
+      ["Respaldo individual", separateValue],
+    ),
+    ...(longWaitMinutes > 0
+      ? [
+          el(
+            "p",
+            "orange",
+            "La espera del runner de PC supera los " +
+              longWaitMinutes +
+              " min. Si persiste, revisá temperatura o memoria en la PC.",
+          ),
+        ]
+      : []),
+    el(
+      "p",
+      "muted",
+      "Datos del servidor y GitHub. La temperatura y la memoria de la PC no se reportan desde el equipo.",
+    ),
+  ];
+}
 const rolloutPhaseLabels = {
   pending: "Actualización pendiente",
   postponed: "Actualización postergada",
@@ -5826,7 +6085,6 @@ function rolloutAlert(update = data.rollout) {
   if (update?.phase === "offline") return { color: "orange", label: "Controlador sin respuesta" };
   return null;
 }
-
 function rolloutStatus(update) {
   const { sha, live, count, phase, projects } = update;
   const severity = rolloutAlert(update);
@@ -5897,7 +6155,6 @@ function rolloutStatus(update) {
   };
   return form;
 }
-
 function healthDetail(options = {}) {
   const {
     feedback = null,
@@ -5924,6 +6181,7 @@ function healthDetail(options = {}) {
       : degradedRollout && workerLabel === degradedRollout.label
         ? span(degradedRollout.color, workerLabel)
         : workerLabel;
+  const pcStatusBox = div("pc-status-section", ...pcStatusSection());
   const statusPanel = [
     fields(["Worker", workerValue], ["Último ciclo", date(data.worker.updated)]),
     ...(data.rollout ? [rolloutStatus(data.rollout)] : []),
@@ -5954,6 +6212,7 @@ function healthDetail(options = {}) {
           ),
         ]
       : []),
+    pcStatusBox,
     dependabotSection(expandDependabot),
     el("h3", "", "Sincronización con GitHub"),
     ...(retryAt > 0 ? [githubRestCallout(retryAt, reviewDisplay.quotaWait)] : []),
@@ -6138,6 +6397,7 @@ function healthDetail(options = {}) {
   };
   selectTab(initial);
   showDetail(titleForTab(initial), div("service-status", ...status, tablist, ...panels.values()));
+  schedulePcStatusRefresh(pcStatusBox);
   projectPanel?.guard();
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
@@ -8003,6 +8263,8 @@ for (const dialog of document.querySelectorAll("dialog")) {
   dialog.addEventListener("close", () => {
     if (dialog.id === "detail") {
       abortReleaseNotes();
+      clearPcStatusTimer();
+      clearBillingTimer();
       restoreDetailFocus();
     }
     if (pendingRefresh && !document.hidden && !document.querySelector("dialog[open]")) {
@@ -8019,8 +8281,11 @@ $("detail").addEventListener?.("cancel", (event) => {
     event.preventDefault();
   }
 });
+$("detail").addEventListener?.("close", clearBillingTimer);
 $("detail").onclose = () => {
   setDetailBeforeClose(null);
+  clearPcStatusTimer();
+  clearBillingTimer();
   detailSeq++;
   if (detailAbort) {
     detailAbort.abort();

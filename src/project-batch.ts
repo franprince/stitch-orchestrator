@@ -19,8 +19,9 @@ import { oid } from "./review-patch";
 export function reviewWindow(size: number) {
   return Math.min(maxBatchSize, Math.max(4, size));
 }
-const collectMs = 5 * 60000;
+export const collectMs = 5 * 60000;
 const individualMs = 45 * 60000;
+export const separateMs = individualMs;
 const operations = ["reviewing", "checking", "merging", "sourceCI"] as const;
 type Pending = (typeof operations)[number];
 const pendingMs = 60 * 60_000;
@@ -294,6 +295,9 @@ export class ProjectBatch {
   get integrating() {
     return !!this.state.active;
   }
+  activeMember(pr: number) {
+    return !!this.state.active?.members.some((m) => m.pr === pr);
+  }
   // A changed head can earn prompt inspection, never the old head's admission.
   replacingIndividual(pr: number, sha: string) {
     const first = this.state.separate?.[0];
@@ -500,6 +504,41 @@ export class ProjectBatch {
         " PRs. " +
         (g.pr ? "Verificando CI del PR #" + g.pr + "." : "Preparando integración.")
       );
+    const w = this.state.waiting;
+    if (w?.member.pr === pr) {
+      const remaining = Math.max(0, Math.ceil((w.since + collectMs - this.now) / 60000));
+      return remaining > 0
+        ? "Reuniendo lote · faltan " + remaining + " min para integrar o verificar por separado."
+        : "Reuniendo lote · esperando turno de integración.";
+    }
+    const separateIdx = this.state.separate?.findIndex((m) => m.pr === pr) ?? -1;
+    if (separateIdx >= 0) {
+      const entry = this.state.separate![separateIdx];
+      if (separateIdx === 0 && !g) {
+        if (entry.reviewUntil !== undefined) {
+          if (this.now >= entry.reviewUntil) {
+            return "Revisión pendiente tras actualizar · turno individual vencido.";
+          }
+          const remaining = Math.ceil((entry.reviewUntil - this.now) / 60000);
+          return (
+            "Revisión pendiente tras actualizar · quedan " + remaining + " min de turno individual."
+          );
+        }
+        if (individualExpired(entry, this.state.since, this.now)) {
+          return "Respaldo individual · ventana vencida.";
+        }
+        const remaining =
+          this.state.since !== undefined
+            ? Math.max(0, Math.ceil((this.state.since + separateMs - this.now) / 60000))
+            : 0;
+        return remaining > 0
+          ? "Respaldo individual en curso · quedan " + remaining + " min de ventana."
+          : "Respaldo individual en curso.";
+      }
+      return separateIdx === 0
+        ? "En cola de respaldo individual · esperando fin del lote activo."
+        : "En cola de respaldo individual (puesto " + (separateIdx + 1) + ").";
+    }
   }
   offer(value: Approved) {
     if (value.item.incomplete) return this.individual(value.item.pr, value.item.head_sha);
