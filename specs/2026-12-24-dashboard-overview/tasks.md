@@ -225,3 +225,16 @@ Verified locally with strict Biome checks (`bun run check`), TypeScript (`bun ru
 - [x] Verify transitions and regression tests, update Spanish help and the operator guide and run local checks.
 - [x] Verify held dependency PRs, reason changes, interrupted pagination, concurrent reconciliation, job ordering and incomplete workflow evidence (47).
 - [x] Verify Loop failures, accepted manual actions and release wait transitions. Align dashboard and operator guidance (48).
+
+## Task view grouping and navigation (43)
+
+- [x] Join only the PRs of an active batch into one path. List other PRs held by the same reason in one row without a shared path (43).
+- [x] Verify separate owners, live reasons, unlinked tasks and expanding and collapsing PR lists (43).
+- [x] Add the **Tareas** tab to the main navigation and the help entry (43).
+- [x] Keep the header within the window with five tabs from 360 to 1440 px (43).
+
+Strict Biome and TypeScript checks and the full Bun suite passed locally. In Chromium with the sample preview, an active batch of four PRs kept its joined path, nine groups of waiting PRs showed their count without lines or a path, and the **Tareas** tab was marked as current. The page had no horizontal overflow at 360, 760, 762, 768, 860, 861, 1024, 1181, 1320 and 1321 px. Not checked against production data or with a signed-in session.
+
+## Loop history across planning passes
+
+- [x] Verify the same remote board through planning, recovery and an actual task change on both roles.

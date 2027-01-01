@@ -26,6 +26,35 @@ export function routineDispatchRetryAt(failures: number, now = Date.now(), provi
   return Math.max(providerRetryAt, now + backoffMinutes * 60_000);
 }
 
+export function classifyRoutineRejection(error: unknown, currentFailures = 0, now = Date.now()) {
+  if (!isRejected(error)) return null;
+  const detail = error.message;
+  if (!routineLimited(error))
+    return {
+      kind: "hold" as const,
+      clearFailures: true as const,
+      detail,
+      message: `Se rechazó el envío de la rutina (${detail}). Revisá credenciales o configuración de la rutina.`,
+      reason: { code: "routine_dispatch_rejected" as const, params: { detail } },
+    };
+  const failures = currentFailures + 1;
+  if (failures > MAX_ROUTINE_DISPATCH_RETRIES)
+    return {
+      kind: "hold" as const,
+      clearFailures: false as const,
+      failures,
+      detail,
+      message: `Se agotaron los reintentos de rutina (${detail}).`,
+      reason: { code: "routine_retry_exhausted" as const, params: { detail } },
+    };
+  return {
+    kind: "defer" as const,
+    failures,
+    detail,
+    retryAt: routineDispatchRetryAt(failures, now, error.retryAt),
+  };
+}
+
 type Settings = Record<string, string | undefined>;
 type Task = { id: string; session: string; started: number };
 type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
@@ -185,6 +214,17 @@ type SendFn = (
   fn: (api: API) => Promise<void>,
 ) => Promise<void>;
 
+function clearJobRetry(job: Job) {
+  delete job.retryAt;
+  delete job.failures;
+}
+
+function holdOrThrow(ctx: Context, message: string, reason: BatchReason, error: unknown) {
+  if (ctx.hold) return ctx.hold(message, reason);
+  ctx.save();
+  throw error;
+}
+
 async function prefetchJob(ctx: Context, b: CloudBatch, job: Job): Promise<Prefetch> {
   const item = b.items.find((i) => i.pr === job.pr && i.head_sha === job.head_sha)!;
   if (!job.primary) {
@@ -286,8 +326,7 @@ async function advanceJob(
       if (!job.task) {
         await sendJob(item, job, async () => {
           job.task = await fire(ctx, b, job, false);
-          delete job.retryAt;
-          delete job.failures;
+          clearJobRetry(job);
         });
         return;
       }
@@ -329,8 +368,7 @@ async function advanceJob(
     if (!job.validating) {
       await sendJob(item, job, async () => {
         job.validating = await fire(ctx, b, job, true);
-        delete job.retryAt;
-        delete job.failures;
+        clearJobRetry(job);
       });
       return;
     }
@@ -419,50 +457,25 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
           }
           throw error;
         }
-        if (!isRejected(error)) {
+        const rejection = classifyRoutineRejection(error, job.failures);
+        if (!rejection) {
           ambiguousFailure = true;
           aborted = true;
           throw error;
         }
-        console.warn("Review dispatch rejected", b.repo, b.id, error.message);
+        console.warn("Review dispatch rejected", b.repo, b.id, rejection.detail);
         sendingCount--;
         if (sendingCount === 0 && !ambiguousFailure) b.cloud.phase = "review";
-        if (!routineLimited(error)) {
-          delete job.retryAt;
-          delete job.failures;
+        if (rejection.kind === "hold") {
+          clearJobRetry(job);
+          if (!rejection.clearFailures) job.failures = rejection.failures;
           aborted = true;
-          if (ctx.hold) {
-            ctx.hold(
-              "Claude rechazó el envío (" +
-                error.message +
-                "). Revisá credenciales o configuración de la rutina.",
-              { code: "routine_dispatch_rejected", params: { detail: error.message } },
-            );
-            return;
-          }
-          ctx.save();
-          throw error;
-        }
-        const failures = (job.failures ?? 0) + 1;
-        if (failures > MAX_ROUTINE_DISPATCH_RETRIES) {
-          delete job.retryAt;
-          job.failures = failures;
-          aborted = true;
-          if (ctx.hold) {
-            ctx.hold("Se agotaron los reintentos de rutina (" + error.message + ").", {
-              code: "routine_retry_exhausted",
-              params: { detail: error.message },
-            });
-            return;
-          }
-          ctx.save();
-          throw error;
+          return holdOrThrow(ctx, rejection.message, rejection.reason, error);
         }
         // Only defer this job. Other jobs may still have results to collect.
-        const retryAt = routineDispatchRetryAt(failures, Date.now(), error.retryAt);
-        job.failures = failures;
-        job.retryAt = retryAt;
-        ctx.deferRoutine(retryAt);
+        job.failures = rejection.failures;
+        job.retryAt = rejection.retryAt;
+        ctx.deferRoutine(rejection.retryAt);
         ctx.save();
         return;
       }

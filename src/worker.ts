@@ -89,9 +89,8 @@ import {
   advanceCloud,
   type CloudBatch,
   type CloudState,
-  MAX_ROUTINE_DISPATCH_RETRIES,
+  classifyRoutineRejection,
   reviewsUnchanged,
-  routineDispatchRetryAt,
 } from "./review/cloud-review";
 import { ConflictModels } from "./review/conflict-model";
 import {
@@ -148,7 +147,6 @@ import {
 } from "./review/review-report";
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review/review-requests";
 import { ReviewSelectors } from "./review/review-selector";
-import { isRejected, routineLimited } from "./review/routine";
 import {
   correctedSource,
   fromGitHub,
@@ -2936,48 +2934,29 @@ export class Worker {
     try {
       session = await integrationSession.send(b, loopBudget(this.q.db), this.request);
     } catch (error) {
-      if (isRejected(error)) {
-        console.warn("Routine dispatch rejected", b.repo, b.id, error.message);
+      const rejection = classifyRoutineRejection(error, b.dispatchFailures);
+      if (rejection) {
+        console.warn("Routine dispatch rejected", b.repo, b.id, rejection.detail);
         delete b.localDispatchPending;
-        if (!routineLimited(error)) {
+        if (rejection.kind === "hold") {
           delete b.dispatchRejected;
           delete b.dispatchRetryAt;
-          delete b.dispatchFailures;
+          if (rejection.clearFailures) delete b.dispatchFailures;
+          else b.dispatchFailures = rejection.failures;
           if (b.cloud) b.cloud.phase = "review";
-          return this.save(
-            b,
-            "hold",
-            "Se rechazó el envío de la rutina (" +
-              error.message +
-              "). Revisá credenciales o configuración de la rutina.",
-            { code: "routine_dispatch_rejected", params: { detail: error.message } },
-          );
+          return this.save(b, "hold", rejection.message, rejection.reason);
         }
-        const failures = (b.dispatchFailures ?? 0) + 1;
-        if (failures > MAX_ROUTINE_DISPATCH_RETRIES) {
-          delete b.dispatchRejected;
-          delete b.dispatchRetryAt;
-          b.dispatchFailures = failures;
-          if (b.cloud) b.cloud.phase = "review";
-          return this.save(
-            b,
-            "hold",
-            "Se agotaron los reintentos de rutina (" + error.message + ").",
-            { code: "routine_retry_exhausted", params: { detail: error.message } },
-          );
-        }
-        const retryAt = routineDispatchRetryAt(failures, Date.now(), error.retryAt);
-        b.dispatchFailures = failures;
-        b.dispatchRetryAt = retryAt;
+        b.dispatchFailures = rejection.failures;
+        b.dispatchRetryAt = rejection.retryAt;
         // Reviewed batches resume through reviewSources. The others need a marker.
         if (b.primaryReviews && !b.reviewFix) {
           if (b.cloud) b.cloud.phase = "review";
         } else b.dispatchRejected = true;
-        this.deferRoutine(b, retryAt);
+        this.deferRoutine(b, rejection.retryAt);
         return this.save(
           b,
           "awaiting",
-          reviewMessages.exhaustedUntil + new Date(retryAt).toUTCString() + ".",
+          reviewMessages.exhaustedUntil + new Date(rejection.retryAt).toUTCString() + ".",
         );
       }
       if (!b.localDispatchPending) throw error;

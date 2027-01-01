@@ -909,13 +909,8 @@ export class LoopCycle {
         blockedIdleRetry,
       };
     };
-    const checkLimit =
-      3 +
-      (group
-        ? Math.max(reviewWindow, this.config.batchSize?.() ?? 1)
-        : subscription
-          ? reviewSlots.project
-          : 0);
+    const windowSize = reviewWindow(this.config.batchSize?.() ?? 1);
+    const checkLimit = 3 + (group ? windowSize : subscription ? reviewSlots.project : 0);
     const checkEligibility = (
       t: LoopTask,
     ): { wait: string } | { row: ClassifiedRow | undefined; stalled: boolean } => {
@@ -1188,7 +1183,7 @@ export class LoopCycle {
         }
         const remote = subscription && row?.state === "OPEN";
         if (
-          reviewed >= (group ? Math.max(reviewWindow, this.config.batchSize?.() ?? 1) : 1) ||
+          reviewed >= (group ? windowSize : 1) ||
           (!(row && reservedReviews.delete(row.num)) && !ctx.claimReview(remote))
         ) {
           // Preserve the last real visit so a skipped PR cannot jump ahead of an unseen one.
@@ -1244,7 +1239,7 @@ export class LoopCycle {
               )
                 continue;
               candidates.push({ pr: r.num, sha: r.sha });
-              if (candidates.length === reviewWindow) break;
+              if (candidates.length >= windowSize) break;
             }
           }
           const collect =

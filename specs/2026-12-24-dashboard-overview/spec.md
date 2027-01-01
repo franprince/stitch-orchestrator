@@ -152,7 +152,7 @@ Fran requested compact project cards above a single list and then clarified that
 
 ## Task view for side-by-side evaluation
 
-43. Add a private `#tareas` route and leave Resumen, Loops, Pull requests and Releases as they are. Show every open Stitch PR, unlinked Loop task, Dependabot update and release under whoever holds the next step: working, Fran, the worker or a new commit. Each row shows the **Código → Revisión → CI → develop** path, the blocker, how it resolves and when it is next tried. Group PRs of one project held by the same reason. State a time only when the worker's schedule or a recorded limit supports it, otherwise say **Sin hora**. Show unknown reasons as written. When the worker closes its queue to update, explain it above the tasks with the latest reopening time and the existing postpone action. Do not add navigation until Fran compares both views.
+43. Add a private `#tareas` route and leave Resumen, Loops, Pull requests and Releases as they are. Show every open Stitch PR, unlinked Loop task, Dependabot update and release under whoever holds the next step: working, Fran, the worker or a new commit. Each row shows the blocker, how it resolves and when it is next tried. Show the **Código → Revisión → CI → develop** path for individual PRs and active batches. Join into one path only the PRs of an active batch with the same owner and step. Keep distinct reasons visible and refresh them when they change. Count only PRs in PR groups and support expanding and collapsing the list. Other PRs of one project held by the same reason share a collapsible row that states their count and step, without joining lines or a common path. State a time only when the worker's schedule or a recorded limit supports it, otherwise say **Sin hora**. Show unknown reasons as written. When the worker closes its queue to update, explain it above the tasks with the latest reopening time and the existing postpone action. Fran compared both views on 2027-01-01 and asked for a **Tareas** tab in the main navigation, after Resumen.
 
 ## Mobile touch targets
 
@@ -165,3 +165,7 @@ Fran requested compact project cards above a single list and then clarified that
 
 47. An open Dependabot PR excluded by a human hold can settle. A failed read or another pending candidate still needs the short interval. Keep bounded reconciliation and stop scheduling reads when another flow takes the project. For post-merge checks, treat missing jobs on a successful workflow and unconfirmed or running jobs as pending. Reordering the same jobs must leave history unchanged.
 48. Record accepted manual Loop requests once, including sync and cancellation. Exclude rejected, stale and throttled requests. Report failures at verification or submission without sensitive details. Distinguish board read recovery from task changes. Record changes to a release wait even within one phase. Keep the operator guide and dashboard in sync about the GitHub history requirement.
+
+## Loop history across planning passes
+
+49. Both worker roles compare successive remote boards before local planning annotates tasks. Identical reads with local progress or a transient read failure yield no task update. Retain real changes, failures, recoveries and manual events.

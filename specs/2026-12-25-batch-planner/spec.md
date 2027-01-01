@@ -183,3 +183,7 @@ With a batch size of four and the default threshold, nine open sources allow an 
     Only the Loop cycle releases a selection. The batch writer, Dependabot reviews, PC pickup and unlinked reviews therefore honor it only while Loop can still advance the project. Loop cannot advance it when automation is off or paused, the board is read-only or there is no recent Stitch sync. Count from the first poll that finds this. After 15 minutes those workers treat the project as free, and they honor the selection again once Loop can advance. A restart, a slow poll and a Stitch backoff never start the count. An integrating batch always keeps its sources.
 
 37. In the orchestrator, update an outdated branch before its Loop review, so one review covers the commit that will merge. The request names the exact head, expires after 15 minutes and never authorizes a review, an approval or a merge. The five-minute limit between updates keeps the turn. Blocked PRs skip this step so their findings are handled first.
+
+## Scope retries after routine errors
+
+On both workers, wait five minutes after a scope routine throws for the same evidence. Preserve the wait on restart, allow changed inputs immediately and keep the normal collection interval for a pending vote. A failed call grants no approval.
