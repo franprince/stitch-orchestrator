@@ -432,7 +432,10 @@ def reconcile(repo, home, api, member, dispatch):
     path = "/pulls/%d" % saved["pr"]
 
     def current():
-        return pr_current(get, member, repo, q["pr"], base, q["head"], BRANCH, len(changes), check_issue_comments=True)
+        return pr_current(
+            get, member, repo, q["pr"], base, q["head"], BRANCH, len(changes),
+            check_issue_comments=True, check_base_last=True,
+        )
 
     if not current():
         return

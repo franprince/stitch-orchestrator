@@ -159,16 +159,32 @@ def branch_in_use(get, branch):
     return bool(get("/git/matching-refs/heads/" + branch) or get("/pulls?state=all&head=" + OWNER + ":" + branch))
 
 
-def pr_current(get, member, repo, number, base, head, branch=SETUP, count=1, *, check_issue_comments=False):
+def pr_current(
+    get, member, repo, number, base, head, branch=SETUP, count=1,
+    *, check_issue_comments=False, check_base_last=False,
+):
     path = "/pulls/%d" % number
     pr = get(path)
+
+    def unreviewed():
+        return (
+            not get(path + "/reviews")
+            and not get(path + "/comments")
+            and (not check_issue_comments or not get("/issues/%d/comments" % number))
+        )
+
+    if check_base_last:
+        return (
+            proposal(pr, repo, base, head, branch, count)
+            and unreviewed()
+            and get("/branches/develop")["commit"]["sha"] == base
+            and member(repo)
+        )
     return (
-        proposal(pr, repo, base, head, branch, count)
-        and not get(path + "/reviews")
-        and not get(path + "/comments")
-        and (not check_issue_comments or not get("/issues/%d/comments" % number))
+        member(repo)
+        and proposal(pr, repo, base, head, branch, count)
         and get("/branches/develop")["commit"]["sha"] == base
-        and member(repo)
+        and unreviewed()
     )
 
 

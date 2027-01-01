@@ -480,35 +480,32 @@ class Managed(unittest.TestCase):
         self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
         self.assertIsNone(self.reconcile())
 
-    def test_merge_aborts_if_base_or_membership_changes_during_comment_read(self):
+    def test_merge_aborts_if_comment_or_review_added_during_final_develop_read(self):
         self.assertEqual(self.reconcile(), "pending")
         lock = pathlib.Path(self.home.name) / "enrollment" / "new-project.merge"
-        for case in ("base", "membership"):
-            with self.subTest(case=case):
-                self.data["/branches/develop"] = dict(commit=dict(sha=self.base))
-                self.active = True
-                reads = 0
+        for target in ("/pulls/13/comments", "/pulls/13/reviews"):
+            with self.subTest(target=target):
+                self.data["/pulls/13/comments"] = []
+                self.data["/pulls/13/reviews"] = []
+                develop_reads = 0
 
                 def racing_api(repo, path, data=None, method="GET"):
-                    nonlocal reads
+                    nonlocal develop_reads
                     res = self.api(repo, path, data, method)
-                    if method == "GET" and path == "/pulls/13/comments":
-                        reads += 1
-                        if reads == 2:
-                            if case == "base":
-                                self.data["/branches/develop"] = dict(commit=dict(sha="c" * 40))
-                            else:
-                                self.active = False
+                    if method == "GET" and path == "/branches/develop":
+                        develop_reads += 1
+                        if develop_reads == 3:
+                            self.data[target] = [dict(id=1, body="hold")]
                     return res
 
                 result = enroll.reconcile(
                     self.repo,
                     pathlib.Path(self.home.name),
                     racing_api,
-                    lambda repo: self.active and repo == self.repo,
+                    lambda repo: repo == self.repo,
                     None,
                 )
-                self.assertEqual(reads, 2)
+                self.assertEqual(develop_reads, 3)
                 self.assertEqual(result, "pending")
                 self.assertFalse(lock.exists())
                 self.assertEqual(len(self.writes), 3)
