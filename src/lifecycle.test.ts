@@ -141,7 +141,7 @@ test("Metrics.stop drains in-flight refresh and prevents further poll scheduling
     return fetchGate.promise;
   }) as unknown as typeof fetch;
 
-  const polling = metrics.poll(["nihongo-renshuu"], () => false, request, 10);
+  const polling = metrics.poll(["nihongo-renshuu"], () => false, request, "loop");
   const stopping = metrics.stop();
   fetchGate.resolve(
     Response.json({
@@ -155,7 +155,7 @@ test("Metrics.stop drains in-flight refresh and prevents further poll scheduling
     }),
   );
   await Promise.all([stopping, polling]);
-  await metrics.poll(["nihongo-renshuu"], () => false, request, 10);
+  await metrics.poll(["nihongo-renshuu"], () => false, request, "loop");
 
   await metrics.refresh(["nihongo-renshuu"], () => false, request);
   expect(fetches).toBe(1);
