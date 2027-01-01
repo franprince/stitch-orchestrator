@@ -254,8 +254,23 @@ export function passiveReservation(b: Batch, pr: number): boolean {
     : b.state === "waiting" && row.status === "waiting" && row.reason === revisionWait;
 }
 
-export function projectOwner(reserved: Map<number, Batch>) {
-  for (const [pr, b] of reserved) if (!passiveReservation(b, pr)) return b;
+// A recovery that only waits to queue another review has no work in flight.
+// It keeps its source reserved, but a selection of other PRs can use the project.
+export function idleRecovery(b: Batch) {
+  return (
+    b.state === "recovering" &&
+    !!b.recovery?.length &&
+    b.recovery.every((r) => r.status === "queued" && !r.next) &&
+    !b.selected &&
+    !b.previous_pr &&
+    !b.scopeRepair &&
+    !b.localDispatchPending &&
+    !b.direct?.ci?.pending
+  );
+}
+
+export function projectOwner(reserved: Map<number, Batch>, yields?: (b: Batch) => boolean) {
+  for (const [pr, b] of reserved) if (!passiveReservation(b, pr) && !yields?.(b)) return b;
 }
 
 export const sourceCIWaiting =
