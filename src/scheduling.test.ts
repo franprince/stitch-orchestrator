@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { baseChangedDuringCI } from "./auto-recovery";
 import { reviewable } from "./candidate";
 import { workflows } from "./ci-config";
 import { ApprovedWorker } from "./fixtures/approved-worker";
@@ -338,6 +339,50 @@ test("an integrating batch stays selected even without a recent Loop pass", () =
   db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ active })]);
   selectionIdle(db, repo, Date.now() - selectionStaleMs);
   expect(liveSelection(db, repo)).toEqual(members);
+});
+
+test("an idle recovery owner yields the project to a Loop selection of other PRs", async () => {
+  for (const mode of ["idle", "pending CI", "owner selected"]) {
+    const { worker, repo, pulls } = batchQueue(3);
+    const db = worker.q.db;
+    registeredProject(db, repo);
+    ensureBatchState(db);
+    const owned = pulls[2];
+    const owner: Batch = {
+      repo,
+      id: "owner-" + mode,
+      state: "recovering",
+      started: now - 3600000,
+      base_sha: "old",
+      attempt: 1,
+      items: [{ pr: 3, paths: owned.paths, lines: 80, head_sha: "a".repeat(40) }],
+      pr: 3,
+      session: "cse_done",
+      head: "b".repeat(40),
+      reviewVerdict: "ok",
+      direct: {
+        branch: owned.head.ref,
+        tree: "tree",
+        result: "result",
+        ci: { after: 1, start: now - 3600000, pending: mode === "pending CI" },
+      },
+      recoveryChecked: Date.now(),
+      recovery: [{ pr: 3, sha: owned.head.sha, status: "queued", reason: "New review" }],
+    };
+    worker.save(owner, "recovering", baseChangedDuringCI);
+    const member = mode === "owner selected" ? owned : pulls[0];
+    const turn = [{ pr: member.number, sha: member.head.sha, since: now }];
+    db.run("INSERT INTO project_batch_state VALUES(?,?,?)", [repo, "w", JSON.stringify({ turn })]);
+    worker.loopSelected = () => true;
+    worker.loopAdmission = () => true;
+    await worker.tick([repo]);
+    const started = worker
+      .all()
+      .filter((b) => b.id !== owner.id)
+      .map((b) => b.items.map((i) => i.pr));
+    expect(started).toEqual(mode === "idle" ? [[1]] : []);
+    expect(worker.findById(owner.id)?.state).toBe("recovering");
+  }
 });
 
 test("the external writer rechecks all selected members and heads before launching", async () => {

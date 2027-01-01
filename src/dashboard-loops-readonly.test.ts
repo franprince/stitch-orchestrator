@@ -594,10 +594,10 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
   const repos = overrides.repos ?? [repo, "spoty-stats"];
   const stopped = overrides.stopped ?? [];
   const initialBatches = queryBatches(baseBatches, baseRows, new URLSearchParams(), stopped);
-  const currentBatches = queryBatches(
+  const overview = queryBatches(
     baseBatches,
     baseRows,
-    new URLSearchParams({ latest: "1" }),
+    new URLSearchParams("latest=1&map=overview"),
     stopped,
   );
   const initialPRs = queryPRs(
@@ -614,10 +614,23 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
     integratedTotal: initialPRs.integratedTotal,
     prBatches: initialPRs.batches,
     batchesTotal: initialBatches.total,
-    currentBatches: currentBatches.items,
-    currentBatchesTotal: currentBatches.total,
-    unblockTargets: currentBatches.unblockTargets,
-    unblockCount: currentBatches.unblockCount,
+    projectMap: {
+      items: overview.running ?? [],
+      total: (overview.running ?? []).length,
+      page: 0,
+      pageSize: 4,
+      pages: 1,
+      unblockCount: overview.unblockCount,
+      unblockTargets: overview.unblockTargets,
+    },
+    batchResults: {
+      items: overview.items,
+      total: overview.total,
+      failedCount: overview.failedCount,
+      waitingCount: overview.waitingCount,
+    },
+    unblockTargets: initialPRs.unblockTargets,
+    unblockCount: initialPRs.unblockCount,
     summary: computeSummary(prRepos, baseRows, baseBatches),
     processingCounts: computeProcessingCounts(prRepos, baseRows, baseBatches),
     charts: computeCharts(prRepos, baseRows, now),

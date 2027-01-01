@@ -4,6 +4,6 @@ import type { Dashboard } from "../dashboard";
 type Snapshot = ReturnType<Dashboard["snapshot"]>;
 export type DashboardSnapshot = Snapshot & {
   // Compatibility with a dashboard opened before batch pagination was introduced.
-  batches?: Snapshot["currentBatches"];
+  batches?: Snapshot["batchResults"]["items"];
   batchesTotal?: number;
 };
