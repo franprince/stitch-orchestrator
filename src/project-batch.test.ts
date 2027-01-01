@@ -1221,17 +1221,18 @@ test("reobserving source CI after a restart protects its peers without renewing 
   expect(poll(now + 3)).toEqual([]);
 });
 
-test("Loop groups compatible sources through the configured limit while keeping the anchor", () => {
-  const list = Array.from({ length: 16 }, (_, i) => ({
-    item: {
-      pr: i + 8,
-      head_sha: sha(i + 8),
-      paths: ["src/" + i + ".ts"],
-      lines: 10,
-      branch: "stitch/t" + i,
-    },
-    base,
+function compatibleItems(length: number) {
+  return Array.from({ length }, (_, i) => ({
+    pr: i + 8,
+    head_sha: sha(i + 8),
+    paths: ["src/" + i + ".ts"],
+    branch: "stitch/task-" + i,
+    lines: 10,
   }));
+}
+
+test("Loop groups compatible sources through the configured limit while keeping the anchor", () => {
+  const list = compatibleItems(16).map((item) => ({ item, base }));
   expect(compatible(list, 15, true)).toEqual(list.slice(0, 15));
   expect(compatible(list, 5, true)).toEqual(list.slice(0, 5));
   list[1].item.paths = list[0].item.paths;
@@ -1241,13 +1242,7 @@ test("Loop groups compatible sources through the configured limit while keeping 
 });
 
 test("unconfirmed selections recover through 15 sources with bounded reads and live heads", async () => {
-  const items = Array.from({ length: 15 }, (_, i) => ({
-    pr: i + 8,
-    head_sha: sha(i + 8),
-    paths: ["src/" + i + ".ts"],
-    branch: "stitch/task-" + i,
-    lines: 10,
-  }));
+  const items = compatibleItems(15);
   const batch = {
     id: "d".repeat(32),
     started: Date.now() - 300001,

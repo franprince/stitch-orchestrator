@@ -455,7 +455,10 @@ async function tasksView(
     text: () => clean(view),
     lane: (name: string) => clean(find((n) => n.id === "task-lane-" + name)[0]),
     rows: () => find((n) => n.className.startsWith("task-row")).map(clean),
-    toggleList: () => find((n) => n.className.includes("task-more"))[0].click(),
+    toggleList: (lane = "wait") => {
+      const section = find((n) => n.id === "task-lane-" + lane)[0];
+      find((n) => n.className.includes("task-more"), section)[0].click();
+    },
     rowNodes: () =>
       find((n) => n.className.startsWith("task-row")).map((row) => ({
         text: clean(row),
@@ -534,6 +537,10 @@ test("Tareas joins only the PRs of one batch and lists the rest without a shared
   expect(batch[0].text).toContain("Motivo del primero.");
   expect(batch[0].text).toContain("Motivo del segundo.");
   expect(batch[0]).toMatchObject({ loose: false, path: 1 });
+  view.toggleList("change");
+  expect(view.lane("change")).toContain("Ver 1 más");
+  view.toggleList("change");
+  expect(view.lane("change")).toContain("Ver menos");
   const waiting = rows.filter((row) => row.text.includes("#3"));
   expect(waiting).toHaveLength(1);
   expect(waiting[0].text).toContain("3 PRs con el mismo estado");

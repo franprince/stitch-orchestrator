@@ -907,10 +907,11 @@ def loop_check(request, get, *, pull=None):
 
 def process_loop(request):
     repo = request["repo"]
-    folder = HOME / "dispatched"
-    if "refresh" in request and re.fullmatch("[0-9a-f]{64}", request["id"]):
-        if (folder / ("refresh-" + request["id"])).exists():
-            return False
+    if not re.fullmatch("[0-9a-f]{64}", request["id"]):
+        return False
+    receipt = HOME / "dispatched" / ("refresh-" + request["id"])
+    if "refresh" in request and receipt.exists():
+        return False
     action = loop_check(request, lambda path: api(repo, path))
     if not action:
         return False
@@ -926,8 +927,7 @@ def process_loop(request):
         return True
     # Trigger the ordinary hosted workflow once per new base. Only the
     # existing verified billing path can request a runner.
-    folder.mkdir(mode=0o700, exist_ok=True)
-    receipt = folder / ("refresh-" + request["id"])
+    receipt.parent.mkdir(mode=0o700, exist_ok=True)
     if receipt.exists():
         return False
     label = "stitch-ci"

@@ -7144,8 +7144,11 @@ function collectTasks(rows, activity, now) {
       since: x.started,
       sinceLabel: "en curso",
     });
-  // Only a batch of the orchestrator is one piece of work. Other PRs of a
-  // project held by the same reason share a row without a common path.
+  return groupTasks(tasks, now);
+}
+
+// Waiting PRs can share a reason without sharing a CI run.
+function groupTasks(tasks, now) {
   const groups = new Map();
   for (const [index, task] of tasks.entries()) {
     const key = [task.repo, task.lane, task.step, task.title];
@@ -7153,22 +7156,19 @@ function collectTasks(rows, activity, now) {
     else if (task.batch) key.push("batch", task.batch);
     else key.push("waiting", task.how, task.since);
     const id = JSON.stringify(key);
-    const group = groups.get(id);
-    if (!group) groups.set(id, { ...task, id, reasons: [task.how] });
-    else {
-      group.prs.push(...task.prs);
-      group.reasons.push(task.how);
-      if (task.until) group.until = Math.min(group.until ?? task.until, task.until);
-    }
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(task);
   }
-  return [...groups.values()].map((group) => ({
-    ...group,
-    how:
-      new Set(group.reasons).size === 1
-        ? group.how
-        : group.reasons.map((reason, i) => "#" + group.prs[i].num + " · " + reason).join(" · "),
-    time: taskTiming(group, now),
-  }));
+  return [...groups].map(([id, members]) => {
+    const first = members[0];
+    const group = { ...first, id, prs: members.flatMap((t) => t.prs) };
+    if (members.some((t) => t.how !== first.how))
+      group.how = members.map((t) => "#" + t.prs[0].num + " · " + t.how).join(" · ");
+    for (const { until } of members) {
+      if (until) group.until = Math.min(group.until ?? until, until);
+    }
+    return { ...group, time: taskTiming(group, now) };
+  });
 }
 
 function taskAlert(feed, now) {
@@ -7340,7 +7340,7 @@ function renderTask(task, expanded, toggle) {
     sources.unshift(
       el("p", "task-count", count + " PRs con el mismo estado · " + taskSteps[task.step]),
     );
-  if (loose || count > 4) {
+  if (count > 1) {
     const more = button(
       "task-source task-more",
       "",
