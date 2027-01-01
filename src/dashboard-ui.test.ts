@@ -321,6 +321,7 @@ async function tasksView(
     rollout,
     loops = [],
     background = [],
+    batches = [],
     initialRepo = "",
     withEtags = false,
     timeOfDay = () => "20:00",
@@ -359,6 +360,7 @@ async function tasksView(
     worker: { state: "active", updated: new Date(now).toISOString() },
     usage: { background },
     loops,
+    batches,
   };
   const activityBoard = {
     rows: new Map(),
@@ -385,8 +387,8 @@ async function tasksView(
     svg: () => node(),
     icon: () => "",
     link: (_repo: string, _pr: number, ...children: any[]) => node("", ...children),
-    button: (className: string, _label: string, _click: unknown, ...children: any[]) =>
-      node(className, ...children),
+    button: (className: string, _label: string, click: unknown, ...children: any[]) =>
+      Object.assign(node(className, ...children), { click }),
     workerForm: () => node("form"),
     stopped: () => false,
     plural: (n: number, one: string, many: string) => (n === 1 ? one : many),
@@ -453,6 +455,16 @@ async function tasksView(
     text: () => clean(view),
     lane: (name: string) => clean(find((n) => n.id === "task-lane-" + name)[0]),
     rows: () => find((n) => n.className.startsWith("task-row")).map(clean),
+    toggleList: (lane = "wait") => {
+      const section = find((n) => n.id === "task-lane-" + lane)[0];
+      find((n) => n.className.includes("task-more"), section)[0].click();
+    },
+    rowNodes: () =>
+      find((n) => n.className.startsWith("task-row")).map((row) => ({
+        text: clean(row),
+        loose: row.className.split(" ").includes("loose"),
+        path: find((n) => n.className === "task-flow", row).length,
+      })),
     steps: () => find((n) => n.attrs["aria-current"] === "step").map(clean),
   };
 }
@@ -503,6 +515,77 @@ test("Tareas says what each PR is doing, what holds it and when it resumes", asy
   expect(view.steps()).toContain("CI · Aprobado, espera CI");
   expect(view.steps()).toContain("Código · Stitch escribe código");
   expect(view.text()).toContain("Sin tareas: idle.");
+});
+
+test("Tareas joins only the PRs of one batch and lists the rest without a shared path", async () => {
+  const queued = "Espera a que termine la integración de #9.";
+  const view = await tasksView(
+    [
+      taskPR(1, "blocked", "Motivo del primero."),
+      taskPR(2, "blocked", "Motivo del segundo."),
+      taskPR(3, "eligible", queued),
+      taskPR(4, "eligible", queued),
+      taskPR(5, "eligible", queued),
+      taskPR(6, "blocked", "Motivo suelto."),
+    ],
+    { batches: [{ repo: "app", prs: [1, 2], state: "checking", started: Date.now() - 60_000 }] },
+  );
+  const rows = view.rowNodes();
+  const batch = rows.filter((row) => row.text.includes("#1"));
+  expect(batch).toHaveLength(1);
+  expect(batch[0].text).toContain("#2");
+  expect(batch[0].text).toContain("Motivo del primero.");
+  expect(batch[0].text).toContain("Motivo del segundo.");
+  expect(batch[0]).toMatchObject({ loose: false, path: 1 });
+  view.toggleList("change");
+  expect(view.lane("change")).toContain("Ver 1 más");
+  view.toggleList("change");
+  expect(view.lane("change")).toContain("Ver menos");
+  const waiting = rows.filter((row) => row.text.includes("#3"));
+  expect(waiting).toHaveLength(1);
+  expect(waiting[0].text).toContain("3 PRs con el mismo estado");
+  expect(waiting[0].text).toContain("#4");
+  expect(waiting[0].text).toContain("#5");
+  expect(waiting[0]).toMatchObject({ loose: true, path: 0 });
+  const single = rows.filter((row) => row.text.includes("#6"));
+  expect(single).toHaveLength(1);
+  expect(single[0]).toMatchObject({ loose: false, path: 1 });
+});
+
+test("Tareas updates batch reasons and keeps owners and unlinked tasks separate", async () => {
+  const view = await tasksView(
+    [taskPR(1, "blocked", "Inicial"), taskPR(2, "manual", "Requiere intervención")],
+    {
+      batches: [{ repo: "app", prs: [1, 2], state: "checking", started: Date.now() }],
+      loops: ["Primera", "Segunda"].map((title) => ({ repo: "app", title, state: "PENDING" })),
+    },
+  );
+  expect(view.lane("you")).toContain("#2");
+  expect(view.lane("change")).toContain("Inicial");
+  expect(view.lane("wait")).not.toContain("PRs con el mismo estado");
+  expect(view.lane("wait")).toContain("Segunda");
+  view.state.rows[0].processing.reason = "Actualizado";
+  await view.timers.shift()?.();
+  expect(view.lane("change")).toContain("Actualizado");
+  expect(view.lane("change")).not.toContain("Inicial");
+});
+
+test("Tareas can collapse and reopen both short and long waiting lists", async () => {
+  for (const count of [2, 7]) {
+    const view = await tasksView(
+      Array.from({ length: count }, (_, i) => taskPR(i + 1, "eligible", "En espera")),
+    );
+    if (count > 4) view.toggleList();
+    expect(view.text()).toContain("#" + count);
+    view.toggleList();
+    expect(view.text()).not.toContain("#" + count);
+    view.toggleList();
+    expect(view.text()).toContain("#" + count);
+    view.toggleList();
+    view.state.rows = view.state.rows.slice(0, 1);
+    await view.timers.shift()?.();
+    expect(view.text()).toContain("#1");
+  }
 });
 
 test("Tareas reports a closed queue with its latest reopening time", async () => {

@@ -403,7 +403,21 @@ export class AstraScope {
         strong ? first?.evidence : row?.evidence,
         doubt ? canEscalate : current,
       )
-        .catch(() => console.warn("Routine scope unavailable", repo, item.pr))
+        .catch(() => {
+          // A late failure must not replace a verdict saved by another worker.
+          try {
+            this.db.run(
+              `INSERT INTO astra_scope VALUES(?,'unavailable',?,NULL)
+               ON CONFLICT(id) DO UPDATE SET verdict='unavailable',updated=excluded.updated
+               WHERE updated=? AND verdict IN ('unavailable','pending','backoff')`,
+              [id, Date.now(), row?.updated ?? null],
+            );
+            this.routinePoll.delete(id);
+          } catch {
+            this.routinePoll.set(id, Date.now() + retryMs);
+          }
+          console.warn("Routine scope unavailable", repo, item.pr);
+        })
         .finally(() => this.active.delete(id));
       this.onBackground?.(job);
       return "pending";
