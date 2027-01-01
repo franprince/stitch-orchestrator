@@ -29,6 +29,7 @@ import { loopRole, pcOfferCutoff } from "./receipts";
 import { inspectionOnly } from "./review-model";
 import { safeSelection, selectionAnswer } from "./selection";
 import { routineVote } from "./sessions";
+import { isSafeVerdictReason } from "./verdict-safety";
 
 type Offer = {
   id: string;
@@ -285,12 +286,7 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
               ["complete", "repair", "obsolete", "wait"] as const,
               [],
             );
-            if (
-              result.reason.length <= 500 &&
-              !sensitivePatch(result.reason) &&
-              !/[<>\x60\p{Cc}]|https?:/iu.test(result.reason)
-            )
-              vote = result;
+            if (isSafeVerdictReason(result.reason)) vote = result;
           } else {
             const result = routineVote(
               review,
