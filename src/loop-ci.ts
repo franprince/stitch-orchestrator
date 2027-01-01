@@ -10,7 +10,6 @@ import { mapWithConcurrency } from "./concurrency";
 import { dependencyCI, installationFailure } from "./dependency-ci";
 import { GitHubError, type LoopPullAPI } from "./github";
 import { type loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
-import { pcRequestRunning } from "./pc-ci";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
@@ -167,15 +166,7 @@ export async function loopCI(
         return "blocked";
       }
     }
-    fallback.save(
-      gate.state === "waiting" ? gate.pc : undefined,
-      gate.state === "waiting" && gate.pc
-        ? pcRequestRunning(gate.pc, latest, {
-            workflow: managedWorkflow,
-            pendingJobVerified: gate.pendingJobVerified,
-          })
-        : false,
-    );
+    fallback.save(gate.state === "waiting" ? gate.pc : undefined);
     if (gate.state === "waiting" && gate.pc) fallback.onPending?.();
     if (
       gate.state === "waiting" &&

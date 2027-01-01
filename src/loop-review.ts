@@ -922,10 +922,10 @@ export class LoopReview {
       {
         ...fallback,
         confirm: (check) => this.effects.commit(repo, () => fallback.confirm(check)),
-        save: (pc, running) => {
+        save: (pc) => {
           if (!pc) return fallback.save();
           this.effects.commit(repo, () => {
-            fallback.save(pc, running);
+            fallback.save(pc);
             return true;
           });
         },

@@ -3,7 +3,6 @@ import type { API } from "./github";
 import { ownRepo } from "./loop-api";
 import type { loopFallback } from "./managed-ci";
 import { nativeRequest, nativeResult } from "./native-ci";
-import { pcRequestRunning } from "./pc-ci";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
@@ -37,7 +36,7 @@ export async function orchestratorCI(
     if (current.size !== required.size || [...required.keys()].some((k) => !current.has(k)))
       return "ci_failed";
     const pc = await nativeRequest(api, x, [...current.values()], required, fallback.previous);
-    fallback.save(pc, pc ? pcRequestRunning(pc, current) : false);
+    fallback.save(pc);
     if (pc) return "checking";
   }
   for (const [workflow, name] of orchestratorJobs) {

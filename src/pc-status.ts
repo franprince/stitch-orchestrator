@@ -174,6 +174,19 @@ export function pcQueueStatus(
     firstSeen.clear();
     return { count: 0, oldestSince: null, items: [] };
   }
+  const runningCI = new Map<string, number>();
+  if (hasTable(db, "project_registry")) {
+    try {
+      const activeCI = db
+        .query<{ repo: string; ci_pr: number }, (string | number)[]>(
+          `SELECT repo,ci_pr FROM project_registry WHERE ci_pr IS NOT NULL AND ci_at IS NOT NULL AND ci_at>? AND repo IN (${placeholders})`,
+        )
+        .all(cutoff, ...allowed);
+      for (const entry of activeCI) runningCI.set(entry.repo, entry.ci_pr);
+    } catch {
+      // Ignore older project_registry schemas without ci_pr/ci_at columns.
+    }
+  }
   const liveKeys = new Set<string>();
   const items: PCQueueItem[] = [];
   for (const row of rows) {
@@ -183,7 +196,8 @@ export function pcQueueStatus(
     } catch {
       continue;
     }
-    if (!isRecord(parsed) || parsed.inactive || parsed.running === true) continue;
+    if (!isRecord(parsed) || parsed.inactive) continue;
+    if (runningCI.get(row.repo) === row.pr) continue;
     const key = pcQueueKey(row.repo, row.pr, row.head, row.base, parsed.run, parsed.attempt);
     liveKeys.add(key);
     const prev = firstSeen.get(key);

@@ -6,7 +6,6 @@ import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { canUpgradeCI, loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import { nativeRequest, pushOnly } from "./native-ci";
-import { pcQueueStatus } from "./pc-status";
 
 const token = process.env.GITHUB_TOKEN;
 afterEach(() => {
@@ -1021,19 +1020,12 @@ test.each(["bookmark-save", "garden"])("%s verifies the direct job and PR", asyn
   job.labels = ["ubuntu-24.04"];
   expect(await dependencyCI(api, subject)).toEqual({ state: "waiting", pc: undefined });
   job.labels = ["stitch-direct-87"];
-  const queueSeen = new Map<string, number>();
   expect(await inspect()).toBe("blocked");
   expect(saved().previous).toEqual(pc);
-  expect(pcQueueStatus(db, queueSeen, [repo]).count).toBe(1);
   run.status = job.status = "in_progress";
   job.runner_id = 33;
   expect(await inspect()).toBe("blocked");
   expect(saved().previous).toEqual(pc);
-  expect(pcQueueStatus(db, queueSeen, [repo])).toEqual({
-    count: 0,
-    oldestSince: null,
-    items: [],
-  });
   expect(await dependencyCI(api, subject, pc)).toEqual({ state: "waiting", pc });
   run.status = job.status = "completed";
   run.conclusion = job.conclusion = "success";
