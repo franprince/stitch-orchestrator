@@ -14,7 +14,8 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-MIN_TOUCH_PX = 43.5
+MIN_TOUCH_PX = 44
+VIEWPORTS = [(390, 844), (360, 844)]
 VIEWS = [
     ("resumen", ""),
     ("pull-requests", "#prs"),
@@ -144,51 +145,58 @@ def main() -> int:
         failures: list[str] = []
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            for vp_w, vp_h in [(390, 844), (360, 844)]:
+            for vp_w, vp_h in VIEWPORTS:
                 context = browser.new_context(viewport={"width": vp_w, "height": vp_h})
                 page = context.new_page()
                 for name, suffix in VIEWS:
                     page.goto(base_url + suffix, wait_until="networkidle")
                     page.wait_for_timeout(300)
+                    view_failures: list[str] = []
                     res = page.evaluate(AUDIT_JS, MIN_TOUCH_PX)
                     if res["overflow"]:
-                        failures.append(
+                        view_failures.append(
                             f"{vp_w}x{vp_h} [{name}] horizontal overflow: "
                             f"scrollWidth={res['scrollWidth']} > clientWidth={res['clientWidth']}"
                         )
                     if res["small"]:
                         for item in res["small"]:
-                            failures.append(
+                            view_failures.append(
                                 f"{vp_w}x{vp_h} [{name}] undersized {item['w']}x{item['h']} "
                                 f"<{item['tag']}{item['id']}{item['cls']}> {item['text']!r}"
                             )
                     if res["smallFonts"]:
-                        failures.append(
+                        view_failures.append(
                             f"{vp_w}x{vp_h} [{name}] mobile .search input font-size < 16px: {res['smallFonts']}"
                         )
-                    if vp_w == 390:
-                        for sel in REQUIRED_SELECTORS.get(name, []):
-                            matches = page.eval_on_selector_all(
-                                sel,
-                                """(els, minPx) => els
-                                    .filter(el => {
-                                        const s = getComputedStyle(el);
-                                        const r = el.getBoundingClientRect();
-                                        return s.display !== 'none' && s.visibility !== 'hidden'
-                                            && !el.closest('[hidden]') && (r.width > 0 || r.height > 0);
-                                    })
-                                    .map(el => {
-                                        const r = el.getBoundingClientRect();
-                                        return { w: r.width, h: r.height, ok: r.width >= minPx && r.height >= minPx };
-                                    })""",
-                                MIN_TOUCH_PX,
+                    for sel in REQUIRED_SELECTORS.get(name, []):
+                        matches = page.eval_on_selector_all(
+                            sel,
+                            """(els, minPx) => els
+                                .filter(el => {
+                                    const s = getComputedStyle(el);
+                                    const r = el.getBoundingClientRect();
+                                    return s.display !== 'none' && s.visibility !== 'hidden'
+                                        && s.opacity !== '0' && !el.closest('[hidden]')
+                                        && !el.closest('dialog:not([open])') && (r.width > 0 || r.height > 0);
+                                })
+                                .map(el => {
+                                    const r = el.getBoundingClientRect();
+                                    return { w: r.width, h: r.height, ok: r.width >= minPx && r.height >= minPx };
+                                })""",
+                            MIN_TOUCH_PX,
+                        )
+                        if not matches:
+                            view_failures.append(
+                                f"{vp_w}x{vp_h} [{name}] required selector not visible: {sel}"
                             )
-                            if not matches:
-                                failures.append(f"390x844 [{name}] required selector not visible: {sel}")
-                            elif any(not m["ok"] for m in matches):
-                                failures.append(f"390x844 [{name}] selector below 44px: {sel} -> {matches}")
+                        elif any(not m["ok"] for m in matches):
+                            view_failures.append(
+                                f"{vp_w}x{vp_h} [{name}] selector below {MIN_TOUCH_PX}px: {sel} -> {matches}"
+                            )
+                    failures.extend(view_failures)
+                    status = "FAIL" if view_failures else "OK"
                     print(
-                        f"OK {vp_w}x{vp_h} [{name}]: overflow={res['overflow']}, "
+                        f"{status} {vp_w}x{vp_h} [{name}]: overflow={res['overflow']}, "
                         f"undersized={len(res['small'])}"
                     )
                 context.close()
