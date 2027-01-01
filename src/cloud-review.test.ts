@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { previewCloud } from "../tools/review-cloud";
 import { Dashboard } from "./dashboard";
@@ -7,10 +8,17 @@ import { batchSummaries, classify, Metrics, summarize } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
+import {
+  classifyRoutineRejection,
+  MAX_ROUTINE_DISPATCH_RETRIES,
+  routineDispatchRetryAt,
+} from "./review/cloud-review";
 import { githubFeedback } from "./review/github-review";
+import { loopBudget } from "./review/loop-budget";
 import { defaults } from "./review/review-model";
 import { remoteReviewTimeout } from "./review/review-report";
 import { reviewTarget } from "./review/review-requests";
+import { fireRoutine } from "./review/routine";
 
 const repo = "nihongo-renshuu",
   base_sha = "b".repeat(40);
@@ -1808,4 +1816,71 @@ test("long discussions require complete, distinct issue comment pages before app
   expect((await feedback(second, [summary()])).verdict).toBe("ok");
   const third = first.map((c) => ({ ...c, id: c.id + 200 }));
   await expect(feedback(second, third)).rejects.toThrow("Listado de reviews incompleto");
+});
+
+test("classifyRoutineRejection handles non-rejections, permanent 4xx holds, backoff deferrals, and retry exhaustion", async () => {
+  const routineError = async (status: number, headers?: Record<string, string>) => {
+    const request = Object.assign(async () => new Response(null, { status, headers }), {
+      preconnect: fetch.preconnect,
+    });
+    try {
+      await fireRoutine(loopBudget(new Database()), "trig_test", "private", "{}", request);
+    } catch (error) {
+      return error;
+    }
+    throw Error("Expected fireRoutine to reject");
+  };
+
+  expect(classifyRoutineRejection(new Error("boom"))).toBeNull();
+  expect(classifyRoutineRejection("boom")).toBeNull();
+  expect(classifyRoutineRejection(null)).toBeNull();
+  expect(classifyRoutineRejection(await routineError(500))).toBeNull();
+
+  for (const status of [400, 401, 403, 404]) {
+    const error = await routineError(status);
+    const decision = classifyRoutineRejection(error, 3);
+    expect(decision).toMatchObject({
+      kind: "hold",
+      clearFailures: true,
+      reason: { code: "routine_dispatch_rejected", params: { detail: `Routine HTTP ${status}` } },
+    });
+    expect(decision?.kind === "hold" && decision.message).toContain(`Routine HTTP ${status}`);
+  }
+
+  const now = Date.parse("2026-12-25T12:00:00Z");
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const shortLimited = await routineError(429, { "retry-after": "1" });
+    const expectedMinutes = [2, 4, 8, 16, 30];
+    for (let current = 0; current < MAX_ROUTINE_DISPATCH_RETRIES; current++) {
+      const decision = classifyRoutineRejection(shortLimited, current, now);
+      expect(decision).toMatchObject({
+        kind: "defer",
+        failures: current + 1,
+        retryAt: routineDispatchRetryAt(current + 1, now, now + 1000),
+      });
+      expect(decision?.kind === "defer" && decision.retryAt).toBe(
+        now + expectedMinutes[current] * 60_000,
+      );
+    }
+
+    const longLimited = await routineError(429, { "retry-after": "3600" });
+    const longDecision = classifyRoutineRejection(longLimited, 0, now);
+    expect(longDecision).toMatchObject({
+      kind: "defer",
+      failures: 1,
+      retryAt: now + 3600 * 1000,
+    });
+
+    const exhausted = classifyRoutineRejection(shortLimited, MAX_ROUTINE_DISPATCH_RETRIES, now);
+    expect(exhausted).toMatchObject({
+      kind: "hold",
+      clearFailures: false,
+      failures: MAX_ROUTINE_DISPATCH_RETRIES + 1,
+      reason: { code: "routine_retry_exhausted", params: { detail: "Routine HTTP 429" } },
+    });
+    expect(exhausted?.kind === "hold" && exhausted.message).toContain("Routine HTTP 429");
+  } finally {
+    clock.mockRestore();
+  }
 });
