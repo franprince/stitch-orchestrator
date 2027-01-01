@@ -31,6 +31,7 @@ Fran approved the proposed maintainer, project worker, external deployment contr
 21. Recheck the release deadline and admission with the current time inside the runner recovery transaction. A manual or scheduled drain during verification leaves the failed release unchanged. A manual retry rejected during a drain tells the operator to retry when the queue reopens.
 22. Keep accepted Loop orders for the current workspace through catalog outages. A removed project or a different workspace cannot hold the deployment on an archived acceptance. Keep uncertain sends and the order history for reconciliation. A late acceptance updates the original receipt without writing task counts or occupancy to the replacement workspace.
 23. Verify the cached image before a heartbeat, including while a newer build is pending. Validate both journals before any rollout, including abbreviated UI receipts. Manual intervention and return to combined mode require stopping both installed timers and reconciling both journals.
+24. Unify degraded rollout alert severity (`reverted` and `offline`) across the dashboard header pill, service modal and `#tareas` view while keeping normal rollout phases (`pending`, `postponed`, `draining`, `deploying`) distinct. Show **Actualización revertida** (pink) or **Controlador sin respuesta** (orange) with `.limited` styling and the active rollout summary in `#worker`; mark the **Estado** tab with `Alerta activa`, accent `.rollout-controls` with matching severity, and prioritize **Estado** ahead of **Pausa** and **Límites** unless another tab is active or explicitly requested; and render **Revertida** (with **Ver estado** and **Ver cambios** when repo and revisions are available) or **Sin respuesta** (with **Ver estado**) banners in `#tareas`.
 
 ## Spec refinement
 
@@ -47,3 +48,5 @@ Fran verified the fourth review locally and requested fixes with regression test
 Fran sent five findings from a further review. All five were confirmed in the code and fixed with regression tests.
 
 Fran requested the follow-up fixes, regression tests, PR update and final review.
+
+PR #450 unified degraded rollout alert severity across the dashboard surfaces (`#worker`, service modal `Estado` tab and `#tareas`) and updated the operator documentation and specification to match.

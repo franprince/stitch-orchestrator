@@ -20,6 +20,7 @@
 - [x] 17. Fix the fifth review: accepted Loop orders, retries during a drain, held time behind a refused turn, and the failed-start marker after a Dokploy error or a forged journal.
 - [x] 18. Verify late runner recovery, held releases, removed workspaces, cached heartbeats, both journals and manual recovery instructions.
 - [x] 19. Check the receipt and reservation after a late Loop reply, clear old workspace markers and verify the manual retry error in the API response and the visible modal before reopening.
+- [x] 20. Unify degraded rollout alert severity (`reverted` and `offline`) across `#worker`, `Worker → Estado` and `#tareas`, add regression tests, and update operator docs, dashboard help and specs.
 
 ## Local verification
 
@@ -36,6 +37,8 @@ For the fifth review, the same checks passed with 1,687 Bun tests and 167 PC tes
 For the follow-up review, Bun 1.4.5 passed the frozen install, Biome, lint, formatting, typecheck and 1,687 tests on the branch. A temporary integration with develop at `45b99cb6` passed 1,699 Bun tests. Both runs passed 169 PC tests. Regression cases cover a drain or expiry during GitHub reads, first hold, workspace removal and reimport before and after the Stitch reply, the retry message during drain, uncertain sends, failed cache checks and invalid journals in either timer. Valid abbreviated UI receipts and legacy worker records remain readable. Both Docker smoke tests passed locally with isolated containers.
 
 Both production Dockerfiles built locally. The offline worker smoke test exercised a busy PC claim, container replacement, reservation continuity and resumed work while the maintainer stayed up. The dashboard smoke test kept a live batch through a failed UI replacement and rollback. A unit test covers the release history trigger after a reserved start. Dokploy requests, health failures and remote history used simulated responses. Production activation remains pending.
+
+For PR #450 (unified degraded rollout alert severity across `#worker`, `Worker → Estado` and `#tareas`, plus operator docs, dashboard help and spec updates), Bun 1.4.5 passed `bun run check`, `bun run typecheck`, the full Bun test suite (`src/dashboard-ui.test.ts`, `src/dashboard-rollout-alerts.test.ts`, `src/dashboard-assets.test.ts` and all other suites) and `bun run test:pc-ci` (178 PC tests). Desktop and mobile screenshots in headless Chrome verified `reverted` and `offline` states across `#tareas` and the `Estado` modal. Production rollout remains tracked separately below.
 
 ## Rollout
 
