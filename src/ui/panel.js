@@ -6017,7 +6017,7 @@ function pcStatusSection(now = Date.now()) {
     const queuedList = queued.map((n) => "#" + n).join(", ");
     if (!group.active) {
       const reviewUntil = group.separate.reviewUntil;
-      if (typeof reviewUntil === "number") {
+      if (typeof reviewUntil === "number" && Number.isFinite(reviewUntil)) {
         const reviewText =
           now >= reviewUntil
             ? "#" + first + " · revisión pendiente · turno individual vencido"
@@ -6030,9 +6030,11 @@ function pcStatusSection(now = Date.now()) {
       } else {
         const until = group.separate.until;
         const activeText =
-          typeof until !== "number" || now >= until
-            ? "#" + first + " · ventana vencida"
-            : "#" + first + " · quedan " + Math.ceil((until - now) / 60000) + " min de ventana";
+          typeof until !== "number" || !Number.isFinite(until)
+            ? "#" + first + " · en curso"
+            : now >= until
+              ? "#" + first + " · ventana vencida"
+              : "#" + first + " · quedan " + Math.ceil((until - now) / 60000) + " min de ventana";
         separateValue = queuedList ? activeText + " · en cola: " + queuedList : activeText;
       }
     } else {

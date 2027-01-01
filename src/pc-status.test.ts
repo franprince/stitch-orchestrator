@@ -2457,3 +2457,68 @@ test("healthDetail does not spin in a continuous refresh loop when STITCH_PC_BIL
   expect(h.fieldValue(detailContent, "Ruta por facturación")).toBe("Sin ventana activa");
   expect(h.timers.size).toBe(0);
 });
+
+test("healthDetail does not report separate PRs without a start timestamp as expired", async () => {
+  const now = Date.UTC(2026, 11, 30, 17, 0, 0);
+
+  // 1. Multiple separate PRs persisted without `since` or `reviewUntil` and with no active batch:
+  //    bookmarkGroupStatus omits `until`, and healthDetail must show an active state without a
+  //    countdown or "ventana vencida", preserving queued PRs and scheduling no timer.
+  const { db } = new Queue();
+  ensureBatchState(db);
+  db.run("INSERT INTO project_batch_state(repo,workspace,data) VALUES(?,?,?)", [
+    billingRepo,
+    "ws-1",
+    JSON.stringify({
+      separate: [
+        { pr: 142, sha: "a".repeat(40) },
+        { pr: 145, sha: "b".repeat(40) },
+      ],
+    }),
+  ]);
+  const group = bookmarkGroupStatus(db, "ws-1", billingRepo);
+  expect(group).toEqual({
+    separate: { members: [142, 145] },
+  });
+
+  const multiple = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: { count: 0, oldestSince: null, items: [] },
+      bookmarkGroup: group,
+    },
+    now,
+  );
+  multiple.api.healthDetail();
+  const multipleText = multiple.fieldValue(
+    multiple.elements.get("detail-content"),
+    "Respaldo individual",
+  );
+  expect(multipleText).toBe("#142 · en curso · en cola: #145");
+  expect(multipleText).not.toContain("ventana vencida");
+  expect(multipleText).not.toContain("quedan");
+  expect(multiple.timers.size).toBe(0);
+
+  // 2. Single separate PR without `since`/`until` and without an active batch:
+  //    shows active state without countdown, expiration, or queued suffix.
+  const single = await createHealthDetailHarness(
+    {
+      billing: null,
+      queue: { count: 0, oldestSince: null, items: [] },
+      bookmarkGroup: {
+        separate: { members: [142] },
+      },
+    },
+    now,
+  );
+  single.api.healthDetail();
+  const singleText = single.fieldValue(
+    single.elements.get("detail-content"),
+    "Respaldo individual",
+  );
+  expect(singleText).toBe("#142 · en curso");
+  expect(singleText).not.toContain("ventana vencida");
+  expect(singleText).not.toContain("quedan");
+  expect(singleText).not.toContain("en cola");
+  expect(single.timers.size).toBe(0);
+});
