@@ -14,3 +14,7 @@ The release panel labels two projects as disabled even though Dokploy deploys bo
 ## Spec refinement
 
 declined
+
+## Configured targets
+
+Read the host's `DEPLOYMENT_TARGETS` map of full GitHub names to application IDs. Verify both identity fields and the source before including an observation. Accept the manually pinned worker only for the designated application on `develop` with automatic deployment off and an immutable image from its repository. A new project selection never expands the observation list or grants deployment access.

@@ -1,15 +1,16 @@
 import { expect, test } from "bun:test";
-import { claimCodex } from "./codex-queue";
 import { projects } from "./dependency-review";
 import type { API } from "./github";
-import { githubFeedback } from "./github-review";
 import { ownRepo } from "./loop-api";
 import { LoopApps } from "./loop-apps";
-import { LoopEffects } from "./loop-effects";
-import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
+import { githubFeedback } from "./review/github-review";
+import { prepareReview } from "./review/primary-review";
+import { LoopEffects } from "./review/receipts";
+import { claimCodex } from "./review/workstation";
 import { fromGitHub } from "./review-patch";
+import { ensureWorkerSchema } from "./schema";
 
 const base = "b".repeat(40);
 const head = "a".repeat(40);
@@ -122,7 +123,33 @@ test("Codex rechecks imported apps before handing off a queued review", async ()
   ).toBeNull();
   expect(reads).toBe(0);
   db.run("INSERT INTO loop_imports VALUES(?, ?)", [repo, "ws-fresh"]);
-  const job = await claimCodex(db, env, () => api);
+  ensureWorkerSchema(db);
+  db.run("INSERT INTO batches VALUES(?,?)", [
+    "active",
+    JSON.stringify({ repo, state: "checking" }),
+  ]);
+  expect(await claimCodex(db, env, () => api)).toBeNull();
+  db.run("UPDATE batches SET data=json_set(data,'$.state','done') WHERE id='active'");
+  db.run("CREATE TABLE loop_busy(repo TEXT PRIMARY KEY)");
+  db.run("INSERT INTO loop_busy VALUES(?)", [repo]);
+  expect(await claimCodex(db, env, () => api)).toBeNull();
+  db.run("DELETE FROM loop_busy WHERE repo=?", [repo]);
+  // The newer PR was offered to the PC first. Its slot should go to the
+  // oldest source even if that source was just pushed again.
+  db.run("UPDATE loop_effects SET result=json_set(result,'$.createdAt','2026-11-01T01:00:00Z')");
+  db.run("INSERT INTO loop_effects VALUES(?, ?, 'routine-review', ?, ?, 1, 'retry', ?)", [
+    "b".repeat(64),
+    repo,
+    repo + "/41",
+    Date.now() - 5000,
+    JSON.stringify({ ...offer, pr: 41, createdAt: "2026-12-01T01:00:00Z" }),
+  ]);
+  const visited: number[] = [];
+  const job = await claimCodex(db, env, (_repo, num) => {
+    visited.push(num);
+    return api;
+  });
+  expect(visited).toEqual([42]);
   expect(job).not.toBeNull();
   expect(job?.id).toBe("a".repeat(64));
   expect(job?.purpose).toBe("review");
@@ -270,8 +297,8 @@ test("claimCodex caches branches/develop per repo for initial filtering, skips i
     `pulls/${validPr}`,
     "branches/develop",
   ]);
-  // 4 snapshot queries + 6 controls.guard() pause checks + 4 fresh take() readiness queries = 14.
-  expect(readinessQueries).toBe(14);
+  // Hoisted schema probes keep registry, capacity and selection queries constant across offers.
+  expect(readinessQueries).toBe(21);
 });
 
 test("claimCodex runs fromGitHub and githubFeedback in parallel for routine-opinion and revalidates before claiming", async () => {

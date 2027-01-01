@@ -16,13 +16,14 @@ function policy(repo: string) {
     "",
     "Usá develop como rama de partida y destino de todos los fixes y features. Creá las propuestas en ramas stitch/ del mismo repositorio y abrí los PRs contra develop. Reservá main para releases creadas desde develop por el orquestador. No hagas merges directos ni despliegues.",
     "",
-    "El orquestador reparte el cupo configurable de revisiones entre los proyectos. Proponé cambios pequeños, independientes y con tests. Evitá duplicar trabajo que ya esté en develop o en un PR abierto. Los cambios de backend pasan por Opus. Separá los cambios de base de datos, restauración o migraciones para inspección específica.",
+    "El orquestador reparte el cupo configurable de revisiones entre los proyectos. Proponé cambios pequeños, independientes y con tests. Evitá duplicar trabajo que ya esté en develop o en un PR abierto. Los cambios de backend requieren revisión reforzada. Separá los cambios de base de datos, restauración o migraciones para inspección específica.",
     "",
     "En un lote individual el orquestador puede agregar correcciones al PR original, pedir CI con la etiqueta stitch-ci e integrar ese PR en develop. Dejá esa etiqueta al orquestador. Un PR cerrado también puede haberse integrado en otro PR. Antes de proponer un seguimiento, comprobá el PR y el contenido de develop. Un merge en develop todavía no confirma la publicación en producción.",
   ].join("\n");
 }
 
 interface SyncPoliciesOptions {
+  activity?: import("./activity").Activity;
   db: Database;
   repos: readonly string[];
   configuredWorkspace: (repo: string) => string;
@@ -41,11 +42,15 @@ export async function notifyPolicy(
   repo: string,
   workspace: string,
   token: string,
-  request: typeof fetch = fetch,
-  now?: number,
-  verifyWritable?: () => Promise<boolean>,
-  canSend?: () => boolean,
+  options: {
+    request?: typeof fetch;
+    now?: number;
+    verifyWritable?: () => Promise<boolean>;
+    canSend?: () => boolean;
+    activity?: import("./activity").Activity;
+  } = {},
 ) {
+  const { request = fetch, now, verifyWritable, canSend, activity } = options;
   if (!workspace || !token) return "pending";
   if (stitchBackoffUntil(db, now ?? Date.now()) > 0) return "pending";
   if (canSend && !canSend()) return "pending";
@@ -90,6 +95,7 @@ export async function notifyPolicy(
       state,
       ...key,
     ]);
+  activity?.record(repo + " · Política de Stitch · " + state);
   return state;
 }
 
@@ -112,18 +118,16 @@ export async function syncPolicies(options: SyncPoliciesOptions) {
     const ws = configured || importedWorkspace(r);
     if (!ws) continue;
     try {
-      await notifyPolicy(
-        db,
-        r,
-        ws,
-        token,
+      await notifyPolicy(db, r, ws, token, {
         request,
         now,
-        configured ? undefined : () => verifyImportedWritable(r, ws),
-        () =>
+        verifyWritable: configured ? undefined : () => verifyImportedWritable(r, ws),
+        canSend: () =>
           !stopped(r) && (configured ? configuredWorkspace(r) === ws : importedWorkspace(r) === ws),
-      );
+        activity: options.activity,
+      });
     } catch (err) {
+      options.activity?.record(r + " · Error al sincronizar políticas de Stitch");
       if (recordStitchLimit(db, err, now)) break;
       if (err instanceof WrongProject) continue;
       console.warn("Stitch policy", r, err instanceof Error ? err.message : "unknown");

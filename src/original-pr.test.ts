@@ -2,18 +2,23 @@ import { expect, test } from "bun:test";
 import { integrationReady } from "./auto-recovery";
 import { actionsGate, checks, matchesRunPR, workflows } from "./ci";
 import { ApprovedWorker } from "./fixtures/approved-worker";
+import { registeredProject } from "./fixtures/project";
 import { type API, GitHubError } from "./github";
 import type { Board } from "./loop-api";
 import { Loops } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import { inspectWorkflow } from "./onboard";
-import { pcWait } from "./pc-ci";
+import { createVerifiedCommit } from "./original-pr";
+import { approvedBatch, pcWait } from "./pc-ci";
 import { requests } from "./pc-queue";
+import { projectRetry } from "./processing";
+import { refreshProjects, registrations, verifiedProjects } from "./project-registry";
 import { fullName, Queue } from "./queue";
-import { blockedReview } from "./review-report";
-import { reviewTarget } from "./review-requests";
+import { blockedReview } from "./review/review-report";
+import { reviewTarget } from "./review/review-requests";
 import { sweepFeedback } from "./stitch";
 import { type Batch, Worker } from "./worker";
+import { WorkerRollout } from "./worker-rollout";
 
 const sha = (c: string) => c.repeat(40);
 const base = sha("a"),
@@ -460,7 +465,7 @@ async function rejectedLoop(recovery = false, conflict = false) {
   return s;
 }
 
-test("busy projects persist an isolated repair turn and revalidate permissions at dispatch", async () => {
+test("busy projects defer an isolated repair turn and revalidate permissions at dispatch", async () => {
   for (const guard of ["active", "disabled", "new-base", "changes-requested"]) {
     const s = await rejectedLoop();
     const w = s.boot();
@@ -484,12 +489,7 @@ test("busy projects persist an isolated repair turn and revalidate permissions a
     await w.tick([repo]);
     expect(s.calls).toEqual([]);
     w.q.db.run("UPDATE pr_eligibility SET updated=0");
-    expect(
-      s
-        .boot()
-        .eligibility()
-        .get(repo + ":23:" + source),
-    ).toMatchObject({ status: "waiting", reason: "scope-repair" });
+    expect(w.findActive()).toEqual([]);
     expect(w.scopeDecision(repo, 23, source)?.verdict).toBe("manual");
     w.save(integration, "done");
     if (guard === "disabled") s.config.linked = false;
@@ -868,6 +868,21 @@ function fallback(local: boolean) {
   return { ...s, worker, waiting, oldRun: run };
 }
 
+test("a reviewed original PR on an outdated base retains its claim while awaiting Loop", async () => {
+  const s = fallback(true);
+  s.config.base = sha("7");
+  s.worker.loopAdmission = () => false;
+  await s.worker.tick([repo]);
+  await s.worker.tick([repo]);
+  expect(s.calls).toHaveLength(0);
+  expect(s.worker.planningNote({ repo, num: 23, sha: source })?.waitingForLoop).toBeTrue();
+  expect(s.worker.findById("isolated")?.state).toBe("recovering");
+  s.worker.loopAdmission = () => true;
+  await s.worker.tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].base_sha).toBe(s.config.base);
+});
+
 test("an approved recovery stranded by develop gets one fresh review, never credit for old CI", async () => {
   for (const local of [true, false]) {
     const s = fallback(local);
@@ -893,6 +908,74 @@ test("an approved recovery stranded by develop gets one fresh review, never cred
   }
 });
 
+test("a pending PC check keeps its poll interval during a drain", async () => {
+  const s = fallback(true);
+  s.worker.draining = () => true;
+  let reads = 0;
+  let wakes = 0;
+  s.config.onRead = async () => {
+    reads++;
+  };
+  s.worker.onWake = () => {
+    wakes++;
+  };
+  await s.worker.tick([repo]);
+  expect(s.worker.projectCIWait(repo)).toBeDefined();
+  const first = reads;
+  expect(first).toBeGreaterThan(0);
+  await s.worker.tick([repo]);
+  expect(reads).toBe(first);
+  expect(wakes).toBe(0);
+});
+
+test("a catalog outage cannot hide an admitted PC wait or allow a rollout", () => {
+  const { worker } = fallback(true);
+  const db = worker.q.db;
+  registeredProject(db, repo);
+  const gate = new WorkerRollout(
+    db,
+    () => worker.turns.busy,
+    Date.now,
+    () => worker.waitingForPC(),
+  );
+  gate.command(["stage", source, base, "1"]);
+  gate.decide(source, "drain");
+  expect(gate.command(["lock", source, "c".repeat(32)])).toBe("busy");
+  refreshProjects(
+    db,
+    registrations(db)!.map((record) => ({ record })),
+  );
+  expect(verifiedProjects(db)).toEqual([]);
+  expect(gate.snapshot()?.projects).toEqual([repo]);
+  expect(gate.command(["lock", source, "c".repeat(32)])).toBe("busy");
+});
+
+test("draining collects successful PC checks without planning a new batch", async () => {
+  const s = fallback(true);
+  const w = s.worker;
+  const gate = new WorkerRollout(
+    w.q.db,
+    () => w.turns.busy,
+    Date.now,
+    () => w.waitingForPC(),
+  );
+  gate.command(["stage", source, base, "1"]);
+  gate.decide(source, "drain");
+  w.draining = () => gate.draining;
+  const planned: string[] = [];
+  w.plan = async (r) => {
+    planned.push(r);
+    return undefined;
+  };
+  expect(gate.snapshot()?.projects).toEqual([repo]);
+  expect(gate.command(["lock", source, "c".repeat(32)])).toBe("busy");
+  Object.assign(s.oldRun, s.run(12), { status: "completed", conclusion: "success" });
+  await w.tick([repo, "asaichi-coffee"]);
+  expect(w.projectCIWait(repo)).toBeUndefined();
+  expect(w.findById("isolated")?.state).toBe("closing");
+  expect(planned).toEqual([]);
+});
+
 test("PC fallback reserves only its project, even across a worker restart", async () => {
   const s = fallback(true);
   s.waiting.recoveryChecked = Date.now();
@@ -908,7 +991,7 @@ test("PC fallback reserves only its project, even across a worker restart", asyn
   s.waiting.direct!.ci!.start -= 7200001;
   s.worker.save(s.waiting, "waiting", pcWait);
   await worker.tick([repo]);
-  expect(planned).toEqual(["asaichi-coffee", repo]);
+  expect(planned).toEqual(["asaichi-coffee"]);
 });
 
 test("legacy approved PC holds get one automatic review on a different base", async () => {
@@ -1326,28 +1409,32 @@ test("stale heads, external failures, skipped jobs and new feedback prevent merg
   }
 });
 
+function withSibling(s: ReturnType<typeof sandbox>): API {
+  const sibling = {
+    ...s.pr,
+    number: 24,
+    created_at: "2026-01-01T00:00:00Z",
+    head: { ...s.pr.head, ref: "stitch/other", sha: sha("7") },
+  };
+  return async (path, method, data) => {
+    if (path.startsWith("pulls?state=open")) return [s.pr, sibling];
+    if (path === "pulls/24") return sibling;
+    if (path.startsWith("pulls/24/files?")) return s.api(path.replace("24", "23"));
+    if (path.startsWith("actions/runs?") && path.includes(sibling.head.sha))
+      return { workflow_runs: [] };
+    return s.api(path, method, data);
+  };
+}
+
 for (const gate of ["Loop", "scope"])
-  test(`an original CI retry waiting for ${gate} admission leaves the next approved PR runnable`, async () => {
+  test(`an original CI retry reserves only its PR while waiting for ${gate} admission`, async () => {
     const s = sandbox(true);
     await s.step();
     await s.step();
     s.runs.push(s.run(11, "failure"));
     const failed = await s.step(false);
     expect(failed.state).toBe("retryQueued");
-    const sibling = {
-      ...s.pr,
-      number: 24,
-      created_at: "2026-01-01T00:00:00Z",
-      head: { ...s.pr.head, ref: "stitch/other", sha: sha("7") },
-    };
-    const api: API = async (path, method, data) => {
-      if (path.startsWith("pulls?state=open")) return [s.pr, sibling];
-      if (path === "pulls/24") return sibling;
-      if (path.startsWith("pulls/24/files?")) return s.api(path.replace("24", "23"));
-      if (path.startsWith("actions/runs?") && path.includes(sibling.head.sha))
-        return { workflow_runs: [] };
-      return s.api(path, method, data);
-    };
+    const api = withSibling(s);
     let blocked = true;
     class ScopeWorker extends Worker {
       protected override scope(_api: API, _repo: string, item: Batch["items"][number]) {
@@ -1368,10 +1455,67 @@ for (const gate of ["Loop", "scope"])
     await worker.tick([repo]);
     expect(launches).toEqual([[24]]);
     expect(worker.findById(failed.id)).toEqual(failed);
+    expect(projectRetry(worker.all(), worker)).toBeUndefined();
+    expect(projectRetry(worker.all(), s.boot())?.id).toBe(failed.id);
     blocked = false;
     worker.loopAdmission = () => true;
     await worker.tick([repo]);
     expect(launches).toEqual([[24], [23]]);
+  });
+
+for (const requestState of ["ready", "reserved", "waiting for CI"])
+  test(`a direct retry leaves independent work eligible when a review request is ${requestState}`, async () => {
+    const s = sandbox(true);
+    await s.step();
+    await s.step();
+    s.runs.push(s.run(11, "failure"));
+    const retry = await s.step(false);
+    expect(retry.state).toBe("retryQueued");
+    const sibling = (number: number, id: string) => ({
+      ...s.pr,
+      number,
+      created_at: "2026-01-01T00:00:00Z",
+      head: { ...s.pr.head, ref: "stitch/other-" + number, sha: sha(id) },
+    });
+    const independent = sibling(24, "7");
+    const priority = sibling(25, "8");
+    const others = requestState === "reserved" ? [independent] : [independent, priority];
+    const worker = s.boot();
+    worker.client = () => async (path, method, data) => {
+      if (path.startsWith("pulls?state=open")) return [s.pr, ...others];
+      for (const p of others) {
+        if (path === "pulls/" + p.number) return p;
+        if (path.startsWith("pulls/" + p.number + "/files?"))
+          return [{ filename: "src/style-" + p.number + ".css", patch: "+style" }];
+        if (path.startsWith("pulls/" + p.number + "/reviews?")) return [];
+        if (path.startsWith("actions/runs?") && path.includes(p.head.sha)) {
+          if (p !== priority || requestState !== "waiting for CI") return { workflow_runs: [] };
+          const pending = {
+            ...s.run(20),
+            status: "in_progress",
+            conclusion: null,
+            head_sha: p.head.sha,
+            head_branch: p.head.ref,
+            pull_requests: [{ number: p.number, head: p.head, base: p.base }],
+          };
+          return { total_count: 1, workflow_runs: [pending] };
+        }
+      }
+      return s.api(path, method, data);
+    };
+    worker.loopAdmission = (_repo, num) => num !== 23;
+    const form = new URLSearchParams({ action: "save", revision: "0", limit: "6", batchSize: "1" });
+    expect(worker.controls.change(form, [repo])).toBe("save");
+    const target = requestState === "reserved" ? s.pr : priority;
+    const request = { repo, num: target.number, sha: target.head.sha };
+    worker.requests.enqueue(request);
+    await worker.tick([repo]);
+    const ready = requestState === "ready";
+    const chosen = ready ? priority : independent;
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0].items).toEqual([{ pr: chosen.number, head_sha: chosen.head.sha }]);
+    expect(worker.requests.pending(repo)).toEqual(ready ? [] : [request]);
+    expect(worker.findById(retry.id)).toEqual(retry);
   });
 
 test("a failed direct run sends the current corrected SHA to Opus and repeats CI on the same PR", async () => {
@@ -1753,6 +1897,31 @@ test("automatic dispatch revalidates mutable controls when changes are requested
   }
 });
 
+test("verified scope repair launch revalidates pull-object eligibility guards after planning", async () => {
+  for (const mutation of ["merged", "rejection_label", "draft", "conflict_snapshot"] as const) {
+    const s = await rejectedLoop();
+    const w = s.boot();
+    const originalLaunch = w.launch.bind(w);
+    let launched = false;
+    w.launch = async (plan, failed) => {
+      launched = true;
+      if (mutation === "merged") s.pr.merged = true;
+      if (mutation === "rejection_label") s.pr.labels = [{ name: "stitch:rejected" }];
+      if (mutation === "draft") s.pr.draft = true;
+      if (mutation === "conflict_snapshot") {
+        s.pr.mergeable = false;
+        s.pr.mergeable_state = "dirty";
+      }
+      return originalLaunch(plan, failed);
+    };
+    s.reads.length = 0;
+    await w.tick([repo]);
+    expect(launched).toBeTrue();
+    expect(s.calls).toEqual([]);
+    expect(s.reads.filter((p) => p === "pulls/23")).toHaveLength(2);
+  }
+});
+
 test("scope repair launch checks develop after fetching evidence and aborts if develop advances", async () => {
   const s = await rejectedLoop();
   const evidencePath = `compare/${base}...${source}?per_page=1`;
@@ -1800,7 +1969,7 @@ test("direct Worker.launch re-checks PR state after reading files and aborts if 
   expect(pullAfterFilesIndex).toBeGreaterThan(filesIndex);
 });
 
-test("continueScope re-checks PR state after reading files and does not publish scope-repair eligibility if auto_merge is enabled during file reads", async () => {
+test("deferred scope waits for CI and re-checks PR state after reading files and does not publish scope-repair eligibility if auto_merge is enabled during file reads", async () => {
   const s = await rejectedLoop();
   const w = s.boot();
   const integration: Batch = {
@@ -1828,6 +1997,9 @@ test("continueScope re-checks PR state after reading files and does not publish 
   };
   s.reads.length = 0;
   await w.tick([repo]);
+  expect(enabledAutoMerge).toBeFalse();
+  w.save(integration, "done");
+  await w.tick([repo]);
   expect(enabledAutoMerge).toBeTrue();
   expect(s.calls).toEqual([]);
   const eligibility = s
@@ -1842,4 +2014,147 @@ test("continueScope re-checks PR state after reading files and does not publish 
   const pullAfterFilesIndex = s.reads.lastIndexOf("pulls/23");
   expect(filesIndex).toBeGreaterThanOrEqual(0);
   expect(pullAfterFilesIndex).toBeGreaterThan(filesIndex);
+});
+
+test("createVerifiedCommit validates sha, tree, parent count, and ordered parent SHAs", async () => {
+  const parents = [source, base];
+  const valid = {
+    sha: corrected,
+    tree: { sha: tree },
+    parents: parents.map((p) => ({ sha: p })),
+  };
+  let response: any = valid;
+  const api: API = async (path, method, data) => {
+    expect(path).toBe("git/commits");
+    expect(method).toBe("POST");
+    expect(data).toEqual({ message: "test commit", tree, parents });
+    return response;
+  };
+  expect(await createVerifiedCommit(api, "test commit", tree, parents)).toBe(corrected);
+  for (const invalid of [
+    { ...valid, sha: "not-a-sha" },
+    { ...valid, tree: { sha: sha("9") } },
+    { ...valid, parents: [{ sha: source }] },
+    { ...valid, parents: [{ sha: base }, { sha: source }] },
+    { ...valid, parents: [undefined, { sha: base }] },
+  ]) {
+    response = invalid;
+    expect(await createVerifiedCommit(api, "test commit", tree, parents)).toBeUndefined();
+  }
+});
+
+test("an admitted project selection reaches the existing CI gate without another reviewer", async () => {
+  for (const path of ["src/style.css", "src/server/soundtrack.ts"])
+    for (const changed of [false, true]) {
+      const s = sandbox(false, { fromLoop: true });
+      const w = new ApprovedWorker(new Queue(), () => s.api, fetch, {});
+      w.loopSelected = (r, n, sha, live) =>
+        r === repo && n === 23 && sha === source && live === base;
+      if (changed) s.config.mergedHead = corrected;
+      await w.launch({
+        repo,
+        base_sha: base,
+        items: [{ pr: 23, branch, head_sha: source, paths: [path], lines: 2 }],
+      });
+      const [b] = w.all();
+      expect(b.state).toBe(changed ? "superseded" : "checking");
+      expect(s.writes).toEqual([]);
+      if (changed) {
+        expect(b.selectionProof).toBeUndefined();
+        expect(b.pr).toBeUndefined();
+        expect(w.findHeld([repo])).toEqual([]);
+      } else {
+        expect(b.pr).toBe(23);
+        expect(b.head).toBe(source);
+        expect(b.review).toBeUndefined();
+        expect(batchSummaries([b])[0].selected).toBeTrue();
+        expect(approvedBatch(b)).toBeTrue();
+        expect(approvedBatch({ ...b, base_sha: corrected })).toBeFalse();
+        expect(
+          approvedBatch({ ...b, items: [{ ...b.items[0], head_sha: corrected }] }),
+        ).toBeFalse();
+        await w.step(b);
+        expect(s.writes).toContain("POST issues/23/labels");
+        expect(s.pr.merged).toBeFalse();
+      }
+    }
+});
+
+test("a direct CI retry reserves its source even after the PR head changes", async () => {
+  const s = sandbox(true);
+  await s.step();
+  await s.step();
+  s.runs.push(s.run(11, "failure"));
+  const retry = await s.step(false);
+  expect(retry.state).toBe("retryQueued");
+  s.pr.head.sha = sha("7");
+  const worker = s.boot();
+  expect(await worker.plan(repo)).toBeUndefined();
+  expect(worker.findById(retry.id)).toEqual(retry);
+});
+
+test("a confirmed failed PC replacement clears the old refusal and leaves siblings eligible", async () => {
+  const s = fallback(true);
+  Object.assign(s.oldRun, { status: "completed", conclusion: "failure" });
+  s.config.hostedJob = {
+    runner_id: 33,
+    labels: ["stitch-pc-12"],
+    steps: [{ conclusion: "failure" }],
+  };
+  s.config.job = "failure";
+  const retry = await s.step(false);
+  expect(retry.state).toBe("retryQueued");
+  expect(retry.pc).toBeUndefined();
+  // A restart can also load a retry written before this fix.
+  const worker = s.boot();
+  worker.save(
+    { ...retry, pc: { run: 11, attempt: 1, checkIds: [44] } },
+    "retryQueued",
+    retry.message,
+  );
+  worker.client = () => withSibling(s);
+  worker.loopAdmission = (_r, num) => num !== 23;
+  worker.controls.change(
+    new URLSearchParams({ action: "save", revision: "0", limit: "6", batchSize: "1" }),
+    [repo],
+  );
+  const launches: number[][] = [];
+  worker.launch = async (plan) => {
+    launches.push(plan.items.map((i) => i.pr));
+  };
+  await worker.tick([repo]);
+  expect(launches).toEqual([[24]]);
+  expect(worker.findById(retry.id)).toMatchObject({ state: "retryQueued", pr: 23 });
+  expect(worker.findById(retry.id)?.pc).toBeUndefined();
+});
+
+test("a live run between CI reads restores retry priority on the dashboard", async () => {
+  const s = sandbox(true);
+  await s.step();
+  await s.step();
+  s.runs.push(s.run(11, "failure"));
+  const retry = await s.step(false);
+  const worker = s.boot();
+  const api = withSibling(s);
+  let reads = 0;
+  worker.client = () => async (path, method, data) => {
+    if (path.startsWith("actions/runs?") && path.includes(s.pr.head.sha) && ++reads === 2)
+      return {
+        total_count: 1,
+        workflow_runs: [{ ...s.run(12), status: "in_progress", conclusion: null }],
+      };
+    return api(path, method, data);
+  };
+  worker.loopAdmission = (_repo, num) => num !== 23;
+  const launches: number[] = [];
+  worker.launch = async (plan) => {
+    launches.push(...plan.items.map((item) => item.pr));
+  };
+  await worker.tick([repo]);
+  expect(reads).toBe(2);
+  expect(launches).toEqual([]);
+  expect(projectRetry(worker.all(), worker)?.id).toBe(retry.id);
+  await worker.tick([repo]);
+  expect(launches).toEqual([24]);
+  expect(projectRetry(worker.all(), worker)).toBeUndefined();
 });

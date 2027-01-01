@@ -2,20 +2,24 @@ import type { Database } from "bun:sqlite";
 import {
   actionsGate,
   actionsRunUrl,
+  checks,
   failingJobs,
   type GateResult,
   latestRun,
   missingJobs,
   workflows,
 } from "./ci";
+import { attemptJobsPath } from "./ci-config";
 import { createLimiter, mapWithConcurrency, runWithConcurrency } from "./concurrency";
+import { GITHUB_OWNER } from "./config";
 import { type API, changesRequested, GitHubError, github, githubRetryAt } from "./github";
 import { pcWait } from "./pc-ci";
-import { builtins, fullName, type Repo } from "./queue";
+import { disconnectRequest, latestRelease } from "./pc-queue";
+import { projectProfile, releaseRunner } from "./project-profiles";
+import { fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
 import { formatReleaseReason, type ReleaseReason } from "./reasons";
 import { buildNotes, comparison, type Notes, renderNotes } from "./release-notes";
-
 import { defaultPolicy, nightly, ReleasePolicies } from "./release-policy";
 import {
   applyRefresh,
@@ -32,8 +36,22 @@ import {
   releaseTitle,
   validSha,
 } from "./release-recovery";
+import { RepoTurns } from "./repo-turns";
+import { rolloutLocked, rolloutPhase } from "./rollout-guard";
 
 export { nightly };
+
+const LEGACY_CREATION_INTERRUPTED_MESSAGE = "Creation interrupted. Inspect branch before retrying.";
+
+export function isCreationInterruptedRelease(
+  x: Pick<Release, "reason" | "message"> | null | undefined,
+): boolean {
+  return Boolean(
+    x &&
+      (x.reason?.code === "creation_interrupted" ||
+        x.message === LEGACY_CREATION_INTERRUPTED_MESSAGE),
+  );
+}
 
 class ConcurrentRelease extends Error {}
 type MonitorResult = {
@@ -116,8 +134,14 @@ export async function gate(x: Release, api: API): Promise<GateResult> {
       pr: x.pr,
       base: "main",
       branch: releaseBranch(x),
-      ...((x.refreshed || x.repo === "asaichi-coffee") && {
-        fresh: { base: x.main!, since: x.ciStart ?? x.start, after: x.ciAfter ?? 0, pc: x.pc },
+      ...((x.refreshed || projectProfile(x.repo).releaseRunner) && {
+        fresh: {
+          base: x.main!,
+          since: x.ciStart ?? x.start,
+          after: x.ciAfter ?? 0,
+          pc: x.pc,
+          recoveryRun: x.recoveryRun,
+        },
       }),
     },
     api,
@@ -146,24 +170,22 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     };
     return monitorReasonResult("failed", reason, { runUrl });
   }
-  if (x.repo === "asaichi-coffee") {
+  const policy = projectProfile(x.repo).release;
+  if (policy?.kind === "smoke") {
     const smoke = runs.find(
       (r: any) =>
         r.path === ".github/workflows/post-deploy-smoke.yml" && r.conclusion === "success",
     );
-    return ["checks.yml", "post-deploy-smoke.yml"].every((file) => findSuccessfulRun(runs, file))
+    return policy.files.every((file) => findSuccessfulRun(runs, file))
       ? { state: "done", runUrl: actionsRunUrl(x.repo, smoke) }
       : { state: "monitoring" };
   }
-  if (x.repo === "brave-video-downloader" || x.repo === "spoty-stats") {
+  if (policy?.kind === "jobs") {
     const file = workflows[x.repo];
     const run = findSuccessfulRun(runs, file);
     if (!run) return { state: "monitoring" };
     const runUrl = actionsRunUrl(x.repo, run);
-    const expected =
-      x.repo === "brave-video-downloader"
-        ? ["Koma tests", "Publish Koma"]
-        : ["verify", "Production health"];
+    const expected = policy.jobs;
     const missing = await missingJobs(api, run.id, merged, expected);
     if (missing.length) {
       const reason: ReleaseReason = {
@@ -174,7 +196,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     }
     return { state: "done", runUrl };
   }
-  if (x.repo !== "nihongo-renshuu") return { state: "monitoring" };
+  if (policy?.kind !== "semantic") return { state: "monitoring" };
   const tip = await api("commits/main");
   if (
     tip.sha !== merged &&
@@ -197,8 +219,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
   const releaseRun = runs.find(
     (r: any) => r.path === ".github/workflows/release.yml" && r.conclusion === "success",
   );
-  if (!["ci.yml", "release.yml"].every((file) => findSuccessfulRun(runs, file)))
-    return { state: "monitoring" };
+  if (!policy.files.every((file) => findSuccessfulRun(runs, file))) return { state: "monitoring" };
   const runUrl = actionsRunUrl(x.repo, releaseRun);
   const deployments = await api("deployments?environment=Production&sha=" + tip.sha);
   const prod = deployments.find((d: any) => d.sha === tip.sha && d.environment === "Production");
@@ -210,7 +231,11 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     ? { state: "done", runUrl }
     : { state: "monitoring", runUrl };
 }
+const waitingForPCChecks = "Esperando los cuatro checks de la PC en GitHub.";
+
 export class Releases {
+  activity?: import("./activity").Activity;
+  turns = new RepoTurns();
   readonly controls: ReviewControls;
   readonly policies: ReleasePolicies;
   private expected = new WeakMap<Release, string>();
@@ -341,7 +366,7 @@ export class Releases {
   enqueue(repo: Repo, version: string, now = new Date(), onlyPR?: number) {
     if (
       (onlyPR !== undefined && (!Number.isSafeInteger(onlyPR) || onlyPR < 1)) ||
-      !Object.hasOwn(builtins, repo) ||
+      !projectProfile(repo).release ||
       !Object.hasOwn(workflows, repo) ||
       !/^[a-zA-Z0-9][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)*$/.test(version) ||
       version.length > 80
@@ -354,6 +379,7 @@ export class Releases {
       version,
       state: "queued",
       start: now.getTime(),
+      ...((this.draining() || rolloutLocked(this.db)) && { deferredByRollout: true }),
       onlyPR,
       policy: { timeoutMinutes, retries, retryMinutes },
     };
@@ -361,21 +387,147 @@ export class Releases {
       "INSERT OR IGNORE INTO releases SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM releases INDEXED BY idx_releases_active WHERE repo=? AND json_extract(data,'$.state') NOT IN ('done','skipped','failed','blocked'))",
       [repo, version, JSON.stringify(x), repo],
     );
+    if (r.changes) this.activity?.record(repo + " · Release en cola");
     return r.changes === 1;
+  }
+  // The owner PC checks the billing and runner-loss annotations. Independently
+  // bind its report to the latest release and attempt before reserving a retry.
+  async recoverRunner(hostedRun: number, pcRun: number, clock = Date.now) {
+    const repo = releaseRunner;
+    const current = (at: number) => disconnectRequest(this.db, [repo], [repo], at);
+    const now = clock();
+    const q = current(now);
+    if (
+      !q ||
+      q.run !== hostedRun ||
+      q.disconnectRun !== pcRun ||
+      this.listActive([repo]).length ||
+      this.closed(now)
+    )
+      return false;
+    const [x] = this.listRecentPerRepo([repo], 1);
+    const original = JSON.stringify(x);
+    const api = this.client(repo);
+    const run = await latestRun(
+      { repo, sha: q.head, branch: q.branch, pr: q.pr, base: "main", start: x.ciStart ?? x.start },
+      api,
+    );
+    if (
+      !run ||
+      run.id !== pcRun ||
+      run.run_attempt !== 1 ||
+      run.actor?.login !== GITHUB_OWNER ||
+      run.triggering_actor?.login !== GITHUB_OWNER ||
+      run.head_repository?.private !== true ||
+      run.pull_requests?.length !== 1 ||
+      run.pull_requests[0].head.sha !== q.head ||
+      run.pull_requests[0].base.sha !== q.base ||
+      !(Date.parse(run.created_at) >= Math.floor((x.ciStart ?? x.start) / 1000) * 1000) ||
+      pcRun <= (x.ciAfter ?? 0)
+    )
+      return false;
+    const dev = (await api("branches/develop")).commit.sha;
+    if (!validSha(dev)) return false;
+    const finished =
+      run.status === "completed" && ["failure", "cancelled"].includes(run.conclusion);
+    if (!finished && (dev === q.releaseDevelop || !["queued", "in_progress"].includes(run.status)))
+      return false;
+    const { jobs, total_count } = await api(attemptJobsPath(pcRun, 1));
+    if (!Array.isArray(jobs) || jobs.length !== total_count || jobs.length !== checks[repo].length)
+      return false;
+    let failed = false;
+    let interrupted = false;
+    for (const name of checks[repo]) {
+      const job = jobs.find((j) => j?.name === name);
+      if (
+        !job ||
+        job.run_id !== pcRun ||
+        job.run_attempt !== 1 ||
+        job.head_sha !== q.head ||
+        job.labels?.length !== 1 ||
+        job.labels[0] !== "stitch-pc-" + pcRun
+      )
+        return false;
+      if (!finished && job.status === "queued" && !job.runner_id && !job.conclusion) continue;
+      // GitHub can leave steps pending on a terminal timeout when the VM
+      // was offline. The PC verifies the timeout annotation separately.
+      const cancelled = job.conclusion === "cancelled";
+      if (
+        job.status !== "completed" ||
+        !(job.runner_id > 0) ||
+        !/^stitch-[a-f0-9]{16}$/.test(job.runner_name) ||
+        !Array.isArray(job.steps) ||
+        !job.steps.length ||
+        job.steps.some(
+          (s: { status?: string; conclusion?: string | null }) =>
+            !(
+              cancelled &&
+              s?.conclusion === null &&
+              ["pending", "in_progress"].includes(s.status ?? "")
+            ) && !["success", "skipped", "cancelled"].includes(s?.conclusion ?? ""),
+        )
+      )
+        return false;
+      if (job.conclusion === "failure") failed = true;
+      else if (
+        cancelled &&
+        job.steps.some((s: { conclusion?: string }) => s.conclusion === "success")
+      )
+        interrupted = true;
+      else if (job.conclusion !== "success") return false;
+    }
+    if (!failed || (run.conclusion === "cancelled" && !interrupted)) return false;
+    const open = await openReleases(api, repo);
+    if (open.length !== 1 || open[0].number !== q.pr || (await changesRequested(api, q.pr)))
+      return false;
+    const p = await api("pulls/" + q.pr);
+    if (
+      !matchesCandidateTitle(x, p) ||
+      p.base.repo.private !== true ||
+      p.head.repo.private !== true ||
+      p.body !== (await this.renderReleaseNotes(x, api)) ||
+      (await api("branches/main")).commit.sha !== q.base ||
+      (await api("branches/" + q.branch)).commit.sha !== q.head
+    )
+      return false;
+    return this.db
+      .transaction(() => {
+        // GitHub reads can cross the drain deadline or the release timeout.
+        const admittedAt = clock();
+        if (
+          this.closed(admittedAt) ||
+          JSON.stringify(current(admittedAt)) !== JSON.stringify(q) ||
+          this.listActive([repo]).length ||
+          JSON.stringify(this.listRecentPerRepo([repo], 1)[0]) !== original
+        )
+          return false;
+        // Preserve the release deadline. If develop moved, the ordinary refresh
+        // path requires a new candidate and discards the old attempt entirely.
+        x.recoveryRun = pcRun;
+        this.save(
+          x,
+          "checking",
+          "Se perdió la conexión con el runner. Recuperando los checks de la PC.",
+        );
+        return true;
+      })
+      .immediate();
+  }
+  // A retry resumes past the queue, so it cannot start while admissions are
+  // closed. The PC acknowledgement runs in its own process and reads SQLite.
+  private closed(now: number) {
+    const phase = rolloutPhase(this.db, now);
+    return this.draining() || phase === "draining" || phase === "deploying";
   }
   // A retry of a completed merge can only monitor that merge. For other
   // retries preserve the exact candidate and any unconfirmed write.
   retry(repo: string, version: string, now = Date.now()) {
     return this.db
       .transaction(() => {
-        if (this.controls.stopped(repo) || this.listActive([repo]).length) return false;
-        const row = this.db
-          .query<{ data: string }, [string]>(
-            "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
-          )
-          .get(repo);
-        if (!row) return false;
-        const prior: Release = JSON.parse(row.data);
+        if (this.controls.stopped(repo) || this.listActive([repo]).length || this.closed(now))
+          return false;
+        const prior = latestRelease(this.db, repo);
+        if (!prior) return false;
         if (prior.version !== version || !["blocked", "failed"].includes(prior.state)) return false;
         const { timeoutMinutes, retries, retryMinutes } = this.policies.get(repo);
         const x: Release = {
@@ -397,13 +549,15 @@ export class Releases {
               : x.write || x.resumeCreation
                 ? "creating"
                 : "queued";
-        if (next === "queued" && x.reason?.code === "creation_interrupted") return false;
+        if (next === "queued" && isCreationInterruptedRelease(x)) return false;
         this.save(x, next);
         return true;
       })
       .immediate();
   }
   save(x: Release, state: string, message = "", reason?: ReleaseReason) {
+    const changed =
+      x.state !== state || (x.message ?? "") !== message || x.reason?.code !== reason?.code;
     x.state = state;
     x.message = message;
     if (reason) x.reason = reason;
@@ -418,7 +572,20 @@ export class Releases {
       if (!change.changes) throw new ConcurrentRelease();
       this.expected.set(x, data);
     }
-    console.log("Release", x.repo, x.version, state, x.pr || "", x.merge || "", message);
+    if (changed && change.changes) {
+      // Only include known wait descriptions in the dashboard log.
+      const detail = message === pcWait || message === waitingForPCChecks ? message : state;
+      this.activity?.record(x.repo + " · Release · " + detail);
+      console.log(
+        "Release",
+        x.repo,
+        x.version,
+        state,
+        x.pr || "",
+        x.merge || "",
+        detail === state ? (reason?.code ?? "") : detail,
+      );
+    }
   }
   private stop(x: Release, code: ReleaseReason["code"]) {
     const reason = { code };
@@ -457,6 +624,7 @@ export class Releases {
     x.refreshed = prior.refreshed;
     x.ciAfter = prior.ciAfter;
     x.pc = prior.pc;
+    x.recoveryRun = prior.recoveryRun;
     x.notesFrom = prior.notesFrom;
     x.pr = prior.pr;
     x.main = prior.main;
@@ -549,6 +717,17 @@ export class Releases {
   }
   async step(x: Release, now: number, concurrency = this.concurrency, limit?: Limiter) {
     if (this.controls.stopped(x.repo)) return;
+    if (x.state === "queued") {
+      if (this.draining()) return this.holdQueued(x, now);
+      // Keep the queued version through a restart. Give back the held time
+      // once, before the first GitHub read, so retries cannot reset the clock.
+      if (x.deferredByRollout || x.heldByRollout !== undefined) {
+        x.start = x.deferredByRollout ? now : x.start + Math.max(0, now - (x.heldByRollout ?? now));
+        delete x.deferredByRollout;
+        delete x.heldByRollout;
+        this.save(x, "queued", x.message, x.reason);
+      }
+    }
     const policy = x.policy ?? defaultPolicy;
     if (this.controls.elapsed(x.repo, x.start, now) > policy.timeoutMinutes * 60000) {
       delete x.retryAt;
@@ -789,7 +968,7 @@ export class Releases {
         return this.stop(x, "candidate_changed");
       if (verdict.state === "waiting") {
         if (await changesRequested(api, x.pr)) return this.stop(x, "review_requested");
-        const message = verdict.pc ? pcWait : "Esperando los cuatro checks de la PC en GitHub.";
+        const message = verdict.pc ? pcWait : waitingForPCChecks;
         if (verdict.pc) x.pc = verdict.pc;
         if (x.message !== message) this.save(x, "checking", message);
         return;
@@ -922,12 +1101,28 @@ export class Releases {
       options?.shouldStop,
     );
   }
-  async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
-    const uniqueRepos = [...new Set(repos)];
-    for (const r of uniqueRepos) {
-      const v = nightly(now, this.policies.get(r));
+  draining = () => false;
+  // Record once when a drain or a reservation starts holding a queued release.
+  // A reservation suspends the release tick, so its hook records the lock time.
+  private holdQueued(x: Release, since: number) {
+    if (x.state !== "queued" || x.deferredByRollout || x.heldByRollout !== undefined) return;
+    x.heldByRollout = since;
+    this.save(x, "queued", x.message, x.reason);
+  }
+  hold(since: number) {
+    for (const x of this.listActive()) this.holdQueued(x, since);
+  }
+  enqueueNightlies(repos: Repo[], now: Date, since = +now) {
+    for (const r of repos) {
+      const v = nightly(now, this.policies.get(r), since);
       if (v && Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
     }
+  }
+  async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
+    const uniqueRepos = [...new Set(repos)];
+    this.enqueueNightlies(uniqueRepos, now);
+    // The drain refuses the turn of a queued release, so its step never runs.
+    if (this.draining()) this.hold(now.getTime());
     const byRepo = new Map<Repo, Release[]>();
     for (const x of this.listActive(uniqueRepos)) {
       const items = byRepo.get(x.repo);
@@ -936,13 +1131,20 @@ export class Releases {
     }
     const limit = createLimiter(concurrency);
     await mapWithConcurrency([...byRepo.values()], concurrency, async (items) => {
-      for (const x of items) {
-        try {
-          this.expected.set(x, JSON.stringify(x));
-          await this.step(x, now.getTime(), concurrency, limit);
-        } catch (e) {
-          console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
+      const done = this.turns.claim(items[0].repo, "release");
+      if (!done) return;
+      try {
+        for (const x of items) {
+          try {
+            this.expected.set(x, JSON.stringify(x));
+            await this.step(x, now.getTime(), concurrency, limit);
+          } catch (e) {
+            this.activity?.record(x.repo + " · Error al comprobar la release");
+            console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
+          }
         }
+      } finally {
+        done();
       }
     });
   }

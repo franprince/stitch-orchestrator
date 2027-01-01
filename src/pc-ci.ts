@@ -1,18 +1,23 @@
-import { checks, matchesRunPR, workflows } from "./ci-config";
+import { createHash } from "node:crypto";
+import { attemptJobsPath, checks, matchesRunPR, workflows } from "./ci-config";
 import type { API } from "./github";
 import { fullName } from "./queue";
+import { integrationPrefix } from "./review/contract";
 import type { Batch } from "./worker";
 
 export const pcWait = "GitHub no inició los checks. Esperando verificación de cupo desde la PC.";
 type Refusal = { run: number; attempt: number; checkIds: number[] };
 export type NativeFlow = Refusal & { workflow: string; jobs: string[] };
-export type PCRequest = Refusal & { custom?: NativeFlow[]; direct?: true };
+export type PCRequest = Refusal & {
+  custom?: NativeFlow[];
+  direct?: true;
+  thermal?: { run: number; job: number; until: number };
+};
 export function waitingOnPC(b: Batch): b is Batch & { pc: PCRequest; pr: number; head: string } {
   return (
     (b.state === "hold" || b.state === "waiting") &&
     b.message === pcWait &&
-    b.reviewVerdict === "ok" &&
-    !!b.session &&
+    approvedBatch(b) &&
     !!b.pc &&
     !!b.pr &&
     !!b.head
@@ -42,9 +47,7 @@ export async function unstarted(
   )
     return;
   const result =
-    payload !== undefined
-      ? (payload ?? {})
-      : await api("actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100");
+    payload !== undefined ? (payload ?? {}) : await api(attemptJobsPath(run.id, run.run_attempt));
   return refusedJobs(result, repo, sha, run, required);
 }
 
@@ -90,14 +93,37 @@ export function refusedJobs(
   if (checkIds.length) return { run: run.id, attempt: run.run_attempt, checkIds };
 }
 
-export function approvedBatch(
-  b: Batch,
-): b is Batch & { session: string; pr: number; head: string } {
-  return b.reviewVerdict === "ok" && !!b.session && !!b.items.length && !!b.pr && !!b.head;
+// A deterministic publisher has no remote model session. Bind its persisted
+// approval to the exact selection and published candidate, including the base.
+export function selectionProof(b: Batch) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        b.repo,
+        b.id,
+        b.base_sha,
+        b.items.map((i) => [i.pr, i.head_sha, i.branch, i.paths]),
+        b.pr,
+        b.head,
+        batchBranch(b),
+        b.direct?.tree,
+      ]),
+    )
+    .digest("hex");
+}
+
+export function approvedBatch(b: Batch): b is Batch & { pr: number; head: string } {
+  return (
+    b.reviewVerdict === "ok" &&
+    (b.selected ? b.selectionProof === selectionProof(b) : !!b.session) &&
+    !!b.items.length &&
+    !!b.pr &&
+    !!b.head
+  );
 }
 
 export function batchBranch(b: Batch): string {
-  return b.direct?.branch ?? "claude/stitch-" + b.id;
+  return b.direct?.branch ?? integrationPrefix + b.id;
 }
 
 export function pcTarget(b: Batch, p: any, run: any) {

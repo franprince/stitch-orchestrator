@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import pathlib
 import tempfile
 import unittest
@@ -57,12 +58,20 @@ class Native(unittest.TestCase):
             self.assertIn(b"github.event.action != 'labeled'", text)
         self.assertIsNone(native.adapt(b"on: push\njobs: {}\n"))
 
+    def test_worker_pins_every_exact_runner_expression(self):
+        policy = (pathlib.Path(__file__).resolve().parents[2] / "src/native-ci.ts").read_text()
+        for runner in native.SELECTORS:
+            self.assertIn(hashlib.sha256(runner.encode()).hexdigest(), policy)
+
     def test_matrix_and_both_orchestrator_definitions(self):
         src = SOURCE.replace(b"name: Custom lint", b"strategy:\n      matrix:\n        node: [20, 22]")
         self.assertEqual(native.adapt(src)[1], ["checks (20)", "checks (22)"])
         for name in ("ci.yml", "container-release.yml"):
             raw = (pathlib.Path(__file__).resolve().parents[2] / ".github/workflows" / name).read_bytes()
             self.assertEqual(native.adapt(raw)[0], raw)
+            self.assertIn(native.selector("ubuntu-latest", False).encode(), raw)
+            with self.assertRaises(ValueError):
+                native.adapt(raw.replace(b"github.actor == github.repository_owner", b"true"))
 
     def test_no_unknown_runner_ambiguous_or_privileged_config(self):
         for old, new in [

@@ -1,9 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { apiQuotas } from "./api-quotas";
 import { mapWithConcurrency } from "./concurrency";
 import { repoAliases } from "./config";
+import { controlProject } from "./project-profiles";
 import { fullName } from "./queue";
+import { apiQuotas } from "./review/api-quotas";
 import {
   parseRetryAfterMs,
   recordStitchLimit,
@@ -12,7 +13,7 @@ import {
   stitchHeaders,
 } from "./stitch";
 
-export const ownRepo = "stitch-orchestrator";
+export const ownRepo = controlProject;
 type GoalProgressTone = "healthy" | "info" | "blocked" | "error";
 export type Goal = {
   id: string;
@@ -55,6 +56,8 @@ export type LoopTask = {
   updated: number;
   pr?: number;
   ambiguousPR?: boolean;
+  // Secondary links count for both backlog and ambiguity, never for write authorization.
+  otherPRs?: number[];
   remoteArchived?: boolean;
   progress?: string;
   outcome?: string;
@@ -64,6 +67,7 @@ export const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
 export const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
 export type Board = {
   workspace: string;
+  baseBranch?: string;
   readOnly?: boolean;
   etags?: Map<string, string>;
   activeInsights?: WaitingInsight[];
@@ -72,6 +76,34 @@ export type Board = {
   solutions: Solution[];
   tasks: LoopTask[];
 };
+export function linkedPRs(task: LoopTask) {
+  return task.pr ? [task.pr, ...(task.otherPRs ?? [])] : [];
+}
+
+export function linksPR(task: LoopTask, pr: number | undefined) {
+  return pr !== undefined && (task.pr === pr || !!task.otherPRs?.includes(pr));
+}
+
+export function soleLoopTask(board: Board, t: LoopTask) {
+  return !!(
+    t.pr &&
+    !board.readOnly &&
+    !t.ambiguousPR &&
+    !t.remoteArchived &&
+    t.assessment &&
+    t.insights.length &&
+    t.insights.every((k) => board.activeInsights?.some((i) => i.id === k)) &&
+    !board.tasks.some(
+      (o) =>
+        o.id !== t.id &&
+        (linksPR(o, t.pr) || (!o.remoteArchived && o.insights.some((k) => t.insights.includes(k)))),
+    )
+  );
+}
+
+export const occupiesTurn = (t: LoopTask) =>
+  !terminal.has(t.state) && !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state);
+
 type CooldownScope = "shared" | "suggestion";
 export interface LoopAPI {
   bindBackoff?(db: Database): void;
@@ -218,6 +250,7 @@ function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
   const names = repoAliases(repo);
   let pr: number | undefined;
   let ambiguousPR = false;
+  const otherPRs = new Set<number>();
   const artifacts = records(t.artifacts);
   for (const artifact of artifacts) {
     if (!artifact.pullRequest) continue;
@@ -229,14 +262,13 @@ function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
     const m = artifact.pullRequest.url?.match(
       /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)$/,
     );
-    if (
-      m &&
-      names.includes(m[1]) &&
-      Number.isSafeInteger(Number(m[2])) &&
-      (!pr || pr === Number(m[2]))
-    )
-      pr = Number(m[2]);
-    else ambiguousPR = true;
+    if (m && names.includes(m[1]) && Number.isSafeInteger(Number(m[2]))) {
+      const num = Number(m[2]);
+      if (pr && pr !== num) {
+        otherPRs.add(num);
+        ambiguousPR = true;
+      } else pr = num;
+    } else ambiguousPR = true;
   }
   return {
     id: id(t.name, base + "/tasks"),
@@ -248,6 +280,7 @@ function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
     updated: Date.parse(t.updateTime) || 0,
     pr,
     ambiguousPR: ambiguousPR || undefined,
+    ...(otherPRs.size && { otherPRs: [...otherPRs] }),
     ...(t.archived === true && { remoteArchived: true }),
     ...taskOutcome(artifacts),
   };
@@ -297,6 +330,7 @@ export class StitchLoops implements LoopAPI {
     private stopped: (repo: string) => boolean,
     private request: typeof fetch = fetch,
     private imported: (repo: string) => string | undefined = () => undefined,
+    private registration?: (repo: string) => { workspace: string; writable: boolean } | undefined,
   ) {}
 
   private rememberAssessmentTitle(key: string, title: string) {
@@ -340,6 +374,11 @@ export class StitchLoops implements LoopAPI {
     const until = this.backoffDb && stitchBackoffUntil(this.backoffDb, now);
     if (until) throw new Refused("Stitch 429", 429, until - now, now);
     const isGet = method === "GET" && !body;
+    if (!isGet) {
+      const access = this.registration?.(repo);
+      if (access && (!access.writable || !path.startsWith("workspaces/" + access.workspace + "/")))
+        throw new WrongProject();
+    }
     const headers = stitchHeaders(this.token, { json: Boolean(body) });
     const cached = isGet ? this.validators.get(path) : undefined;
     if (cached) headers["If-None-Match"] = cached.etag;
@@ -411,10 +450,15 @@ export class StitchLoops implements LoopAPI {
     return this.list("*", "", "workspaces");
   }
 
-  async workspaceBranch(repo: string, workspace: string) {
+  async workspaceBranch(repo: string, workspace: string, scope: "project" | "catalog" = "project") {
     if (!valid(workspace)) throw new WrongProject();
     const base = "workspaces/" + workspace;
-    const ws = await this.call(repo, base + "?fields=" + masks.workspaces).catch((error) => {
+    // A removed, paused import can only be restored from the catalog. Its
+    // metadata read respects the global pause, like workspaces().
+    const ws = await this.call(
+      scope === "catalog" ? "*" : repo,
+      base + "?fields=" + masks.workspaces,
+    ).catch((error) => {
       if (repo === ownRepo) this.ownWorkspace = "";
       throw error;
     });
@@ -427,15 +471,17 @@ export class StitchLoops implements LoopAPI {
   }
 
   private async verify(repo: string, workspace: string, allowReadOnly = false) {
-    if ((await this.workspaceBranch(repo, workspace)) === "develop") return true;
-    if (allowReadOnly) return false;
+    const branch = await this.workspaceBranch(repo, workspace);
+    if (branch === "develop" || allowReadOnly) return branch;
     if (repo === ownRepo) this.ownWorkspace = "";
     throw new WrongProject();
   }
 
   async read(repo: string): Promise<Board> {
+    const access = this.registration?.(repo);
+    if (access && !access.workspace) throw new WrongProject();
     const configured = this.workspace(repo);
-    const imported = !configured && this.imported(repo);
+    const imported = access?.workspace ?? (!configured && this.imported(repo));
     let workspace = configured || imported || "";
     // The orchestrator can have a Loop workspace without being a worker target.
     if (!workspace && repo === ownRepo) {
@@ -568,6 +614,7 @@ export class StitchLoops implements LoopAPI {
         if (!covered.has(key)) waiting.push(entry);
       }
     }
+    const baseBranch = verifyRes.value;
     return {
       workspace,
       goals,
@@ -576,7 +623,8 @@ export class StitchLoops implements LoopAPI {
       solutions,
       tasks,
       etags,
-      ...(!verifyRes.value && { readOnly: true }),
+      ...(baseBranch && { baseBranch }),
+      ...((baseBranch !== "develop" || access?.writable === false) && { readOnly: true }),
     };
   }
 

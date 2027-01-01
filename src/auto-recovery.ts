@@ -4,18 +4,43 @@ import { isOpenDevelopPR } from "./ci";
 import { retryWait } from "./ci-retry";
 import { mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
-import { pcWait } from "./pc-ci";
+import { originalSource } from "./original-pr";
+import { approvedBatch, pcWait } from "./pc-ci";
 import { fullName } from "./queue";
-import { inspectionOnly, primaryTier } from "./review-model";
-import { oid } from "./review-patch";
+import {
+  assessmentField,
+  integrationPrefix,
+  missingRepairCode,
+  reviewMessages,
+  scopeRejected,
+} from "./review/contract";
+import { repairModel } from "./review/manual";
+import { deferredReviews, unchangedReviewBlock } from "./review/recovery";
+import { inspectionOnly } from "./review/review-model";
 import {
   blockedReview,
+  manualReasonCodes,
   mismatchedSession,
+  operatorObservation,
   rejectionLabel,
-  remoteReviewFailed,
   remoteReviewTimeout,
-} from "./review-report";
+} from "./review/review-report";
+import { oid } from "./review-patch";
 import type { Batch } from "./worker";
+
+// A verified admission wait can yield only for the failed original PR.
+// Both dispatch and the dashboard keep PC and uncertain writes exclusive.
+export function canYieldRetry(b: Batch) {
+  return (
+    b.state === "retryQueued" &&
+    !!b.direct &&
+    !!b.pr &&
+    b.items.length === 1 &&
+    b.pr === b.items[0].pr &&
+    !b.direct.ci?.pending &&
+    !b.pc
+  );
+}
 
 export type Resolution = {
   pr: number;
@@ -24,67 +49,8 @@ export type Resolution = {
   reason: string;
   next?: string;
   loopHead?: string;
+  timeoutRepair?: true;
 };
-
-export const astraReviewWait = "Astra limitó la revisión. Se reintentará cuando haya cupo.";
-
-// A retryAt is written only after a confirmed refusal. Never release a
-// project while a mention, validation or integration may still be running.
-export function throttledReviews(b: Batch) {
-  if (
-    b.manual ||
-    b.items.some((i) => i.queuedReview?.manual) ||
-    b.cloud?.phase !== "review" ||
-    b.cloud.jobs.length !== b.items.length ||
-    !b.primaryReviews ||
-    b.session ||
-    b.pr ||
-    b.direct ||
-    b.previous_pr ||
-    b.head ||
-    b.reviewVerdict ||
-    b.reviewFix ||
-    b.scopeRepair ||
-    b.astra ||
-    b.sourceFailures?.length ||
-    b.reason ||
-    b.localDispatchPending ||
-    b.dispatchRejected
-  )
-    return;
-  const refused = new Map<number, { retryAt: number; tier: ReturnType<typeof primaryTier> }>();
-  for (const { pr, head_sha } of b.items) {
-    const job = b.cloud.jobs.find((j) => j.pr === pr && j.head_sha === head_sha);
-    if (!job) return;
-    const vote = b.primaryReviews.find((v) => v.pr === pr && v.head_sha === head_sha);
-    if (vote) {
-      if (vote.verdict !== "ok" || !job.primary || vote.sha256 !== job.sha256) return;
-      continue;
-    }
-    if (
-      job.reviewer !== "astra" ||
-      !job.retryAt ||
-      job.retryAt < 0 ||
-      !Number.isSafeInteger(job.retryAt) ||
-      job.primary ||
-      job.task ||
-      job.commentId ||
-      job.validating
-    )
-      return;
-    refused.set(pr, { retryAt: job.retryAt, tier: primaryTier(job.reasons) });
-  }
-  if (refused.size) return refused;
-}
-
-export function deferredReviews(b: Batch) {
-  if (
-    b.message === astraReviewWait ||
-    b.message === remoteReviewTimeout ||
-    b.message === remoteReviewFailed
-  )
-    return throttledReviews(b);
-}
 
 export const held = (b: Batch) => ["hold", "recovering", "waiting", "observing"].includes(b.state);
 
@@ -124,16 +90,14 @@ export function autonomousHold(b: Batch, pr: number) {
   if (!r || r.next) return false;
   if (b.state === "observing" && r.status === "observing")
     return (
-      (!!b.astra?.interrupted &&
+      (!!b[assessmentField]?.interrupted &&
         r.reason === b.message &&
         [
-          "No se pudo confirmar la resolución de Astra. Revisar manualmente.",
-          "Astra no pudo determinar una solución segura. Revisar manualmente.",
-          "Las condiciones cambiaron durante la revisión de Astra. Revisar manualmente.",
-        ].includes(r.reason)) ||
-      r.reason === "Astra requiere revisión manual del diff." ||
-      r.reason.startsWith("Astra requiere revisión manual del diff: ") ||
-      r.reason === "No se pudo confirmar la evaluación de Astra."
+          reviewMessages.failedRepair,
+          reviewMessages.uncertainRepair,
+          reviewMessages.changedRepair,
+        ].some((reason) => reason === r.reason)) ||
+      scopeRejected(r.reason)
     );
   return (
     b.state === "waiting" &&
@@ -159,6 +123,158 @@ export function reservations(history: Batch[], repo: string) {
   }
   return reserved;
 }
+
+const revisionWait = "Se espera una nueva revisión del PR para evitar repetir una sesión.";
+
+// Only the already split timeout can wait for a repair without retaining
+// the project. An unresolved session on its own is never proof of a split.
+export function splitTimeoutRepair(b: Batch, pr: number): boolean {
+  const row = b.recovery?.find((r) => r.pr === pr);
+  return Boolean(
+    b.state === "waiting" &&
+      b.attempt === 1 &&
+      b.session &&
+      resultTimedOut(b) &&
+      !b.manual &&
+      !b.timeoutRetry &&
+      !b.pr &&
+      !b.previous_pr &&
+      !b.direct &&
+      !b.head &&
+      !b.reviewVerdict &&
+      !b.reviewFix &&
+      !b.scopeRepair &&
+      !b.publishingSince &&
+      !b.cloud &&
+      !b.localDispatchPending &&
+      !b.pc &&
+      row?.timeoutRepair &&
+      row.status === "waiting" &&
+      !row.next &&
+      row.sha &&
+      b.items.some((i) => i.pr === pr && i.head_sha === row.sha && !i.queuedReview?.manual) &&
+      b.recovery?.some(
+        (r) =>
+          r.pr !== pr &&
+          r.status === "sent" &&
+          r.next &&
+          r.next !== b.id &&
+          b.items.some((i) => i.pr === r.pr && i.head_sha === r.sha),
+      ),
+  );
+}
+
+export const selectedCIFailure = "Falló el CI del lote. Se requiere una corrección.";
+
+// This PR is itself the failed candidate. A separate integration, an
+// uncertain label request or an operator decision must never be replaced.
+export function failedOriginal(b: Batch) {
+  return (
+    b.selected &&
+    !b.reason &&
+    b.message === selectedCIFailure &&
+    (b.state === "hold" || b.state === "waiting") &&
+    !b.manual &&
+    !b.previous_pr &&
+    !b.publication &&
+    !b.isolatedFrom &&
+    !b.recoveredFrom &&
+    !b.session &&
+    !b.publishingSince &&
+    !b.localDispatchPending &&
+    !b.scopeRepair &&
+    !b.cloud &&
+    !!b.direct?.ci &&
+    !b.direct.ci.pending &&
+    b.items.length === 1 &&
+    b.pr === b.items[0].pr &&
+    b.head === b.items[0].head_sha &&
+    b.direct.result === b.head &&
+    b.direct.branch === b.items[0].branch &&
+    !b.items[0].queuedReview &&
+    !b.recovery?.some((r) => r.status !== "waiting" || r.next)
+  );
+}
+
+// Keep the PR claim across revisions. An idle manual decision alone is
+// never a project lock. Outstanding writes still own the project.
+function manualWait(b: Batch, pr: number) {
+  if (
+    !held(b) ||
+    b.pr ||
+    b.previous_pr ||
+    b.direct ||
+    b.pc ||
+    b.publishingSince ||
+    b.publication === "sending" ||
+    b.localDispatchPending ||
+    b.scopeRepair?.publishing ||
+    b.cloud?.phase === "sending" ||
+    recheckExisting(b)
+  )
+    return false;
+  const row = b.recovery?.find((r) => r.pr === pr);
+  if (row?.next) return false;
+  if (row?.status === "observing")
+    return row.reason === operatorObservation || scopeRejected(row.reason);
+  if (row && row.status !== "waiting" && row.status !== "sensitive") return false;
+  if (b.session && !b.reviewVerdict) return false;
+  return (
+    row?.status === "sensitive" ||
+    (b.reason && manualReasonCodes.has(b.reason.code)) ||
+    b.primaryReviews?.some((v) => v.pr === pr && v.verdict === "manual") ||
+    (b.message === remoteReviewTimeout && b.cloud?.phase === "review")
+  );
+}
+
+export function passiveReservation(b: Batch, pr: number): boolean {
+  if (splitTimeoutRepair(b, pr)) return true;
+  if (manualWait(b, pr) || (failedOriginal(b) && approvedBatch(b))) return true;
+  if (
+    !b[assessmentField]?.interrupted ||
+    b.session ||
+    b.pr ||
+    b.previous_pr ||
+    b.direct ||
+    b.scopeRepair ||
+    b.head ||
+    b.pc ||
+    b.cloud?.jobs.length ||
+    b.localDispatchPending ||
+    b.publishingSince ||
+    b.reviewVerdict ||
+    b.items.length !== 1 ||
+    b.items[0].pr !== pr
+  )
+    return false;
+  const row = b.recovery?.find((r) => r.pr === pr);
+  if (!row || row.next || !row.sha || row.sha !== b.items[0].head_sha) return false;
+  return b.state === "observing"
+    ? autonomousHold(b, pr)
+    : b.state === "waiting" && row.status === "waiting" && row.reason === revisionWait;
+}
+
+// A recovery that only waits to queue another review has no work in flight.
+// It keeps its source reserved, but a selection of other PRs can use the project.
+export function idleRecovery(b: Batch) {
+  return (
+    b.state === "recovering" &&
+    !!b.recovery?.length &&
+    b.recovery.every((r) => r.status === "queued" && !r.next) &&
+    !b.selected &&
+    !b.previous_pr &&
+    !b.scopeRepair &&
+    !b.localDispatchPending &&
+    !b.direct?.ci?.pending
+  );
+}
+
+export function projectOwner(reserved: Map<number, Batch>, yields?: (b: Batch) => boolean) {
+  for (const [pr, b] of reserved) if (!passiveReservation(b, pr) && !yields?.(b)) return b;
+}
+
+export const selectionRecheckWaiting =
+  "Falta confirmar los PRs de origen, las revisiones o el CI del lote. Se volverá a consultar GitHub.";
 export const sourceCIWaiting =
   "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
 export const baseChangedDuringCI =
@@ -166,8 +282,7 @@ export const baseChangedDuringCI =
 
 export function approvedOriginalCI(b: Batch, sha: string) {
   return (
-    b.reviewVerdict === "ok" &&
-    !!b.session &&
+    approvedBatch(b) &&
     !!b.direct?.ci &&
     !b.direct.ci.pending &&
     b.items.length === 1 &&
@@ -202,7 +317,11 @@ export function canRefreshBase(b: Batch, sha: string, base: string) {
 // need to isolate the failed source or replace a specific integration PR.
 export function groupableRecovery(b: Batch, sha: string) {
   return (
-    staleApproval(b, sha) && !b.previous_pr && !b.sourceFailures?.length && !b.astra && !b.proof
+    staleApproval(b, sha) &&
+    !b.previous_pr &&
+    !b.sourceFailures?.length &&
+    !b[assessmentField] &&
+    !b.proof
   );
 }
 export function recoveryState(rows: Resolution[]) {
@@ -222,6 +341,7 @@ export function resultTimedOut(b: Batch) {
 export function recheckExisting(b: Batch) {
   if (
     b.message === sourceCIWaiting ||
+    (b.selectionRecheck && b.message === selectionRecheckWaiting) ||
     b.reason?.code === "review_required" ||
     (!b.reason && b.message === "Review required")
   )
@@ -234,7 +354,7 @@ export function recheckExisting(b: Batch) {
       "too_many_checks",
       "external_ci_failure",
       "required_ci_unavailable",
-      "missing_opus_routine",
+      missingRepairCode,
       "merge_declined",
       "ci_state_changed",
     ].includes(b.reason.code);
@@ -247,7 +367,7 @@ export function recheckExisting(b: Batch) {
       "Too many checks",
       "External or infrastructure failure",
       "Required CI unavailable",
-      "Missing Opus routine",
+      reviewMessages.missingRepair,
       "Merge declined",
       "Cambió el estado del CI durante la espera. Revisar el PR.",
     ].includes(m) || m.startsWith("Required CI unavailable · ")
@@ -271,6 +391,20 @@ function canReplace(b: Batch) {
 }
 export async function integrationReady(api: API, b: Batch, prior?: Batch) {
   if (b.direct?.ci?.pending) return false;
+  if (failedOriginal(b)) {
+    const p = await api("pulls/" + b.pr);
+    const head = p.head?.sha;
+    return (
+      approvedBatch(b) &&
+      p.base?.repo?.full_name === fullName(b.repo) &&
+      oid.test(head) &&
+      head !== b.head &&
+      originalSource(b, p, head) &&
+      p.requested_reviewers?.length === 0 &&
+      p.requested_teams?.length === 0 &&
+      !(await changesRequested(api, b.pr))
+    );
+  }
   if (b.previous_pr && (await changesRequested(api, b.previous_pr))) return false;
   // A session lost while fixing a previous integration is still a CI
   // repair. Only resume a known single-source attempt against its exact PR.
@@ -296,7 +430,7 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
       isOpenDevelopPR(p, fullName(b.repo), prior.pr) &&
       !p.auto_merge &&
       !p.labels?.some(rejectionLabel) &&
-      p.head.ref === "claude/stitch-" + prior.id &&
+      p.head.ref === integrationPrefix + prior.id &&
       p.head.sha === prior.head
     );
   }
@@ -307,7 +441,7 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
     isOpenDevelopPR(p, fullName(b.repo), b.pr) &&
     (b.direct
       ? p.head.ref === b.direct.branch && !p.auto_merge && !p.labels?.some(rejectionLabel)
-      : p.head.ref === "claude/stitch-" + b.id && p.head.sha === b.head) &&
+      : p.head.ref === integrationPrefix + b.id && p.head.sha === b.head) &&
     !(await changesRequested(api, b.pr))
   );
 }
@@ -326,6 +460,7 @@ export function recoverable(b: Batch) {
       "unexpected_file",
       "empty_result",
       "unexpected_base",
+      "invalid_diff_size",
       "diff_too_large",
       "verified_test_changed",
       "recovery_inputs_changed",
@@ -379,13 +514,13 @@ function priorInspection(b: Batch, sha: string) {
     original.lines !== undefined &&
     original.lines > 0 &&
     original.lines <= maxAutoMergeLines &&
-    b.review?.model === "opus" &&
+    b.review?.model === repairModel &&
     b.reviewVerdict === "ok" &&
     !!b.session &&
     !b.pr &&
     !b.previous_pr &&
     !b.direct &&
-    !b.astra?.interrupted &&
+    !b[assessmentField]?.interrupted &&
     !!b.head &&
     oid.test(b.head) &&
     oid.test(b.base_sha)
@@ -446,33 +581,6 @@ type ResolveBatchOptions = {
   changedHeads?: ReadonlyMap<number, string>;
 };
 
-// Isolation and escalation add nothing if Opus already blocked this PR
-// alone against the same base. A manual request can still retry it.
-export async function unchangedOpusBlock(
-  api: API,
-  b: Batch,
-  sha: string,
-  base?: string | (() => Promise<string>),
-): Promise<Resolution | undefined> {
-  if (
-    b.message === blockedReview &&
-    b.review?.model === "opus" &&
-    b.items.length === 1 &&
-    b.items[0].head_sha === sha &&
-    b.base_sha ===
-      (typeof base === "function"
-        ? await base()
-        : (base ?? (await api("branches/develop")).commit.sha))
-  )
-    return {
-      pr: b.items[0].pr,
-      sha,
-      status: "waiting",
-      reason:
-        "Opus ya bloqueó este PR por separado. Se espera un cambio en el PR o en develop, o una revisión manual.",
-    };
-}
-
 async function assess(
   api: API,
   b: Batch,
@@ -489,6 +597,10 @@ async function assess(
   const item = source.item;
   const sha = item.head_sha;
   const same = includesRevision(b, pr, sha);
+  const repair = b.recovery?.find(
+    (r) => r.pr === pr && r.timeoutRepair && r.sha === sha && r.status === "waiting",
+  );
+  if (same && repair && resultTimedOut(b)) return repair;
   if (same && b.scopeRepair)
     return { pr, sha, status: "waiting", reason: b.message || "Se espera un cambio en el PR." };
   const reassess = same && !inspectionOnly(item) && (await obsoleteInspection(api, b, item));
@@ -535,7 +647,7 @@ async function assess(
       pr,
       sha,
       status: "waiting",
-      reason: "Se espera una nueva revisión del PR para evitar repetir una sesión.",
+      reason: revisionWait,
     };
   if (await changesRequested(api, pr))
     return {
@@ -544,7 +656,7 @@ async function assess(
       status: "waiting",
       reason: "GitHub registra cambios solicitados.",
     };
-  const blocked = await unchangedOpusBlock(api, b, sha, base ?? getBase);
+  const blocked = await unchangedReviewBlock(api, b, sha, base ?? getBase);
   if (blocked) return blocked;
   return {
     pr,
@@ -614,6 +726,18 @@ export async function resolveBatch(
         reason: "Ya existe un intento posterior.",
         next: next.id,
       };
+    if (failedOriginal(b))
+      return ready
+        ? {
+            pr,
+            status: "skipped" as const,
+            reason: "Nuevo commit del PR original. Requiere revisión y CI propios.",
+          }
+        : {
+            pr,
+            status: "waiting" as const,
+            reason: "Falló el CI. Se espera una revisión nueva del PR original.",
+          };
     if (!ready)
       return {
         pr,

@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
+import { Activity } from "./activity";
 import { failingJobs } from "./ci";
 import { type API, GitHubError } from "./github";
+import { pcWait } from "./pc-ci";
 import { Queue } from "./queue";
 import { gate, monitor, nightly, Releases } from "./releases";
 
@@ -60,6 +62,105 @@ test("nightly belongs to local day, only once, never when unchanged", async () =
   await new Releases(db).tick([repo], date);
   expect(scheduler.list().map((x) => x.state)).toEqual(["skipped"]);
 });
+test("a blocked release turn still queues the nightly inside its window", async () => {
+  const db = new Queue().db;
+  const scheduler = new Releases(db, () => async (path, method) => {
+    if (method) throw Error("unexpected write");
+    return path.startsWith("branches/") ? { commit: { sha: "same" } } : { ahead_by: 0 };
+  });
+  scheduler.turns.blocked = () => true;
+  await scheduler.tick([repo], date);
+  expect(scheduler.list().map((x) => x.state)).toEqual(["queued"]);
+  scheduler.turns.blocked = () => false;
+  await scheduler.tick([repo], new Date(+date + 2 * 3600000));
+  expect(scheduler.list().map((x) => [x.version, x.state])).toEqual([[x.version, "skipped"]]);
+});
+test("a nightly deferred across restart receives its full timeout on admission", async () => {
+  const db = new Queue().db;
+  const scheduler = new Releases(db);
+  const policy = new URLSearchParams({
+    revision: "0",
+    timeoutMinutes: "15",
+    retries: "4",
+    retryMinutes: "1",
+    mode: "scheduled",
+    time: "23:00",
+    days: "1,2,3,4,5,6,0",
+  });
+  expect(scheduler.policies.change(repo, policy)).toBe("saved");
+  scheduler.draining = () => true;
+  await scheduler.tick([repo], date);
+  expect(scheduler.list()[0].state).toBe("queued");
+  let reads = 0;
+  const resumed = new Releases(db, () => async (path, method) => {
+    if (method) throw Error("unexpected write");
+    reads++;
+    return path.startsWith("branches/") ? { commit: { sha: "same" } } : { ahead_by: 0 };
+  });
+  const admission = new Date(+date + 20 * 60000);
+  await resumed.tick([repo], admission);
+  expect(reads).toBeGreaterThan(0);
+  expect(resumed.list()).toMatchObject([
+    { version: x.version, state: "skipped", start: +admission },
+  ]);
+});
+
+test("manual and maintenance releases held by a drain keep their timeout", async () => {
+  const policy = new URLSearchParams({
+    revision: "0",
+    timeoutMinutes: "15",
+    retries: "4",
+    retryMinutes: "1",
+    mode: "scheduled",
+    time: "23:00",
+    days: "1,2,3,4,5,6,0",
+  });
+  const unchanged = (count: { reads: number }) => () => async (path: string, method?: string) => {
+    if (method) throw Error("unexpected write");
+    count.reads++;
+    return path.startsWith("branches/") ? { commit: { sha: "same" } } : { ahead_by: 0 };
+  };
+  for (const [version, during] of [
+    ["manual-1", true],
+    ["maintain-7-abc", true],
+    ["manual-2", false],
+  ] as const) {
+    const db = new Queue().db;
+    const count = { reads: 0 };
+    const scheduler = new Releases(db, unchanged(count));
+    expect(scheduler.policies.change(repo, policy)).toBe("saved");
+    let draining = during;
+    scheduler.draining = () => draining;
+    // The service refuses the turn of a queued release for the whole drain.
+    scheduler.turns.blocked = () => draining;
+    expect(scheduler.enqueue(repo, version, date)).toBeTrue();
+    const waited = during ? 0 : 5 * 60000;
+    draining = true;
+    await scheduler.tick([repo], new Date(+date + waited));
+    await scheduler.tick([repo], new Date(+date + 20 * 60000));
+    expect(count.reads).toBe(0);
+    expect(scheduler.list()[0].state).toBe("queued");
+    const resumed = new Releases(db, unchanged(count));
+    const admission = +date + 25 * 60000;
+    await resumed.tick([repo], new Date(admission));
+    expect(count.reads).toBeGreaterThan(0);
+    expect(resumed.list()).toMatchObject([
+      { version, state: "skipped", start: during ? admission : +date + 20 * 60000 },
+    ]);
+    expect(resumed.list()[0]).not.toHaveProperty("heldByRollout");
+    expect(resumed.list()[0]).not.toHaveProperty("deferredByRollout");
+  }
+});
+
+test("a drain starting after turn admission records only the first hold", async () => {
+  const r = new Releases(new Queue().db);
+  expect(r.enqueue(repo, "manual-hold", date)).toBeTrue();
+  r.draining = () => true;
+  await r.step(r.listActive()[0], +date + 1000);
+  r.hold(+date + 5000);
+  expect(r.listActive()[0].heldByRollout).toBe(+date + 1000);
+});
+
 test("manual override queues immediately and uses the same CI gate", async () => {
   const writes: any[] = [];
   const now = new Date(+date - 600000);
@@ -1768,4 +1869,40 @@ test("tick shares the concurrency limit across repositories and internal read wa
     "ci_disabled",
     "ci_disabled",
   ]);
+});
+
+test("release history keeps transitions and drops repeated empty checks", async () => {
+  const scheduler = new Releases(new Queue().db);
+  const log = new Activity();
+  scheduler.activity = log;
+  const tick = () => scheduler.tick([repo], new Date("2026-12-18T12:00:00Z"));
+  await tick();
+  expect(log.snapshot().events).toEqual([]);
+  expect(scheduler.enqueue(repo, "v1")).toBe(true);
+  const release = scheduler.listActive()[0];
+  scheduler.save(release, "checking");
+  scheduler.save(release, "checking");
+  scheduler.save(release, "done");
+  await tick();
+  expect(log.snapshot().events.map((e) => e.description)).toEqual([
+    repo + " · Release · done",
+    repo + " · Release · checking",
+    repo + " · Release en cola",
+  ]);
+});
+
+test("a release records each change of PC wait within checking only once", () => {
+  const scheduler = new Releases(new Queue().db);
+  scheduler.enqueue(repo, "v1");
+  const log = new Activity();
+  scheduler.activity = log;
+  const release = scheduler.listActive()[0];
+  for (const message of [pcWait, "Esperando los cuatro checks de la PC en GitHub.", "private"]) {
+    scheduler.save(release, "checking", message);
+    scheduler.save(release, "checking", message);
+  }
+  const events = log.snapshot().events;
+  expect(events).toHaveLength(3);
+  expect(events[1].description).not.toBe(events[2].description);
+  expect(JSON.stringify(events)).not.toContain("private");
 });

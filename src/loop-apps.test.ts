@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
-import { ownRepo, WrongProject } from "./loop-api";
+import { ownRepo, StitchLoops, WrongProject } from "./loop-api";
 import { LoopApps } from "./loop-apps";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
@@ -106,7 +106,11 @@ function fixture() {
       undefined,
       {
         repos: registry.repos,
-        cycle: { google: registry.api, batches: enabled, env: { OPENAI_API_KEY: "test" } },
+        cycle: {
+          google: registry.api,
+          writer: (r) => enabled.includes(r),
+          env: { OPENAI_API_KEY: "test" },
+        },
         env: { OPENAI_API_KEY: "test" },
         request: (async (_url: string) =>
           Response.json({
@@ -132,7 +136,7 @@ function fixture() {
     panel.loops = loops;
     return { registry, panel, loops };
   };
-  return { ...boot(), boot, config, paused, apps, calls, hooks, starts, db: q.db };
+  return { ...boot(), boot, config, paused, apps, calls, hooks, starts, db: q.db, request };
 }
 
 test("catalog pages are scoped to supported projects and never replace configured or ambiguous workspaces", async () => {
@@ -331,6 +335,75 @@ test("legacy manual choices retire on upgrade while explicit pauses survive", as
   expect(starts).toEqual([]);
   await restored.tick();
   expect(starts).toEqual(["workspaces/first/tasks"]);
+});
+
+test("imported non-develop app preserves baseBranch on Board and Loops.view while staying read-only", async () => {
+  const { registry, boot } = fixture();
+  const thirdKey = (await registry.list()).find((a) => a.repo === "third-app")!.key!;
+  expect(await registry.importSelected([thirdKey], allow)).toBe("imported");
+  const { loops, registry: restored } = boot();
+  const board = await restored.api.read("third-app");
+  expect(board.readOnly).toBeTrue();
+  expect(board.baseBranch).toBe("main");
+  await loops.tick();
+  const project = loops.view().projects.find((p) => p.repo === "third-app")!;
+  expect(project).toMatchObject({ ready: true, readOnly: true, baseBranch: "main" });
+});
+
+test("develop workspace with write access denied by registration stays read-only, preserves baseBranch, allows solution inspection, and blocks task starts", async () => {
+  const { db, starts, request, panel } = fixture();
+  const api = new StitchLoops(
+    "test",
+    () => "",
+    () => false,
+    request,
+    () => undefined,
+    (r) => (r === "second-app" ? { workspace: "second", writable: false } : undefined),
+  );
+  const board = await api.read("second-app");
+  expect(board.baseBranch).toBe("develop");
+  expect(board.readOnly).toBeTrue();
+  expect(board.solutions).toHaveLength(1);
+  expect(board.solutions[0]).toMatchObject({ id: "a", title: "Fix" });
+
+  // Direct API start is rejected and issues no POST /tasks call.
+  await expect(api.start("second-app", board, board.solutions[0])).rejects.toBeInstanceOf(
+    WrongProject,
+  );
+  expect(starts).toEqual([]);
+
+  // Loops exposes pending solutions for inspection while blocking manual and automatic starts.
+  db.run("INSERT INTO fetched VALUES(?,?)", ["second-app", new Date().toISOString()]);
+  panel.metrics.recordSync("second-app", "ok");
+  const loops = new Loops(db, ["second-app"], api, () => false, panel.metrics, 4, undefined, {
+    repos: ["second-app"],
+    cycle: { google: api, writer: () => false, env: { OPENAI_API_KEY: "test" } },
+    env: { OPENAI_API_KEY: "test" },
+  });
+  await loops.tick();
+  const view = loops.view();
+  const project = view.projects.find((p) => p.repo === "second-app")!;
+  expect(project).toMatchObject({ ready: true, readOnly: true, baseBranch: "develop" });
+  expect(project.solutions).toHaveLength(1);
+  expect(project.solutions[0]).toMatchObject({
+    id: "a",
+    title: "Fix",
+    advice: { verdict: "suggest" },
+  });
+  expect(project.solutions[0].advice.reason).toContain("Elegir repositorios");
+  expect(loops.canAutomate("second-app")).toBeFalse();
+  expect(
+    loops.change(
+      new URLSearchParams({
+        action: "start",
+        revision: String(view.revision),
+        confirm: "1",
+        pick: project.solutions[0].key,
+      }),
+    ),
+  ).toBe("stale");
+  await loops.tick();
+  expect(starts).toEqual([]);
 });
 
 test("imported apps classify as added, stay removable when omitted from Stitch catalog, and cannot remove server-configured repos", async () => {
@@ -646,4 +719,41 @@ test("removeSelected preserves dependency_prs records while hiding the removed a
   expect(after.active.map((item) => item.repo)).toEqual(["brave-video-downloader"]);
   expect(after.recent.map((item) => item.repo)).toEqual([ownRepo]);
   expect(after.deferredRepos).toEqual(["brave-video-downloader"]);
+});
+
+test("POST picker saves confirmed deltas with the current catalog and session only", async () => {
+  const { registry, panel } = fixture();
+  await registry.migrate();
+  const sid = "e".repeat(64);
+  panel.sessions.set(sid, { csrf: "picker", expires: Date.now() + 60000 });
+  const handle = (form?: Record<string, string>) =>
+    panel.handle(
+      new Request(endpoint, {
+        headers: { cookie: "__Host-stitch=" + sid, origin: new URL(endpoint).origin },
+        method: form ? "POST" : "GET",
+        body: form && new URLSearchParams(form),
+      }),
+    );
+  const { apps, version } = await (await handle()).json();
+  const pick = apps.find((r: { repo: string }) => r.repo === "second-app").key;
+  const fields = {
+    action: "select",
+    repo: ownRepo,
+    pick,
+    csrf: "picker",
+    version,
+    confirm: "select:1:1",
+  };
+  expect(version).toBeString();
+  expect((await handle({ ...fields, confirm: "select:1:0" })).status).toBe(400);
+  expect((await handle({ ...fields, version: "old" })).status).toBe(409);
+  expect((await handle({ ...fields, csrf: "wrong" })).status).toBe(403);
+  expect(registry.repos).toContain(ownRepo);
+  const result = await handle(fields);
+  expect(result.status).toBe(200);
+  const saved = await result.json();
+  expect(saved.result).toBe("selected");
+  expect(saved.csrf).not.toBe("picker");
+  expect(panel.scopes).toContain("second-app");
+  expect(panel.scopes).not.toContain(ownRepo);
 });

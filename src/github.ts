@@ -1,18 +1,38 @@
-import { apiQuotas } from "./api-quotas";
+import { prRunsPath, runJobsPath } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import { jobLog } from "./dependency-log";
 import { reviewable } from "./eligibility";
 import { ownRepo } from "./loop-api";
-import { builtins, fullName, type Repo, slug, targets } from "./queue";
+import { projectProfile } from "./project-profiles";
+import { fullName, type Repo, slug, targets } from "./queue";
+import { apiQuotas } from "./review/api-quotas";
+import { reviewCommand, routineRead, selectionRead } from "./review/contract";
+
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
+
+// Keep write authority at the GitHub boundary. The planner never selects
+// a reviewer or a project from a list of credentials.
+export function publicationAccess(
+  repo: string,
+  writer?: (repo: string) => boolean,
+  workflow?: string | null,
+) {
+  const protectedPR = repo === ownRepo;
+  const externalWriter = !protectedPR && !!writer?.(repo) && !workflow;
+  return {
+    protectedPR,
+    externalWriter,
+    handoff: protectedPR || externalWriter,
+    combine: !protectedPR && (!!workflow || externalWriter),
+    synchronize: !protectedPR && projectProfile(repo).preparation === "verify",
+  };
+}
 
 export function github(repo: Repo): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
   return repository(repo);
 }
-
-export const codexCommand = "@codex review";
 
 // Manual conflict resolution never registers the orchestrator as a batch
 // target. No operation here can merge a PR or update develop.
@@ -62,14 +82,6 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
   };
 }
 
-// Read the result only from a review branch and the commit it names.
-function routineRead(path: string) {
-  return (
-    /^git\/matching-refs\/heads\/claude\/review-[a-f0-9]{32}$/.test(path) ||
-    /^commits\/[a-f0-9]{40}$/.test(path)
-  );
-}
-
 // Shared read allowlist for PR-scoped clients.
 function pullRead(pr: number): (path: string) => boolean {
   const pull = "pulls/" + pr;
@@ -77,6 +89,8 @@ function pullRead(pr: number): (path: string) => boolean {
     pull,
     "branches/develop",
     "issues/" + pr + "/comments?per_page=100",
+    "issues/" + pr + "/comments?per_page=100&page=2",
+    "issues/" + pr + "/comments?per_page=100&page=3",
     pull + "/reviews?per_page=100",
     pull + "/comments?per_page=100",
   ]);
@@ -101,6 +115,7 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
       method === "GET" &&
       (sharedRead(path) ||
         /^contents\/biome\.json\?ref=[a-f0-9]{40}$/.test(path) ||
+        /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path) ||
         /^contents\/\.github\/workflows\/(?:ci|container-release)\.yml\?ref=[a-f0-9]{40}$/.test(
           path,
         ) ||
@@ -110,9 +125,9 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
     if (
       method === "POST" &&
       path === comments &&
-      (body as { body?: string })?.body === codexCommand
+      (body as { body?: string })?.body === reviewCommand
     )
-      return api(comments, "POST", { body: codexCommand });
+      return api(comments, "POST", { body: reviewCommand });
     throw Error("Invalid orchestrator review operation");
   };
 }
@@ -184,16 +199,44 @@ function observeQuota(res: Response) {
   }
 }
 
-function repository(repo: Repo, request?: typeof fetch, cacheReads = false): API {
+// The optional inventory fallback only needs conditional GETs, even for
+// imports that have no branch writer. Share the normal REST quota guard.
+export function priorityActions(
+  repo: string,
+  request: typeof fetch,
+  signal: AbortSignal,
+  env: Record<string, string | undefined>,
+) {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, request, true, signal, env);
+  return {
+    runs: (head: string) => {
+      if (!/^[a-f0-9]{40}$/.test(head)) throw Error("Invalid head");
+      return api(prRunsPath(head));
+    },
+    jobs: (id: number) => {
+      if (!Number.isSafeInteger(id) || id < 1) throw Error("Invalid run");
+      return api(runJobsPath(id));
+    },
+  };
+}
+
+function repository(
+  repo: Repo,
+  request?: typeof fetch,
+  cacheReads = false,
+  signal?: AbortSignal,
+  env: Record<string, string | undefined> = process.env,
+): API {
   return async (path, method = "GET", body) => {
-    const token = process.env.GITHUB_TOKEN;
+    const token = env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
     if (restToken !== token) {
       restToken = token;
       retryAt = 0;
       validators.clear();
     }
-    if (githubRetryAt()) throw new GitHubError(429, method, path);
+    if (retryAt > Date.now()) throw new GitHubError(429, method, path);
     const log = method === "GET" && /^actions\/jobs\/[1-9]\d*\/logs$/.test(path);
     const key = repoPath(repo, path);
     const revalidate =
@@ -209,7 +252,7 @@ function repository(repo: Repo, request?: typeof fetch, cacheReads = false): API
       },
       redirect: log ? "manual" : "error",
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(30000),
+      signal: signal ?? AbortSignal.timeout(30000),
     });
     apiQuotas.observe("GitHub REST", res);
     if (restToken === token) observeQuota(res);
@@ -278,6 +321,7 @@ const REVIEW_ASSOCIATIONS = new Set([
 const DEFAULT_MAX_REVIEW_PAGES = 10;
 
 export type ReviewCheckOptions = {
+  blockPending?: boolean;
   ownerId?: string | number;
   maxPages?: number;
 };
@@ -332,6 +376,7 @@ export async function changesRequested(
           : null;
 
       if (!REVIEW_ASSOCIATIONS.has(review.author_association)) return true;
+      if (options.blockPending && review.state === "PENDING") return true;
       if (!DECISIVE_STATES.has(review.state)) {
         if (review.state === "COMMENTED" || review.state === "PENDING") continue;
         return true;
@@ -404,11 +449,7 @@ export function selectionAPI(repo: string): API {
     if (
       method !== "GET" ||
       body !== undefined ||
-      !(
-        path === "branches/develop" ||
-        /^git\/matching-refs\/heads\/claude\/select-[a-f0-9]{32}$/.test(path) ||
-        /^commits\/[a-f0-9]{40}$/.test(path)
-      )
+      !(path === "branches/develop" || selectionRead(path) || /^commits\/[a-f0-9]{40}$/.test(path))
     )
       throw Error("Invalid selection read");
     return api(path);
@@ -417,7 +458,7 @@ export function selectionAPI(repo: string): API {
 
 export type LoopPullAPI = API & {
   confirmNoChecks?: (base: string, branch: string) => Promise<boolean>;
-  confirmGreen?: (base: string, branch: string) => Promise<boolean>;
+  confirmGreen?: (base: string, branch: string, onRestricted?: () => void) => Promise<boolean>;
 };
 
 // This is a capability for one artifact of a selected Loop workspace. It
@@ -435,7 +476,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
   const sharedRead = pullRead(pr);
   const reads = new Set([
     "actions/workflows?per_page=100",
-    "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100",
+    prRunsPath(sha),
     "commits/" + sha + "/check-runs?per_page=100",
     "commits/" + sha + "/statuses?per_page=100",
   ]);
@@ -485,7 +526,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
       method === "PUT" &&
       path === pull + "/update-branch" &&
       repo !== ownRepo &&
-      !Object.hasOwn(builtins, repo)
+      projectProfile(repo).preparation === "verify"
     )
       return api(path, method, { expected_head_sha: sha });
     if (method === "PUT" && path === pull + "/merge" && repo !== ownRepo)
@@ -493,7 +534,12 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     if (method === "PATCH" && path === pull) return api(path, method, { state: "closed" });
     throw Error("Invalid Loop operation");
   };
-  const confirm = async (base: string, branch: string, green: boolean) => {
+  const confirm = async (
+    base: string,
+    branch: string,
+    green: boolean,
+    onRestricted?: () => void,
+  ) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token || githubRetryAt()) return false;
     const res = await request("https://api.github.com/graphql", {
@@ -510,8 +556,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     const p = project?.pullRequest;
     const nodes = p?.commits?.nodes;
     const commit = nodes?.[0]?.commit;
-    return (
-      (json?.errors === undefined || (Array.isArray(json.errors) && !json.errors.length)) &&
+    const current =
       project?.nameWithOwner === fullName(repo) &&
       project.ref?.target?.oid === base &&
       p?.number === pr &&
@@ -524,15 +569,39 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
       p.mergeStateStatus === "CLEAN" &&
       Array.isArray(nodes) &&
       nodes.length === 1 &&
-      commit?.oid === sha &&
-      (green
-        ? (commit.status === null || commit.status?.state === "SUCCESS") &&
+      commit?.oid === sha;
+    if (!current) return false;
+    // Only the rollup itself may be hidden. Other errors or an explicit
+    // negative result are never a substitute for the exact PR snapshot.
+    if (json.errors !== undefined && !(Array.isArray(json.errors) && !json.errors.length)) {
+      const path = [
+        "repository",
+        "pullRequest",
+        "commits",
+        "nodes",
+        0,
+        "commit",
+        "statusCheckRollup",
+      ];
+      if (
+        green &&
+        Array.isArray(json.errors) &&
+        json.errors.length === 1 &&
+        json.errors[0]?.type === "FORBIDDEN" &&
+        JSON.stringify(json.errors[0].path) === JSON.stringify(path) &&
+        commit.statusCheckRollup === null &&
+        (commit.status === null || commit.status?.state === "SUCCESS")
+      )
+        onRestricted?.();
+      return false;
+    }
+    return green
+      ? (commit.status === null || commit.status?.state === "SUCCESS") &&
           commit.statusCheckRollup?.state === "SUCCESS"
-        : commit.status === null && commit.statusCheckRollup === null)
-    );
+      : commit.status === null && commit.statusCheckRollup === null;
   };
   scoped.confirmNoChecks = (base, branch) => confirm(base, branch, false);
-  scoped.confirmGreen = (base, branch) => confirm(base, branch, true);
+  scoped.confirmGreen = (base, branch, onRestricted) => confirm(base, branch, true, onRestricted);
   return scoped;
 }
 
@@ -587,6 +656,26 @@ export function dependencyAPI(repo: string, request = fetch): API {
   };
 }
 
+// Discovery may inspect a new import without granting a batch or PR writer.
+export function projectAPI(repo: string): API {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, fetch, true);
+  return (path, method = "GET", body) => {
+    if (
+      method !== "GET" ||
+      body ||
+      !(
+        path === "" ||
+        path === "branches/develop" ||
+        path === "actions/workflows?per_page=100" ||
+        /^contents\/\.github\/workflows\/stitch-ci\.yml\?ref=[a-f0-9]{40}$/.test(path)
+      )
+    )
+      throw Error("Invalid project read");
+    return api(path);
+  };
+}
+
 // Dashboard reads include the orchestrator and imported projects without granting a writer.
 export function postMergeAPI(repo: string, request = fetch): API {
   if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
@@ -601,5 +690,32 @@ export function postMergeAPI(repo: string, request = fetch): API {
     )
       throw Error("Invalid post-merge read");
     return api(path);
+  };
+}
+
+// Only the integration namespace is writable. Never modify a source branch or develop.
+export function batchPublisher(repo: string, id: string, request = fetch): API {
+  if (repo === ownRepo || !/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo) || !/^[a-f0-9]{32}$/.test(id))
+    throw Error("Invalid group");
+  const api = repository(repo, request);
+  const branch = "stitch/integration-" + id;
+  const ref = "refs/heads/" + branch;
+  return (path, method = "GET", body) => {
+    const data = body as Record<string, unknown> | undefined;
+    if (
+      (method === "GET" &&
+        (path === "branches/develop" ||
+          path === "git/ref/heads/" + branch ||
+          /^git\/commits\/[a-f0-9]{40}$/.test(path) ||
+          /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path) ||
+          /^contents\/\.github\/workflows\/stitch-ci\.yml\?ref=[a-f0-9]{40}$/.test(path))) ||
+      (method === "POST" &&
+        (path === "git/trees" ||
+          path === "git/commits" ||
+          (path === "git/refs" && data?.ref === ref && /^[a-f0-9]{40}$/.test(String(data.sha))) ||
+          (path === "pulls" && data?.head === branch && data.base === "develop")))
+    )
+      return api(path, method, body);
+    throw Error("Invalid integration operation");
   };
 }

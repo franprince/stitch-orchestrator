@@ -4,10 +4,10 @@ import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { inspectConcurrency, maxBatchLines } from "./batch-limits";
 import { applyConflict, ConflictError, prepareConflict } from "./conflict-merge";
-import { type Conflict, ConflictModels } from "./conflict-model";
 import { type API, conflictAPI } from "./github";
 import { ownRepo } from "./loop-api";
 import { fullName } from "./queue";
+import { type Conflict, ConflictModels } from "./review/conflict-model";
 
 const MiB = 1024 * 1024;
 const fork = "1".repeat(40),
@@ -275,12 +275,22 @@ test("a lagging PR base must be an ancestor of develop", async () => {
   expect((await prepare()).base).toBe(base);
 });
 
-test("a lagging PR line count cannot bypass the limit on the current comparison", async () => {
+test("a lagging base still requires a valid line count on the current comparison", async () => {
   const { prepare, state, pull } = setup();
   pull.base.sha = "6".repeat(40);
-  state.additions = maxBatchLines;
-  await expect(prepare()).rejects.toThrow("El máximo por lote");
+  state.additions = NaN;
+  await expect(prepare()).rejects.toThrow("Faltan datos");
   expect(state.blocks).toEqual([]);
+  expect(state.writes).toEqual([]);
+});
+
+test("a large individual conflict can be prepared against the current develop", async () => {
+  const { prepare, state, pull } = setup();
+  pull.base.sha = "6".repeat(40);
+  pull.additions = maxBatchLines + 30;
+  state.additions = pull.additions - 1;
+  expect((await prepare()).base).toBe(base);
+  expect(state.blocks).toHaveLength(2);
   expect(state.writes).toEqual([]);
 });
 
@@ -332,7 +342,8 @@ test("conflict diagnostics distinguish incomplete evidence, protected changes an
 
   const large = setup();
   large.pull.additions = maxBatchLines;
-  await expect(large.prepare()).rejects.toThrow(`máximo por lote es ${maxBatchLines}`);
+  large.added.path = "src/server/large.ts";
+  await expect(large.prepare()).rejects.toThrow("inspección antes del merge");
 
   const oversized = setup();
   Object.assign(oversized.source, { size: 2 * MiB + 1 });

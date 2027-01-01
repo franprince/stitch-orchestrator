@@ -1,7 +1,8 @@
 import { mkdirSync } from "node:fs";
 import { Queue, type Repo, targets } from "./queue";
-import { reviewCredentials } from "./review-model";
-import { dispatch } from "./routine";
+import { defaultRoutine, sessionURL } from "./review/contract";
+
+import { dispatch } from "./review/routine";
 import { createSyncer, parseSyncConcurrency } from "./sync";
 
 const pollMs = 900000;
@@ -76,8 +77,8 @@ if (action === "sync") {
     q.finish(repo, num, sha, "done");
   } else if (flag === "--fire") {
     await sync(repo);
-    const { id, token } = reviewCredentials(repo, "sonnet", process.env);
+    const { id, token } = defaultRoutine(repo, process.env);
     const session = await dispatch(q, repo, num, sha, id, token);
-    console.log("https://claude.ai/code/" + session);
+    console.log(sessionURL(session));
   } else throw Error("Expected --fire or --done");
 } else throw Error("Expected sync, serve, list or review REPO NUMBER SHA --fire|--done");

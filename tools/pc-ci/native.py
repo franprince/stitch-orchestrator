@@ -13,19 +13,31 @@ import yaml
 
 from enroll import OWNER, PROJECT, WORKFLOW, branch_in_use, merge_pr, pr_current, pr_runs, prepare_repo, proposal
 
-BRANCH = "codex/custom-pc-ci"
+from profiles import BRANCHES
+
+BRANCH = BRANCHES["native"]
 PATH = re.compile(r"\.github/workflows/[\w.-]+\.ya?ml", re.ASCII)
 UBUNTU = ("ubuntu-latest", "ubuntu-24.04")
-GUARD = (
-    "github.event_name == 'pull_request' && github.event.action == 'labeled' "
-    "&& github.event.label.name == 'stitch-ci-pc' && github.event.repository.private == true "
-    "&& github.actor == github.repository_owner && github.base_ref == 'develop' "
-    "&& github.event.pull_request.head.repo.full_name == github.repository "
-    "&& (startsWith(github.head_ref, 'stitch/') || startsWith(github.head_ref, 'claude/stitch-') "
-    "|| (startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.user.id == 49699333 "
-    "&& github.event.pull_request.user.login == 'dependabot[bot]') "
-    "|| (github.head_ref == 'codex/custom-pc-ci' && github.event.pull_request.user.login == github.repository_owner))"
-)
+def guard(include_automation):
+    branches = ["startsWith(github.head_ref, 'stitch/')"]
+    if include_automation:
+        branches.append("startsWith(github.head_ref, '" + BRANCHES["integration"] + "')")
+    branches.append(
+        "(startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.user.id == 49699333 "
+        "&& github.event.pull_request.user.login == 'dependabot[bot]')"
+    )
+    if include_automation:
+        branches.append("(github.head_ref == '" + BRANCH + "' && github.event.pull_request.user.login == github.repository_owner)")
+    return (
+        "github.event_name == 'pull_request' && github.event.action == 'labeled' "
+        "&& github.event.label.name == 'stitch-ci-pc' && github.event.repository.private == true "
+        "&& github.actor == github.repository_owner && github.base_ref == 'develop' "
+        "&& github.event.pull_request.head.repo.full_name == github.repository "
+        "&& (" + " || ".join(branches) + ")"
+    )
+
+
+GUARD = guard(True)
 LABEL_GUARD = (
     "github.event.action != 'labeled' || (github.event_name == 'pull_request' "
     "&& github.base_ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository "
@@ -35,8 +47,13 @@ PUSH = re.compile(r"github\.event_name\s*==\s*'push'(?:\s*&&\s*github\.ref\s*==\
 PREFIX = "$" + "{{ "
 
 
-def selector(host):
-    return PREFIX + GUARD + " && format('stitch-pc-{0}', github.run_id) || '" + host + "' }}"
+def selector(host, include_automation=True):
+    return PREFIX + guard(include_automation) + " && format('stitch-pc-{0}', github.run_id) || '" + host + "' }}"
+
+
+# Both forms require the same owner, private repository, PR and label checks.
+# Never widen an existing restricted runner to include extra branches.
+SELECTORS = {selector(host, automation) for host in UBUNTU for automation in (False, True)}
 
 
 def check(value):
@@ -163,7 +180,7 @@ def adapt(raw):
         required.extend(names(job, key))
         fields = mapping(nodes[key])
         current = job["runs-on"]
-        if current in [selector(host) for host in UBUNTU]:
+        if current in SELECTORS:
             check(not added)
             continue
         if current not in UBUNTU:

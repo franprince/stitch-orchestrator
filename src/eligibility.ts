@@ -1,14 +1,19 @@
-import { maxBatchLines, maxSourceFiles } from "./batch-limits";
+import { maxSourceFiles } from "./batch-limits";
+import { type ChangedFile, diffRisk, pathPolicy, sensitivePatch } from "./path-risk";
+import {
+  type scopeBackoff,
+  type scopeError,
+  type scopeManual,
+  scopeModel,
+  type scopePending,
+  scopeReason,
+  type scopeUnavailable,
+} from "./review/contract";
 
 const maxCandidateFiles = maxSourceFiles;
 
 type EligibilityReason =
-  | "too-many-files"
-  | "too-many-lines"
-  | "renamed-files"
-  | "restricted-paths"
-  | "astra-manual"
-  | "astra-error";
+  "too-many-files" | "renamed-files" | "restricted-paths" | typeof scopeManual | typeof scopeError;
 
 type WaitReason =
   | "integrating"
@@ -18,9 +23,10 @@ type WaitReason =
   | "reserved"
   | "scope-repair"
   | "incomplete-files"
-  | "astra-pending"
-  | "astra-backoff"
-  | "astra-unavailable";
+  | "patch-review"
+  | typeof scopePending
+  | typeof scopeBackoff
+  | typeof scopeUnavailable;
 
 type EligibilitySource = "preliminary" | "worker";
 
@@ -31,9 +37,10 @@ export type EligibilityStatus =
       files?: number;
       lines?: number;
       restricted?: number;
+      restriction?: string;
       renamed?: number;
-      astraReason?: string;
-      astraModel?: string;
+      [scopeReason]?: string;
+      [scopeModel]?: string;
       source: EligibilitySource;
     }
   | {
@@ -50,6 +57,7 @@ export type EligibilityStatus =
 type EligibilityFile = {
   path: string;
   renamed?: boolean;
+  change?: ChangedFile;
 };
 
 type EligibilityInput = {
@@ -60,38 +68,12 @@ type EligibilityInput = {
   source: EligibilitySource;
 };
 
-// This is a boundary for credentials, execution authority and path integrity.
-// Business risk is assessed from the patch. No project or extension allowlist.
+// A bare path grants no exception for a patch-dependent decision.
 export function reviewable(path: string) {
-  if (!path || path.includes("\\") || /[\p{Cc}\p{Cf}]/u.test(path)) return false;
-  const parts = path.split("/");
-  if (
-    parts.some(
-      (p) =>
-        !p ||
-        p === "." ||
-        p === ".." ||
-        /^(?:\.git|\.github|\.githooks|\.ssh|\.aws|\.circleci|\.buildkite|\.gitlab|\.husky|infra|deploy|deployment|scripts)$/i.test(
-          p,
-        ),
-    )
-  )
-    return false;
-  const name = parts.at(-1)!;
-  return (
-    !/^(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.gitmodules|\.gitattributes|\.gitlab-ci\.yml|Dockerfile(?:\..*)?|(?:docker-)?compose(?:\..*)?\.ya?ml|package\.json|bun\.lockb?|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|manifest\.json|.*\.config\.[cm]?[jt]s|id_(?:rsa|ed25519)|.*\.(?:pem|p12|pfx|key))$/i.test(
-      name,
-    ) && !/(?:^|[./_-])(?:credentials?|secrets?|private[-_]?key)(?:[./_-]|$)/i.test(path)
-  );
+  return pathPolicy(path) === "ordinary";
 }
 
-// Reject obvious credential material before even a read-only model request.
-// Include deletions and context, which can expose secrets just like additions.
-export function sensitivePatch(text: string) {
-  return /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|AKIA)[a-zA-Z0-9_-]{16,}|\b(?:password|access[_-]?token|api[_-]?key|client[_-]?secret)["']?\s*[:=]\s*["'][^"'\n]{8,}["']|\bBearer\s+[a-zA-Z0-9_.-]{20,}/i.test(
-    text,
-  );
-}
+export { sensitivePatch };
 
 // An example file is still protected. The only exception is a small addition
 // of documentation for numeric limits, with no change to any active setting.
@@ -167,16 +149,17 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityStatus 
   if (Number.isSafeInteger(fileCount) && fileCount > maxCandidateFiles) {
     reasons.push("too-many-files");
   }
-  if (Number.isSafeInteger(lines) && lines > maxBatchLines) {
-    reasons.push("too-many-lines");
-  }
 
+  let pending = false;
   let restricted = 0;
   let renamed = 0;
 
   if (files?.length) {
     for (const file of files) {
-      if (!reviewable(file.path)) restricted++;
+      const change = file.change?.filename === file.path ? file.change : undefined;
+      const risk = diffRisk(change ?? { filename: file.path });
+      if (risk === "protected" && !(change && numericExample(change))) restricted++;
+      if (risk === "incomplete") pending = true;
       if (file.renamed) renamed++;
     }
     if (restricted > 0) reasons.push("restricted-paths");
@@ -207,5 +190,6 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityStatus 
     return { status: "waiting", reason: "incomplete-files", source };
   }
 
+  if (pending) return { status: "waiting", reason: "patch-review", source };
   return { status: "eligible", source };
 }

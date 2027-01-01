@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
-import { apiQuotas } from "./api-quotas";
 import { githubPrUrl, repoAliases } from "./config";
 import { slug } from "./queue";
+import { apiQuotas } from "./review/api-quotas";
 import type { Batch } from "./worker";
 
 export const DEFAULT_STITCH_BACKOFF_MS = 300_000;
@@ -337,8 +337,9 @@ async function deliverContext(
   } else {
     db.run("UPDATE feedback SET state=?, next_retry=0 WHERE id=?", [state, b.id]);
   }
-  if (state === "sent") console.log("Stitch delivered", b.repo, b.pr, pb.tasks.size);
-  else throw Error("Stitch contexts " + status);
+  if (state !== "sent") throw Error("Stitch contexts " + status);
+  console.log("Stitch delivered", b.repo, b.pr, pb.tasks.size);
+  return true;
 }
 
 function stitchLimitWindow(err: unknown, now: number) {
@@ -406,6 +407,7 @@ export class StitchLimitCollector {
 }
 
 type SweepFeedbackOptions = {
+  activity?: import("./activity").Activity;
   request?: typeof fetch;
   stopped?: (repo: string) => boolean;
   verifyWritable?: (repo: string, workspace: string) => Promise<boolean>;
@@ -507,6 +509,7 @@ export async function sweepFeedback(
         clock,
       ));
     } catch (e) {
+      options.activity?.record("Error al consultar tareas para los comentarios de Stitch");
       console.warn("Stitch feedback", ws, e instanceof Error ? e.message : "unknown");
       incomplete = true;
     }
@@ -529,7 +532,7 @@ export async function sweepFeedback(
         continue;
       }
       try {
-        await deliverContext(
+        const sent = await deliverContext(
           db,
           pb,
           ws,
@@ -540,7 +543,9 @@ export async function sweepFeedback(
           fixedNow,
           baseBackoffMs,
         );
+        if (sent) options.activity?.record(b.repo + " · Comentarios enviados a Stitch");
       } catch (e) {
+        options.activity?.record(b.repo + " · Error al enviar comentarios a Stitch");
         console.warn("Stitch feedback", b.repo, b.pr, e instanceof Error ? e.message : "unknown");
       }
     }

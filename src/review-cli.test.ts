@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clearAuthCache, runCLI } from "./review-cli";
+import { clearAuthCache, runCLI } from "./review/review-cli";
 
 const originalPath = process.env.PATH ?? "";
 const tempDirs: string[] = [];
@@ -98,7 +98,7 @@ test("non-zero exit and authentication_error invalidate the cached auth entry im
 });
 
 test("review-cli.ts uses zero synchronous filesystem calls", async () => {
-  const source = await readFile(join(import.meta.dir, "review-cli.ts"), "utf8");
+  const source = await readFile(join(import.meta.dir, "review", "review-cli.ts"), "utf8");
   expect(source).not.toMatch(/from\s+["']node:fs["']/);
   expect(source).not.toMatch(/\b(mkdtempSync|openSync|readFileSync|closeSync|rmSync)\b/);
 });

@@ -1,8 +1,9 @@
 import { checks, inferredCI, workflows } from "./ci-config";
 import { GITHUB_OWNER } from "./config";
 import type { API } from "./github";
+import { configureCI, controlProject, projectProfile } from "./project-profiles";
 import { builtins, fullName, type Pull, type Repo, slug, targets } from "./queue";
-import { reviewCredentials } from "./review-model";
+import { reservedReviewName } from "./review/contract";
 
 type Env = Record<string, string | undefined>;
 
@@ -16,9 +17,9 @@ export function projectName(raw: string) {
   const name = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, "");
   if (
     !/^[a-z0-9][a-z0-9-]{0,99}$/.test(name) ||
-    name.endsWith("-opus") ||
+    reservedReviewName(name) ||
     name in Object.prototype ||
-    name === "stitch-orchestrator"
+    name === controlProject
   )
     throw Error("Nombre de proyecto no válido");
   return Object.keys(builtins).find((r) => slug(r) === name) ?? name;
@@ -26,31 +27,16 @@ export function projectName(raw: string) {
 
 export function register(raw: string, env: Env = process.env) {
   const repo = projectName(raw);
-  if (Object.hasOwn(builtins, repo)) return repo;
-  const prefix = repo.toUpperCase().replaceAll("-", "_");
-  const workflow = env[prefix + "_CI_WORKFLOW"] ?? "ci.yml";
-  const jobs = (env[prefix + "_CI_JOBS"] ?? "Verify").split(",").map((n) => n.trim());
-  if (!/^[\w-]+\.ya?ml$/.test(workflow) || jobs.some((j) => !j || j.length > 128))
-    throw Error("Configuración de CI inválida");
+  const { workflow, jobs, inferred } = configureCI(repo, env);
   targets[repo] = "develop";
-  if (env[prefix + "_CI_WORKFLOW"] === undefined && env[prefix + "_CI_JOBS"] === undefined)
-    inferredCI.add(repo);
+  if (inferred) inferredCI.add(repo);
   else inferredCI.delete(repo);
   workflows[repo] = workflow;
   checks[repo] = jobs;
   return repo;
 }
 
-export function routinesReady(r: Repo, env: Env) {
-  try {
-    const sonnet = reviewCredentials(r, "sonnet", env);
-    const opus = reviewCredentials(r, "opus", env);
-    return sonnet.id !== opus.id;
-  } catch {
-    return false;
-  }
-}
-
+export { routinesReady } from "./review/manual";
 export const singleLabel = "stitch-ci";
 const singleGuard =
   "!startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled' " +
@@ -70,7 +56,7 @@ const pcVerifyName = verifyName.replace(
   "!= 'stitch-ci'",
   "!= 'stitch-ci' && github.event.label.name != 'stitch-ci-pc'",
 );
-// Asaichi's release route keeps the ordinary label on develop. Match the
+// The release route keeps the ordinary label on develop. Match the
 // complete expression, including both restrictions on the PC-only route.
 const releaseGuard = [
   "(github.event.action != 'labeled' && !startsWith(github.head_ref, 'stitch/')) || (github.event.action == 'labeled'",
@@ -81,6 +67,11 @@ const releaseGuard = [
   "&& (github.base_ref == 'develop'",
   "|| (github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))))))",
 ].join(" ");
+
+// The private job runs the full suite. On public repositories the app job
+// keeps the same required name and the container job also has to pass.
+const matrixName = `\${{ matrix.script == 'test:containers' && 'Deployment containers' || 'verify' }}`;
+const matrixScripts = `\${{ fromJSON(github.event.repository.private && '["ci"]' || '["ci:app","test:containers"]') }}`;
 
 // Accept the explicit PR guards used in the projects, never evaluate Actions expressions.
 export function inspectWorkflow(text: string, required?: string[]) {
@@ -137,6 +128,18 @@ export function inspectWorkflow(text: string, required?: string[]) {
         : !/^!\s*startsWith\(\s*github\.head_ref\s*,\s*'stitch\/'\s*\)$/.test(cond)
     )
       throw Error("El CI debe omitir stitch/ en todos los jobs de PR");
+    const matrix = job.strategy?.matrix;
+    if (
+      labeled &&
+      guard === pcGuard &&
+      id === "verify" &&
+      job.name === matrixName &&
+      matrix?.script === matrixScripts &&
+      Object.keys(matrix).length === 1
+    ) {
+      names.push(id);
+      continue;
+    }
     names.push(
       labeled && job.name === (guard === pcGuard ? pcVerifyName : verifyName)
         ? "Verify"
@@ -227,7 +230,7 @@ export async function retarget(r: Repo, api: API) {
 }
 
 export async function prepareRepository(repo: Repo, api: API) {
-  if (Object.hasOwn(builtins, repo) || !Object.hasOwn(targets, repo))
+  if (projectProfile(repo).preparation === "verified" || !Object.hasOwn(targets, repo))
     throw Error("Se requiere un proyecto nuevo");
   const info = await api("");
   if (

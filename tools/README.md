@@ -28,7 +28,7 @@ La salida JSON incluye modelo, motivos de selección, huella de la evidencia, co
 | Lógica, cambios mixtos, tests, conflicto, archivos también modificados en la base, reintento o criterio de complejidad del worker                      | Codex CLI con GPT-6.3 Astra                                     |
 | Propuesta de bloqueo de cualquiera de los dos                                                                                                          | Opus puede confirmarla, descartarla o pedir comprobación manual |
 
-La selección depende del contenido de los parches. Las rutas excluidas y los diffs truncados detienen la revisión. Para probar la lógica con proveedores simulados usá `bun --no-env-file test src/primary-review.test.ts src/worker-cli.test.ts tools`.
+La selección depende del contenido de los parches. Las dos herramientas locales aplican el [criterio de archivos protegidos](../README.md#cómo-identifica-stitch-los-archivos-protegidos). Una ruta excluida, un diff truncado o un cambio concurrente en un archivo que requiere validar su contenido detienen la revisión. Para probar la lógica con proveedores simulados usá `bun --no-env-file test src/primary-review.test.ts src/worker-cli.test.ts tools`.
 
 ## Comparar manualmente varios modelos
 
