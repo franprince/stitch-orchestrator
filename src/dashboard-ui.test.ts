@@ -325,6 +325,7 @@ async function tasksView(
     initialRepo = "",
     withEtags = false,
     timeOfDay = () => "20:00",
+    fetchDashboard: customFetch,
   }: any = {},
 ) {
   const source = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
@@ -337,6 +338,9 @@ async function tasksView(
     children,
     dataset: {} as Record<string, string>,
     attrs: {} as Record<string, unknown>,
+    disabled: false,
+    type: "",
+    onclick: undefined as (() => void) | undefined,
     append(...more: any[]) {
       this.children.push(...more);
     },
@@ -355,6 +359,7 @@ async function tasksView(
   let jsonParses = 0;
   const timers: (() => void)[] = [];
   const healthCalls: unknown[] = [];
+  const clearedTimers: number[] = [];
   const now = Date.now();
   const activity = {
     now,
@@ -372,6 +377,34 @@ async function tasksView(
     at: now,
     listeners: new Set<(board: any) => void>(),
   };
+  const defaultFetch = async (path: string, init?: RequestInit) => {
+    requests.push(path);
+    const inm = new Headers(init?.headers).get("if-none-match");
+    requestHeaders.push(inm);
+    if (path === "/dashboard/activity") {
+      throw Error("tasksPanel must not poll /dashboard/activity directly");
+    }
+    if (state.failRows) {
+      return new Response(null, { status: 503 });
+    }
+    const url = new URL(path, origin);
+    const at = Number(url.searchParams.get("page"));
+    const selectedRepo = url.searchParams.get("repo") || "";
+    const scoped = selectedRepo ? state.rows.filter((r) => r.repo === selectedRepo) : state.rows;
+    const pages = selectedRepo ? Math.max(1, Math.ceil(scoped.length / 50)) : state.pages;
+    const etag = `W/"v${state.version}:${selectedRepo || "*"}:p${at}:n${pages}"`;
+    if (withEtags && inm === etag) {
+      return new Response(null, { status: 304, headers: { etag } });
+    }
+    const payload = { items: scoped.slice(at * 50, at * 50 + 50), pages };
+    const res = Response.json(payload, { headers: withEtags ? { etag } : {} });
+    const origJson = res.json.bind(res);
+    res.json = async () => {
+      jsonParses++;
+      return origJson();
+    };
+    return res;
+  };
   const scope: Record<string, unknown> = {
     activityBoard,
     data: {
@@ -385,15 +418,19 @@ async function tasksView(
     el: (_tag: string, className = "", ...children: any[]) => node(className, ...children),
     div: node,
     span: node,
-    svg: () => node(),
+    svg: (_tag: string, attrs: Record<string, unknown> = {}) => {
+      const n = node(String(attrs.class ?? ""));
+      Object.assign(n.attrs, attrs);
+      return n;
+    },
     icon: () => "",
     link: (_repo: string, _pr: number, ...children: any[]) => node("", ...children),
     githubLink: (repo: string, path: string, className: string, ...children: any[]) =>
       Object.assign(node(className, ...children), {
         href: "https://github.com/franprince/" + repo + path,
       }),
-    button: (className: string, _label: string, click: unknown, ...children: any[]) =>
-      Object.assign(node(className, ...children), { click, onclick: click }),
+    button: (className: string, _label: string, click: () => void, ...children: any[]) =>
+      Object.assign(node(className, ...children), { onclick: click, click }),
     healthDetail: (options?: unknown) => healthCalls.push(options),
     rolloutAlert: (update: any = rollout) =>
       update?.phase === "reverted"
@@ -409,34 +446,13 @@ async function tasksView(
     captureFocusTarget: () => null,
     restoreFocusIfUnfocused() {},
     setTimeout: (fn: () => void) => timers.push(fn),
-    fetchDashboard: async (path: string, init?: RequestInit) => {
-      requests.push(path);
-      const inm = new Headers(init?.headers).get("if-none-match");
-      requestHeaders.push(inm);
-      if (path === "/dashboard/activity") {
-        throw Error("tasksPanel must not poll /dashboard/activity directly");
-      }
-      if (state.failRows) {
-        return new Response(null, { status: 503 });
-      }
-      const url = new URL(path, origin);
-      const at = Number(url.searchParams.get("page"));
-      const selectedRepo = url.searchParams.get("repo") || "";
-      const scoped = selectedRepo ? state.rows.filter((r) => r.repo === selectedRepo) : state.rows;
-      const pages = selectedRepo ? Math.max(1, Math.ceil(scoped.length / 50)) : state.pages;
-      const etag = `W/"v${state.version}:${selectedRepo || "*"}:p${at}:n${pages}"`;
-      if (withEtags && inm === etag) {
-        return new Response(null, { status: 304, headers: { etag } });
-      }
-      const payload = { items: scoped.slice(at * 50, at * 50 + 50), pages };
-      const res = Response.json(payload, { headers: withEtags ? { etag } : {} });
-      const origJson = res.json.bind(res);
-      res.json = async () => {
-        jsonParses++;
-        return origJson();
-      };
-      return res;
-    },
+    clearTimeout: (id: number) => clearedTimers.push(id),
+    fetchDashboard: customFetch
+      ? async (path: string, init?: RequestInit) => {
+          requests.push(path);
+          return customFetch(path, init);
+        }
+      : defaultFetch,
   };
   const panel = new Function(
     ...Object.keys(scope),
@@ -461,7 +477,9 @@ async function tasksView(
     jsonParses: () => jsonParses,
     timers,
     healthCalls,
+    clearedTimers,
     find,
+    clean,
     notifyActivity(patch: { last?: any; offline?: boolean; at?: number }) {
       Object.assign(activityBoard, patch);
       for (const listener of activityBoard.listeners) listener(activityBoard);
@@ -688,6 +706,385 @@ test("Tareas reads every page and stops polling when it closes", async () => {
   await Bun.sleep(5);
   expect(view.requests).toHaveLength(4);
   expect(view.timers).toHaveLength(0);
+});
+
+test("Tareas shows Reintentar on feed failure, disables while loading, and recovers on retry", async () => {
+  let fail = true;
+  let release: (() => void) | null = null;
+  let hold = false;
+  const rows = [taskPR(1, "blocked", approved)];
+  const view = await tasksView(rows, {
+    fetchDashboard: async () => {
+      if (hold) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      if (fail) return new Response("boom", { status: 503 });
+      return Response.json({ items: rows, pages: 1 });
+    },
+  });
+
+  expect(view.text()).toContain("Sin conexión");
+  expect(view.text()).toContain("No se pudo leer el estado del worker");
+  const retryBtn = () => view.find((n) => n.dataset.focusKey === "task:retry")[0];
+  expect(retryBtn()).toBeDefined();
+  expect(retryBtn().className).toBe("btn");
+  expect(retryBtn().disabled).toBe(false);
+  expect(view.clean(retryBtn())).toBe("Reintentar");
+
+  // Rapid clicks while a retry is already in flight must disable the button and avoid duplicate fetches.
+  const countBefore = view.requests.length;
+  hold = true;
+  retryBtn().onclick();
+  expect(retryBtn().disabled).toBe(true);
+  const countAfterFirstClick = view.requests.length;
+  expect(countAfterFirstClick).toBeGreaterThan(countBefore);
+  retryBtn().onclick();
+  expect(view.requests.length).toBe(countAfterFirstClick);
+
+  // If the retry fails again, the button re-enables.
+  release!();
+  await Bun.sleep(5);
+  expect(retryBtn()).toBeDefined();
+  expect(retryBtn().disabled).toBe(false);
+
+  // When the retry succeeds, the alert disappears and tasks render.
+  fail = false;
+  hold = false;
+  retryBtn().onclick();
+  await Bun.sleep(5);
+  expect(retryBtn()).toBeUndefined();
+  expect(view.text()).not.toContain("Sin conexión");
+  expect(view.lane("wait")).toContain("#1");
+});
+
+test("Tareas toggles Ver N más to Ver menos and back while preserving focus key and connector math", async () => {
+  const pending = "Pendiente de verificación antes de enviarlo a la rutina de Claude.";
+  const view = await tasksView(
+    Array.from({ length: 5 }, (_, i) => taskPR(i + 1, "eligible", pending)),
+    {
+      batches: [
+        { repo: "app", prs: [1, 2, 3, 4, 5], state: "checking", started: Date.now() - 60_000 },
+      ],
+    },
+  );
+  const toggleBtn = () => view.find((n) => n.className === "task-source task-more")[0];
+  const mergeSvg = () => view.find((n) => n.className === "task-merge")[0];
+
+  expect(toggleBtn()).toBeDefined();
+  expect(view.clean(toggleBtn())).toBe("Ver 2 más");
+  const focusKey = toggleBtn().dataset.focusKey;
+  expect(focusKey).toMatch(/^task:more:/);
+  expect(toggleBtn().attrs["aria-expanded"]).toBe("false");
+  expect(mergeSvg().children).toHaveLength(3);
+  expect(view.lane("wait")).not.toContain("#4");
+  expect(view.lane("wait")).not.toContain("#5");
+
+  // Expanding shows all 5 PRs plus Ver menos with the same focusKey and 5 merge paths.
+  toggleBtn().onclick();
+  expect(view.clean(toggleBtn())).toBe("Ver menos");
+  expect(toggleBtn().dataset.focusKey).toBe(focusKey);
+  expect(toggleBtn().attrs["aria-expanded"]).toBe("true");
+  expect(mergeSvg().children).toHaveLength(5);
+  expect(view.lane("wait")).toContain("#4");
+  expect(view.lane("wait")).toContain("#5");
+
+  // Collapsing returns to 3 PRs plus Ver 2 más and 3 merge paths.
+  toggleBtn().onclick();
+  expect(view.clean(toggleBtn())).toBe("Ver 2 más");
+  expect(toggleBtn().dataset.focusKey).toBe(focusKey);
+  expect(toggleBtn().attrs["aria-expanded"]).toBe("false");
+  expect(mergeSvg().children).toHaveLength(3);
+  expect(view.lane("wait")).not.toContain("#4");
+  expect(view.lane("wait")).not.toContain("#5");
+});
+
+test("Tareas reload() bypasses the 5-second throttle and resets the 10-second polling timer", async () => {
+  const view = await tasksView([taskPR(1, "blocked", approved)]);
+  expect(view.requests).toHaveLength(2);
+  expect(view.timers).toHaveLength(1);
+  expect(view.clearedTimers).toHaveLength(0);
+
+  // display() within 5 seconds is throttled.
+  view.panel.display();
+  await Bun.sleep(5);
+  expect(view.requests).toHaveLength(2);
+
+  // reload() bypasses the throttle, clears the previous timer, and schedules a fresh one.
+  await view.panel.reload();
+  expect(view.requests).toHaveLength(4);
+  expect(view.clearedTimers).toEqual([1]);
+  expect(view.timers).toHaveLength(2);
+});
+
+test("Tareas reload() awaits an in-flight load for the same repo instead of resolving early", async () => {
+  const rows = [taskPR(1, "blocked", approved)];
+  let hold = false;
+  let release: (() => void) | null = null;
+  const view = await tasksView(rows, {
+    fetchDashboard: async () => {
+      if (hold) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return Response.json({ items: rows, pages: 1 });
+    },
+  });
+  expect(view.requests).toHaveLength(1);
+
+  // Start a slow polling load, then invoke reload() while it is still pending.
+  hold = true;
+  view.timers.shift()?.();
+  await Bun.sleep(5);
+  expect(view.requests).toHaveLength(2);
+  expect(release).not.toBeNull();
+
+  let reloadResolved = false;
+  const reloadPromise = view.panel.reload().then(() => {
+    reloadResolved = true;
+  });
+  await Bun.sleep(5);
+  expect(reloadResolved).toBe(false);
+  expect(view.requests).toHaveLength(2);
+
+  release!();
+  await reloadPromise;
+  expect(reloadResolved).toBe(true);
+  expect(view.requests).toHaveLength(2);
+});
+
+test("Tareas Reintentar retries the shared activity poller when activity is offline", async () => {
+  const rows = [taskPR(1, "blocked", approved)];
+  const view = await tasksView(rows);
+
+  let activityCalls = 0;
+  let activityShouldFail = true;
+  let releaseActivity: (() => void) | null = null;
+  let inFlightActivity: Promise<void> | null = null;
+  (view.activityBoard as any).poll = () => {
+    if (inFlightActivity) return inFlightActivity;
+    activityCalls++;
+    const run = (async () => {
+      await new Promise<void>((resolve) => {
+        releaseActivity = resolve;
+      });
+      if (activityShouldFail) {
+        view.notifyActivity({ offline: true });
+      } else {
+        view.notifyActivity({ offline: false, at: Date.now() });
+      }
+      inFlightActivity = null;
+    })();
+    inFlightActivity = run;
+    return run;
+  };
+
+  // Activity fails while PR rows remain healthy: Sin conexión alert offers Reintentar.
+  view.notifyActivity({ offline: true });
+  const retryBtn = () => view.find((n) => n.dataset.focusKey === "task:retry")[0];
+  expect(view.text()).toContain("Sin conexión");
+  expect(retryBtn()).toBeDefined();
+  expect(retryBtn().disabled).toBe(false);
+
+  // Clicking Reintentar routes through activityBoard.poll(), keeps the button disabled until
+  // activity settles (even after fast PR rows finish), and deduplicates concurrent clicks.
+  retryBtn().onclick();
+  await Bun.sleep(5);
+  expect(activityCalls).toBe(1);
+  expect(retryBtn().disabled).toBe(true);
+  retryBtn().onclick();
+  expect(activityCalls).toBe(1);
+
+  // If the activity retry fails again, the button re-enables.
+  releaseActivity!();
+  await Bun.sleep(5);
+  expect(retryBtn()).toBeDefined();
+  expect(retryBtn().disabled).toBe(false);
+
+  // When the activity retry succeeds, the alert clears.
+  activityShouldFail = false;
+  retryBtn().onclick();
+  await Bun.sleep(5);
+  expect(activityCalls).toBe(2);
+  expect(retryBtn().disabled).toBe(true);
+  releaseActivity!();
+  await Bun.sleep(5);
+  expect(retryBtn()).toBeUndefined();
+  expect(view.text()).not.toContain("Sin conexión");
+});
+
+test("refresh() reloads #tareas on manual refresh and visibilitychange even on 304 responses", async () => {
+  const source = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const refreshStart = source.indexOf("let refreshing = false;");
+  const refreshEnd = source.indexOf("// Vista por tarea (#tareas).");
+  expect(refreshStart).toBeGreaterThan(0);
+  expect(refreshEnd).toBeGreaterThan(refreshStart);
+
+  const attrs = new Map<string, string>();
+  const refreshBtn = {
+    setAttribute(name: string, value: string) {
+      attrs.set(name, value);
+    },
+    removeAttribute(name: string) {
+      attrs.delete(name);
+    },
+    getAttribute(name: string) {
+      return attrs.get(name) ?? null;
+    },
+  };
+  const noticeEl = { dataset: {} as Record<string, string> };
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let nextTimerId = 1;
+  let reloadCount = 0;
+  let releaseReload: (() => void) | null = null;
+  let holdReload = false;
+  const dataStatus = 304;
+  let dataFetches = 0;
+
+  const scope: Record<string, unknown> = {
+    document: {
+      hidden: false,
+      activeElement: null,
+      querySelector: () => null,
+    },
+    location: { hash: "#tareas" },
+    data: { csrf: "tok" },
+    dataEtag: '"v1"',
+    lastPayload: "",
+    lastListUrl: null,
+    lastListData: null,
+    lastListPayload: null,
+    listSeq: 0,
+    loose: false,
+    mutationRevision: 0,
+    NOT_MODIFIED: Symbol("not_modified"),
+    $: (id: string) => (id === "refresh" ? refreshBtn : noticeEl),
+    tasksView: () => true,
+    overview: () => false,
+    diagnostics: () => false,
+    canUseSnapshotList: () => false,
+    buildListUrl: () => "",
+    showStatus() {},
+    clearNotice() {},
+    notice() {},
+    display() {},
+    updateCsrf() {},
+    captureFocusTarget: () => null,
+    restoreFocusIfUnfocused() {},
+    renderProjectBoard() {},
+    visibleRepos: () => [],
+    loopPanel: {
+      polling: () => false,
+      load: async () => false,
+      display() {},
+      sync: async () => {},
+    },
+    tasksPanel: {
+      reload: async () => {
+        reloadCount++;
+        if (holdReload) {
+          await new Promise<void>((resolve) => {
+            releaseReload = resolve;
+          });
+        }
+      },
+    },
+    fetchDashboard: async (path: string) => {
+      if (path === "/dashboard/data") {
+        dataFetches++;
+        return new Response(null, { status: dataStatus });
+      }
+      return null;
+    },
+    fetchListPage: async () => undefined,
+    setTimeout: (fn: () => void, ms: number) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id: number) => {
+      timers.delete(id);
+    },
+  };
+
+  const refresh = new Function(
+    ...Object.keys(scope),
+    source.slice(refreshStart, refreshEnd) + "\nreturn refresh;",
+  )(...Object.values(scope)) as (opts?: { manual?: boolean; auto?: boolean }) => Promise<void>;
+
+  // Manual refresh with 304 /dashboard/data must reload tasksPanel and hold aria-busy until settled.
+  holdReload = true;
+  const manualPromise = refresh({ manual: true });
+  await Bun.sleep(5);
+  expect(dataFetches).toBe(1);
+  expect(reloadCount).toBe(1);
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+  expect(timers.size).toBe(0);
+  expect(releaseReload).not.toBeNull();
+
+  // An auto-refresh firing while the held manual #tareas reload is still pending must be
+  // blocked by the refresh lock and must not clear aria-busy early.
+  await refresh({ auto: true });
+  for (const [id, timer] of [...timers.entries()]) {
+    timers.delete(id);
+    timer.fn();
+  }
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+  expect(dataFetches).toBe(1);
+  expect(reloadCount).toBe(1);
+  expect(timers.size).toBe(0);
+
+  releaseReload!();
+  releaseReload = null;
+  await manualPromise;
+  expect(timers.size).toBe(1);
+  for (const [id, timer] of [...timers.entries()]) {
+    expect(timer.ms).toBe(500);
+    timers.delete(id);
+    timer.fn();
+  }
+  expect(refreshBtn.getAttribute("aria-busy")).toBeNull();
+
+  // Tab refocus (visibilitychange calls refresh() with default args) must also reload tasksPanel on 304.
+  holdReload = false;
+  await refresh();
+  expect(dataFetches).toBe(2);
+  expect(reloadCount).toBe(2);
+  expect(timers.size).toBe(1);
+
+  // Starting a second held #tareas refresh before the first cleanup timer fires must cancel
+  // the earlier timer so aria-busy stays set until the second reload settles.
+  const staleTimers = [...timers.entries()];
+  holdReload = true;
+  const secondPromise = refresh({ manual: true });
+  await Bun.sleep(5);
+  expect(dataFetches).toBe(3);
+  expect(reloadCount).toBe(3);
+  expect(releaseReload).not.toBeNull();
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+  for (const [id, timer] of staleTimers) {
+    if (timers.delete(id)) timer.fn();
+  }
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+
+  releaseReload!();
+  releaseReload = null;
+  await secondPromise;
+  expect(refreshBtn.getAttribute("aria-busy")).toBe("true");
+  expect(timers.size).toBe(1);
+  for (const [id, timer] of [...timers.entries()]) {
+    timers.delete(id);
+    timer.fn();
+  }
+  expect(refreshBtn.getAttribute("aria-busy")).toBeNull();
+
+  // 60s background auto-refresh must NOT trigger tasksPanel.reload().
+  holdReload = false;
+  await refresh({ auto: true });
+  expect(dataFetches).toBe(4);
+  expect(reloadCount).toBe(3);
 });
 
 test("Dashboard.snapshot calls queryBatches once, omits currentBatches, and deduplicates turnBatches across projectMap and batchResults", async () => {

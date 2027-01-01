@@ -1227,6 +1227,7 @@ const activityBoard = {
   rows: new Map(),
   expanded: null,
   refresh: null,
+  poll: null,
   last: null,
   offline: false,
   at: 0,
@@ -6641,6 +6642,8 @@ let lastPayload = JSON.stringify(data);
 let lastListPayload = null;
 let refreshing = false;
 let pendingRefresh = false;
+let refreshBusyTimer = null;
+let refreshSeq = 0;
 // A refresh can move a running batch to the results list, or insert rows
 // above the one being read. Preserve a visible row that survived the update.
 function captureMapPosition() {
@@ -6680,6 +6683,11 @@ async function refresh({ manual = false, auto = false } = {}) {
     return;
   }
   if (refreshing) return;
+  const seq = ++refreshSeq;
+  if (refreshBusyTimer !== null) {
+    clearTimeout(refreshBusyTimer);
+    refreshBusyTimer = null;
+  }
   const revision = mutationRevision;
   const csrf = data.csrf;
   refreshing = true;
@@ -6689,6 +6697,8 @@ async function refresh({ manual = false, auto = false } = {}) {
         if (changed !== false) loopPanel.display();
       })
     : null;
+  const shouldReloadTasks = tasksView() && !auto;
+  const tasksRead = shouldReloadTasks ? tasksPanel.reload() : null;
   $("refresh").setAttribute("aria-busy", "true");
   try {
     const releases = location.hash === "#releases";
@@ -6795,9 +6805,14 @@ async function refresh({ manual = false, auto = false } = {}) {
     );
     $("notice").dataset.sync = "error";
   } finally {
+    await Promise.allSettled([loopRead, tasksRead]);
     refreshing = false;
-    await loopRead;
-    setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
+    if (seq === refreshSeq) {
+      refreshBusyTimer = setTimeout(() => {
+        refreshBusyTimer = null;
+        if (seq === refreshSeq) $("refresh").removeAttribute("aria-busy");
+      }, 500);
+    }
   }
 }
 // Vista por tarea (#tareas). It reads the same private endpoints as the other
@@ -7208,6 +7223,7 @@ function taskAlert(feed, now) {
       detail: feed.at
         ? "Lo que ves es de las " + timeOfDay(feed.at) + ". Se vuelve a consultar solo."
         : "Se vuelve a consultar solo.",
+      retry: true,
     };
   if (stopped("*"))
     return {
@@ -7285,12 +7301,19 @@ function taskAlert(feed, now) {
     };
 }
 
-function renderTaskAlert(alert) {
+function renderTaskAlert(alert, { onRetry, busy = false } = {}) {
   const box = div(
     "task-alert " + alert.color,
     el("strong", "task-alert-time", alert.time),
     div("task-alert-copy", el("h2", "", alert.title), el("p", "", alert.detail)),
   );
+  if (alert.retry && onRetry) {
+    const retry = button("btn", "", onRetry, "Reintentar");
+    retry.type = "button";
+    retry.disabled = busy;
+    retry.dataset.focusKey = "task:retry";
+    box.append(retry);
+  }
   if (alert.postpone) {
     const form = workerForm("", "/dashboard/rollout");
     const send = Object.assign(el("button", "btn", "Posponer 1 h"), {
@@ -7449,6 +7472,8 @@ function createTasksPanel() {
   let timer = null;
   let loading = false;
   let inFlightRepo = null;
+  let inFlightLoad = null;
+  let activityRetrying = 0;
   let loadSeq = 0;
   let rowsAt = 0;
   let activityAt = 0;
@@ -7543,28 +7568,34 @@ function createTasksPanel() {
       pageCache.clear();
       cachedRepo = repo;
     }
-    if (loading && inFlightRepo === repo) return;
+    if (loading && inFlightRepo === repo) return inFlightLoad;
     const seq = ++loadSeq;
     loading = true;
     inFlightRepo = repo;
-    try {
-      const result = await readRows(repo, seq);
-      if (!result || seq !== loadSeq) return;
-      rowsFailed = false;
-      rowsAt = Date.now();
-      feed.rows = result.rows;
-      syncFeedStatus();
-    } catch {
-      if (seq !== loadSeq) return;
-      rowsFailed = true;
-      syncFeedStatus();
-    } finally {
-      if (seq === loadSeq) {
-        loading = false;
-        inFlightRepo = null;
+    if (tasksView() && feed.failed) render();
+    const run = (async () => {
+      try {
+        const result = await readRows(repo, seq);
+        if (!result || seq !== loadSeq) return;
+        rowsFailed = false;
+        rowsAt = Date.now();
+        feed.rows = result.rows;
+        syncFeedStatus();
+      } catch {
+        if (seq !== loadSeq) return;
+        rowsFailed = true;
+        syncFeedStatus();
+      } finally {
+        if (seq === loadSeq) {
+          loading = false;
+          inFlightRepo = null;
+          inFlightLoad = null;
+        }
       }
-    }
-    if (tasksView()) render();
+      if (tasksView()) render();
+    })();
+    inFlightLoad = run;
+    return run;
   }
   function schedule() {
     if (timer !== null) return;
@@ -7575,17 +7606,42 @@ function createTasksPanel() {
       schedule();
     }, 10000);
   }
+  async function reload() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const retryActivity =
+      !document.hidden && activityFailed && typeof activityBoard?.poll === "function";
+    if (retryActivity) {
+      activityRetrying++;
+      if (tasksView() && feed.failed) render();
+    }
+    try {
+      const reads = [load()];
+      if (retryActivity) reads.push(Promise.resolve(activityBoard.poll()));
+      await Promise.all(reads);
+    } finally {
+      if (retryActivity) {
+        activityRetrying = Math.max(0, activityRetrying - 1);
+        if (tasksView()) render();
+      }
+    }
+    if (tasksView()) schedule();
+  }
   function render() {
     const now = Date.now();
     const repo = $("repo").value;
     const box = $("tasks-view");
     const alert = taskAlert(feed, now);
+    const retryBusy = Boolean(alert?.retry && (loading || activityRetrying > 0));
     const tasks = feed.rows
       ? collectTasks(feed.rows, feed.activity, now).filter((t) => !repo || t.repo === repo)
       : null;
     // Redraw only when something visible changed, so reading and focus stay put.
     const view = JSON.stringify([
       alert,
+      retryBusy,
       repo,
       [...expanded],
       data.csrf,
@@ -7601,7 +7657,9 @@ function createTasksPanel() {
     signature = view;
     const focused = document.activeElement;
     const target = captureFocusTarget(focused);
-    const content = alert ? [renderTaskAlert(alert)] : [];
+    const content = alert
+      ? [renderTaskAlert(alert, { onRetry: () => void reload(), busy: retryBusy })]
+      : [];
     if (!tasks) {
       if (!alert)
         content.push(div("detail-loading flex", span("spinner"), span("", "Cargando tareas…")));
@@ -7678,6 +7736,7 @@ function createTasksPanel() {
         loadSeq++;
         loading = false;
         inFlightRepo = null;
+        inFlightLoad = null;
       } else if (cachedRepo === null) {
         cachedRepo = repo;
       }
@@ -7687,6 +7746,7 @@ function createTasksPanel() {
       if (!feed.rows || repoChanged || !rowsAt || Date.now() - rowsAt > 5000) void load();
       schedule();
     },
+    reload,
   };
 }
 
