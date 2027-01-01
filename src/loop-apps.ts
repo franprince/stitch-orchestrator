@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import { ownRepo, StitchLoops, WrongProject } from "./loop-api";
-import { managedProject } from "./managed-ci";
+import { managedProject, type WorkflowBlobCache } from "./managed-ci";
 import { projectName } from "./onboard";
 import {
   addProjects,
@@ -42,6 +42,7 @@ export class LoopApps {
   private managed = false;
   private readonly role;
   private revision = 0;
+  private readonly workflowBlobs: WorkflowBlobCache = new Map();
   onChange?: () => void;
   private reload() {
     const records = registrations(this.db)!;
@@ -55,11 +56,26 @@ export class LoopApps {
 
   private async resolve(app: Workspace, restoring = false): Promise<ProjectImport | undefined> {
     const { repo, workspace, branch } = app;
-    if (
-      (await this.api.workspaceBranch(repo, workspace, restoring ? "catalog" : "project")) !==
-      branch
-    )
-      return;
+    const branchPromise = this.api.workspaceBranch(
+      repo,
+      workspace,
+      restoring ? "catalog" : "project",
+    );
+    const workflowPromise =
+      branch === "develop" && this.github
+        ? (() => {
+            try {
+              return managedProject(this.github(repo), repo, this.workflowBlobs);
+            } catch (error) {
+              return Promise.reject(error);
+            }
+          })()
+        : undefined;
+    const [branchResult, workflowResult] = workflowPromise
+      ? await Promise.allSettled([branchPromise, workflowPromise])
+      : [(await Promise.allSettled([branchPromise]))[0], undefined];
+    if (branchResult.status === "rejected") throw branchResult.reason;
+    if (branchResult.value !== branch) return;
     const readonly = {
       repo,
       workspace,
@@ -67,18 +83,24 @@ export class LoopApps {
       status: "readonly",
     } as const;
     if (branch !== "develop") return readonly;
-    try {
-      const workflow = this.github && (await managedProject(this.github(repo), repo));
+    if (!workflowResult) {
       return {
         repo,
         workspace,
-        workflow_sha: workflow?.sha,
-        direct: !!workflow?.direct,
+        workflow_sha: undefined,
+        direct: false,
         status: "ready",
       } as const;
-    } catch {
-      return readonly;
     }
+    if (workflowResult.status === "rejected") return readonly;
+    const workflow = workflowResult.value;
+    return {
+      repo,
+      workspace,
+      workflow_sha: workflow?.sha,
+      direct: !!workflow?.direct,
+      status: "ready",
+    } as const;
   }
 
   async migrate() {

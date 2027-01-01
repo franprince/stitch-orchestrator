@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { Dashboard } from "./dashboard";
 import type { API } from "./github";
 import { ownRepo, WrongProject } from "./loop-api";
 import { LoopApps } from "./loop-apps";
 import { pendingChecks } from "./loop-checks";
-import { loopFallback } from "./managed-ci";
+import { loopFallback, managedProject, type WorkflowBlobCache } from "./managed-ci";
 import { GitHubLogin } from "./oauth";
 import { managedProjects, requests, runnerRouting } from "./pc-queue";
 import { ProjectBatch } from "./project-batch";
@@ -41,11 +42,18 @@ function catalog() {
     throw Error(path);
   }) as typeof fetch;
   const files = new Map(repos.map((repo) => [repo, template]));
+  const commitFor = (repo: string) => {
+    const content = files.get(repo) ?? "";
+    return content === template
+      ? base
+      : createHash("sha256").update(content).digest("hex").slice(0, 40);
+  };
   const denied = new Set<string>();
   const github =
     (repo: string): API =>
     async (path) => {
       if (denied.has(repo)) throw new Error("GitHub unavailable");
+      const commit = commitFor(repo);
       if (path === "")
         return {
           full_name: fullName(repo),
@@ -54,10 +62,10 @@ function catalog() {
           archived: false,
           disabled: false,
         };
-      if (path === "branches/develop") return { name: "develop", commit: { sha: base } };
+      if (path === "branches/develop") return { name: "develop", commit: { sha: commit } };
       if (path === "actions/workflows?per_page=100")
         return { total_count: 1, workflows: [{ path: workflow, state: "active" }] };
-      if (path === "contents/" + workflow + "?ref=" + base)
+      if (path === "contents/" + workflow + "?ref=" + commit)
         return {
           type: "file",
           sha: "b".repeat(40),
@@ -657,4 +665,401 @@ test("splitting requires explicit removal of old imports and rejects mixed permi
   bindRole(q.db, "projects", [original]);
   expect(() => workerRole("project")).toThrow();
   expect(workerRole()).toBe("combined");
+});
+
+test("project resolution overlaps Stitch workspaceBranch and independent GitHub metadata reads in wave 1", async () => {
+  const q = new Queue();
+  const worker = new Worker(q);
+  const workspaces = [
+    {
+      name: "workspaces/ws-" + original,
+      repositories: [{ url: fullName(original), config: { baseBranch: "develop" } }],
+    },
+  ];
+  const wave1 = new Set<string>();
+  const gates: Array<() => void> = [];
+  const waitWave1 = (label: string) =>
+    new Promise<void>((resolve) => {
+      wave1.add(label);
+      gates.push(resolve);
+      if (wave1.size === 4) {
+        while (gates.length) gates.shift()?.();
+      }
+    });
+
+  const request = (async (url: string) => {
+    const path = new URL(url).pathname.slice("/v2alpha/".length);
+    if (path === "workspaces") return Response.json({ workspaces });
+    if (path === "workspaces/ws-" + original) {
+      await waitWave1("stitch:workspaceBranch");
+      return Response.json(workspaces[0]);
+    }
+    throw Error(path);
+  }) as typeof fetch;
+
+  const github =
+    (repo: string): API =>
+    async (path) => {
+      if (path === "") {
+        await waitWave1("github:repo");
+        return {
+          full_name: fullName(repo),
+          private: true,
+          fork: false,
+          archived: false,
+          disabled: false,
+        };
+      }
+      if (path === "actions/workflows?per_page=100") {
+        await waitWave1("github:workflows");
+        return { total_count: 1, workflows: [{ path: workflow, state: "active" }] };
+      }
+      if (path === "branches/develop") {
+        await waitWave1("github:develop");
+        return { name: "develop", commit: { sha: base } };
+      }
+      if (path === "contents/" + workflow + "?ref=" + base) {
+        return {
+          type: "file",
+          sha: "b".repeat(40),
+          encoding: "base64",
+          content: Buffer.from(template).toString("base64"),
+        };
+      }
+      throw Error(path);
+    };
+
+  const apps = new LoopApps(
+    q.db,
+    [original],
+    (repo) => "ws-" + repo,
+    (repo) => worker.controls.stopped(repo),
+    "test",
+    request,
+    github,
+  );
+  await apps.migrate();
+  expect(wave1).toEqual(
+    new Set(["stitch:workspaceBranch", "github:repo", "github:workflows", "github:develop"]),
+  );
+  expect(projectMap(q.db)?.get(original)?.workflow_sha).toBe("b".repeat(40));
+});
+
+test("commit-SHA workflow blob cache hits on unchanged commits, misses on new commits, and retries after transient errors", async () => {
+  const q = new Queue();
+  const worker = new Worker(q);
+  const workspaces = [
+    {
+      name: "workspaces/ws-" + original,
+      repositories: [{ url: fullName(original), config: { baseBranch: "develop" } }],
+    },
+  ];
+  let currentSha = base;
+  let currentContent = template;
+  let failBlobOnce = false;
+  let blobFetches = 0;
+
+  const request = (async (url: string) => {
+    const path = new URL(url).pathname.slice("/v2alpha/".length);
+    if (path === "workspaces") return Response.json({ workspaces });
+    if (path === "workspaces/ws-" + original) return Response.json(workspaces[0]);
+    throw Error(path);
+  }) as typeof fetch;
+
+  const github =
+    (repo: string): API =>
+    async (path) => {
+      if (path === "")
+        return {
+          full_name: fullName(repo),
+          private: true,
+          fork: false,
+          archived: false,
+          disabled: false,
+        };
+      if (path === "actions/workflows?per_page=100")
+        return { total_count: 1, workflows: [{ path: workflow, state: "active" }] };
+      if (path === "branches/develop") return { name: "develop", commit: { sha: currentSha } };
+      if (path === "contents/" + workflow + "?ref=" + currentSha) {
+        blobFetches++;
+        if (failBlobOnce) {
+          failBlobOnce = false;
+          throw new Error("transient GitHub 502");
+        }
+        return {
+          type: "file",
+          sha: currentSha === base ? "b".repeat(40) : "c".repeat(40),
+          encoding: "base64",
+          content: Buffer.from(currentContent).toString("base64"),
+        };
+      }
+      throw Error(path);
+    };
+
+  const apps = new LoopApps(
+    q.db,
+    [original],
+    (repo) => "ws-" + repo,
+    (repo) => worker.controls.stopped(repo),
+    "test",
+    request,
+    github,
+  );
+
+  // First migrate: cold fetch
+  await apps.migrate();
+  expect(blobFetches).toBe(1);
+  expect(projectMap(q.db)?.get(original)?.workflow_sha).toBe("b".repeat(40));
+
+  // Second migrate on same commit SHA: cache hit, no blob fetch
+  await apps.migrate();
+  expect(blobFetches).toBe(1);
+  expect(projectMap(q.db)?.get(original)?.workflow_sha).toBe("b".repeat(40));
+
+  // Advance commit SHA with a transient blob failure: not cached, falls back to readonly
+  currentSha = "1".repeat(40);
+  failBlobOnce = true;
+  await apps.migrate();
+  expect(blobFetches).toBe(2);
+  expect(apps.writable(original)).toBeFalse();
+
+  // Next migrate on the same commit SHA retries and succeeds
+  await apps.migrate();
+  expect(blobFetches).toBe(3);
+  expect(apps.writable(original)).toBeTrue();
+  expect(projectMap(q.db)?.get(original)?.workflow_sha).toBe("c".repeat(40));
+
+  // Subsequent migrate on that commit SHA hits cache
+  await apps.migrate();
+  expect(blobFetches).toBe(3);
+
+  // Advance to a commit with unreviewed workflow content: cache miss, returns no workflow_sha
+  currentSha = "2".repeat(40);
+  currentContent = template + "# altered\n";
+  await apps.migrate();
+  expect(blobFetches).toBe(4);
+  expect(projectMap(q.db)?.get(original)?.workflow_sha).toBeNull();
+
+  // Repeated migrate on the same unreviewed commit SHA hits cache (caches undefined)
+  await apps.migrate();
+  expect(blobFetches).toBe(4);
+});
+
+test("managedProject short-circuits public or missing-workflow repos and enforces bounded 256-entry cache", async () => {
+  const publicApi: API = async (path) => {
+    if (path === "")
+      return {
+        full_name: fullName(original),
+        private: false,
+        fork: false,
+        archived: false,
+        disabled: false,
+      };
+    throw new Error("should be ignored for public repo: " + path);
+  };
+  expect(await managedProject(publicApi, original)).toBeUndefined();
+
+  const missingWorkflowApi: API = async (path) => {
+    if (path === "")
+      return {
+        full_name: fullName(original),
+        private: true,
+        fork: false,
+        archived: false,
+        disabled: false,
+      };
+    if (path === "actions/workflows?per_page=100") return { total_count: 0, workflows: [] };
+    throw new Error("should be ignored when workflow missing: " + path);
+  };
+  expect(await managedProject(missingWorkflowApi, original)).toBeUndefined();
+
+  // Verify bounded 256-entry eviction
+  const cache: WorkflowBlobCache = new Map();
+  let sha = "";
+  let blobReads = 0;
+  const api: API = async (path) => {
+    if (path === "")
+      return {
+        full_name: fullName(original),
+        private: true,
+        fork: false,
+        archived: false,
+        disabled: false,
+      };
+    if (path === "actions/workflows?per_page=100")
+      return { total_count: 1, workflows: [{ path: workflow, state: "active" }] };
+    if (path === "branches/develop") return { name: "develop", commit: { sha } };
+    if (path === "contents/" + workflow + "?ref=" + sha) {
+      blobReads++;
+      return {
+        type: "file",
+        sha: "b".repeat(40),
+        encoding: "base64",
+        content: Buffer.from(template).toString("base64"),
+      };
+    }
+    throw Error(path);
+  };
+
+  for (let i = 0; i < 257; i++) {
+    sha = i.toString(16).padStart(40, "0");
+    await managedProject(api, original, cache);
+  }
+  expect(cache.size).toBe(256);
+  expect(blobReads).toBe(257);
+
+  // Entry 0 was evicted, so re-reading it misses cache
+  sha = (0).toString(16).padStart(40, "0");
+  await managedProject(api, original, cache);
+  expect(blobReads).toBe(258);
+  expect(cache.size).toBe(256);
+});
+
+test("workspaceBranch errors or mismatches absorb parallel managedProject rejections cleanly", async () => {
+  const q = new Queue();
+  const worker = new Worker(q);
+  const workspaces = [
+    {
+      name: "workspaces/ws-" + original,
+      repositories: [{ url: fullName(original), config: { baseBranch: "develop" } }],
+    },
+    {
+      name: "workspaces/ws-" + extra,
+      repositories: [{ url: fullName(extra), config: { baseBranch: "develop" } }],
+    },
+  ];
+  let extraBranchResponse: "mismatch" | "wrong-project" = "mismatch";
+  let githubCalls = 0;
+
+  const request = (async (url: string) => {
+    const path = new URL(url).pathname.slice("/v2alpha/".length);
+    if (path === "workspaces") return Response.json({ workspaces });
+    if (path === "workspaces/ws-" + original) return Response.json(workspaces[0]);
+    if (path === "workspaces/ws-" + extra) {
+      if (extraBranchResponse === "mismatch") {
+        return Response.json({
+          name: "workspaces/ws-" + extra,
+          repositories: [{ url: fullName(extra), config: { baseBranch: "main" } }],
+        });
+      }
+      return Response.json({
+        name: "workspaces/ws-" + extra,
+        repositories: [{ url: fullName(original), config: { baseBranch: "develop" } }],
+      });
+    }
+    throw Error(path);
+  }) as typeof fetch;
+
+  const github =
+    (repo: string): API =>
+    async (path) => {
+      if (repo === extra) {
+        githubCalls++;
+        throw new Error("GitHub 500 during parallel resolve");
+      }
+      if (path === "")
+        return {
+          full_name: fullName(repo),
+          private: true,
+          fork: false,
+          archived: false,
+          disabled: false,
+        };
+      if (path === "actions/workflows?per_page=100")
+        return { total_count: 1, workflows: [{ path: workflow, state: "active" }] };
+      if (path === "branches/develop") return { name: "develop", commit: { sha: base } };
+      if (path === "contents/" + workflow + "?ref=" + base)
+        return {
+          type: "file",
+          sha: "b".repeat(40),
+          encoding: "base64",
+          content: Buffer.from(template).toString("base64"),
+        };
+      throw Error(path);
+    };
+
+  const apps = new LoopApps(
+    q.db,
+    [original],
+    (repo) => "ws-" + repo,
+    (repo) => worker.controls.stopped(repo),
+    "test",
+    request,
+    github,
+  );
+  await apps.migrate();
+  const key = (await apps.list()).find((a) => a.repo === extra)!.key!;
+
+  // Case 1: workspaceBranch returns mismatched branch while managedProject rejects
+  extraBranchResponse = "mismatch";
+  githubCalls = 0;
+  expect(await apps.importSelected([key], allow)).toBe("stale");
+  expect(githubCalls).toBeGreaterThan(0);
+  expect([...apps.projects.keys()]).toEqual([original]);
+
+  // Case 2: workspaceBranch rejects with WrongProject while managedProject rejects
+  extraBranchResponse = "wrong-project";
+  githubCalls = 0;
+  expect(await apps.importSelected([key], allow)).toBe("stale");
+  expect(githubCalls).toBeGreaterThan(0);
+  expect([...apps.projects.keys()]).toEqual([original]);
+});
+
+test("incomplete workflow blob responses are not cached and recover on a subsequent valid response for the same SHA", async () => {
+  const validSha = "b".repeat(40);
+  const validContent = Buffer.from(template).toString("base64");
+  const incompleteResponses: unknown[] = [
+    null,
+    {},
+    { type: "file", sha: validSha, encoding: "base64" },
+    { type: "file", sha: validSha, encoding: "base64", content: "" },
+    { type: "file", sha: validSha, content: validContent },
+    { type: "file", sha: validSha, encoding: "none", content: validContent },
+    { type: "file", encoding: "base64", content: validContent },
+    { type: "dir", sha: validSha, encoding: "base64", content: validContent },
+  ];
+
+  for (const [index, incomplete] of incompleteResponses.entries()) {
+    const cache: WorkflowBlobCache = new Map();
+    const commitSha = (index + 1).toString(16).padStart(40, "0");
+    let blobReads = 0;
+    const api: API = async (path) => {
+      if (path === "")
+        return {
+          full_name: fullName(original),
+          private: true,
+          fork: false,
+          archived: false,
+          disabled: false,
+        };
+      if (path === "actions/workflows?per_page=100")
+        return { total_count: 1, workflows: [{ path: workflow, state: "active" }] };
+      if (path === "branches/develop") return { name: "develop", commit: { sha: commitSha } };
+      if (path === "contents/" + workflow + "?ref=" + commitSha) {
+        blobReads++;
+        if (blobReads === 1) return incomplete;
+        return {
+          type: "file",
+          sha: validSha,
+          encoding: "base64",
+          content: validContent,
+        };
+      }
+      throw Error(path);
+    };
+
+    // First call gets an incomplete blob response: returns undefined and must not cache it
+    expect(await managedProject(api, original, cache)).toBeUndefined();
+    expect(blobReads).toBe(1);
+    expect(cache.size).toBe(0);
+
+    // Second call for the same SHA retries and recovers when a valid blob is returned
+    expect(await managedProject(api, original, cache)).toEqual({ sha: validSha, direct: true });
+    expect(blobReads).toBe(2);
+    expect(cache.size).toBe(1);
+
+    // Third call for the same SHA hits the cache populated by the validated response
+    expect(await managedProject(api, original, cache)).toEqual({ sha: validSha, direct: true });
+    expect(blobReads).toBe(2);
+  }
 });
