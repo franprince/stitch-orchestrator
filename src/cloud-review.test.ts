@@ -1646,6 +1646,88 @@ test("rechecks Codex feedback before posting a mention when Codex starts or comp
   }
 });
 
+test("batch initialization rechecks Codex state before posting so started, clean, and finding transitions never send duplicate mentions", async () => {
+  for (const transition of ["started", "completed-clean", "completed-findings"] as const) {
+    const s = sandbox([code]);
+    const baseApi = s.api;
+    let reviewReads = 0;
+    let commentReads = 0;
+    s.worker.client =
+      () =>
+      async (p, m = "GET", body) => {
+        if (m === "GET" && p === `issues/${code.pr}/comments?per_page=100`) {
+          commentReads++;
+          if (commentReads === 1) return [];
+        }
+        if (m === "GET" && p === `pulls/${code.pr}/reviews?per_page=100`) {
+          reviewReads++;
+          if (reviewReads === 1) {
+            if (transition === "started") {
+              s.issues.push(
+                summary(code, {
+                  status: "running",
+                  has_any_findings: null,
+                  has_unresolved_findings: null,
+                }),
+              );
+            } else if (transition === "completed-clean") {
+              s.issues.push(summary(code));
+            } else {
+              s.submit("COMMENTED", code);
+            }
+            return [];
+          }
+        }
+        return baseApi(p, m, body);
+      };
+
+    await s.start();
+    expect(reviewReads).toBe(transition === "completed-clean" ? 3 : 2);
+    expect(s.posts).toEqual([]);
+    const launched = s.current();
+    const launchedJob = launched.cloud?.jobs[0];
+    expect(launchedJob?.commentId).toBeUndefined();
+
+    if (transition === "started") {
+      expect(launched.state).toBe("awaiting");
+      expect(launchedJob?.feedback.verdict).toBe("pending");
+      expect(launched.primaryReviews).toEqual([]);
+      expect(s.calls).toEqual([]);
+
+      // Subsequent poll while still running must not post a duplicate mention.
+      await s.poll();
+      expect(s.posts).toEqual([]);
+      expect(s.current().cloud?.jobs[0].commentId).toBeUndefined();
+      expect(s.calls).toEqual([]);
+
+      // Completing Codex later advances straight to integration without posting any mention.
+      s.issues[0] = summary(code);
+      await s.poll();
+      expect(s.posts).toEqual([]);
+      expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+      expect(s.current().primaryReviews?.[0]).toMatchObject({
+        pr: code.pr,
+        reviewer: "codex",
+        verdict: "ok",
+      });
+    } else if (transition === "completed-clean") {
+      expect(launchedJob?.feedback.verdict).toBe("ok");
+      expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+      expect(launched.cloud?.phase).toBe("integration");
+      expect(launched.primaryReviews?.[0]).toMatchObject({
+        pr: code.pr,
+        reviewer: "codex",
+        verdict: "ok",
+      });
+    } else {
+      expect(launchedJob?.feedback.verdict).toBe("block");
+      expect(launchedJob?.primary?.verdict).toBe("block");
+      expect(s.calls.map((c) => c.mode)).toEqual(["opus-validation"]);
+      expect(s.calls[0].codex_comments).toEqual([33]);
+    }
+  }
+});
+
 test("chunked cloud reads halt remaining chunks on pause and propagate first error in batch order", async () => {
   const batchItems = Array.from({ length: 7 }, (_, idx) => {
     const pr = idx + 1;
