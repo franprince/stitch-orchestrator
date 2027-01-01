@@ -2142,3 +2142,55 @@ print(json.dumps(results))
   expect(runAuditJs(44, 43.5).small).toHaveLength(1);
   expect(runAuditJs(44, 44).small).toHaveLength(0);
 });
+
+function extractMediaBlocks(css: string, query: string): string[] {
+  const blocks: string[] = [];
+  const token = `@media ${query}`;
+  let index = css.indexOf(token);
+  while (index !== -1) {
+    const open = css.indexOf("{", index + token.length);
+    if (open === -1) break;
+    let depth = 1;
+    let i = open + 1;
+    while (i < css.length && depth > 0) {
+      if (css[i] === "{") depth++;
+      else if (css[i] === "}") depth--;
+      i++;
+    }
+    blocks.push(css.slice(open + 1, i - 1));
+    index = css.indexOf(token, i);
+  }
+  return blocks;
+}
+
+test("project cards use a two-column grid on tablets and scope the horizontal strip to phones", () => {
+  const css = uiText("panel.css");
+  const tabletCss = extractMediaBlocks(css, "(max-width: 900px)").join("\n");
+  const phoneCss = extractMediaBlocks(css, "(max-width: 690px)").join("\n");
+
+  expect(css).toMatch(
+    /\.project-cards\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/,
+  );
+  expect(css).toMatch(/\.project-cards\s*>\s*:only-child\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
+
+  // Tablet (691px-900px): 2-column grid without horizontal flex strip.
+  expect(tabletCss).toMatch(
+    /\.project-cards\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)[^}]*gap:\s*8px/,
+  );
+  expect(tabletCss).not.toMatch(/\.project-cards\s*\{[^}]*display:\s*flex/);
+  expect(tabletCss).not.toMatch(/\.project-cards\s*\{[^}]*overflow-x:\s*auto/);
+  expect(tabletCss).not.toContain("flex: 0 0 47%");
+  expect(tabletCss).toMatch(/#overview\s+\.board-sub\s*\{[^}]*flex-wrap:\s*wrap/);
+
+  // Phone (<= 690px): horizontal snap-scrolling strip with subtle right-edge fade mask.
+  expect(phoneCss).toMatch(
+    /\.project-cards\s*\{[^}]*display:\s*flex[^}]*overflow-x:\s*auto[^}]*scroll-snap-type:\s*x\s+mandatory[^}]*scrollbar-width:\s*thin[^}]*padding-bottom:\s*4px/,
+  );
+  expect(phoneCss).toMatch(
+    /\.project-cards:has\(>\s*:nth-child\(2\)\)\s*\{[^}]*mask-image:\s*linear-gradient\(/,
+  );
+  expect(phoneCss).toMatch(
+    /\.project-cards\s*>\s*\*\s*\{[^}]*flex:\s*0\s+0\s+89%[^}]*scroll-snap-align:\s*start/,
+  );
+  expect(phoneCss).toMatch(/\.project-cards\s*>\s*:only-child\s*\{[^}]*flex-basis:\s*100%/);
+});
