@@ -714,7 +714,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
 });
 
 test("a hold is not a PR rejection and releases are capped per project", async () => {
-  const { panel } = setup();
+  const { panel, send, login } = setup();
   const { db } = panel.worker.q;
   panel.worker.save(
     {
@@ -754,13 +754,14 @@ test("a hold is not a PR rejection and releases are capped per project", async (
       }),
     ]);
   }
-  const data = panel.snapshot("token");
+  await login();
+  const data = await (await send("/data")).json();
   expect(data.rows[0]).toMatchObject({
     batchId: "paused",
     integrated: false,
     rejected: false,
   });
-  expect(panel.listBatches().items[0].message).toBe("No result after 1h");
+  expect(data.currentBatches[0].message).toBe("No result after 1h");
   expect(data.releases).toHaveLength(13);
   expect(data.releases.at(-1)?.repo).toBe("spoty-stats");
 });
@@ -2296,8 +2297,8 @@ test("batch recovery route enforces auth/origin/CSRF, respects pauses, and repor
   expect(paused.headers.get("location")).toBe("/dashboard?recover=paused");
 });
 
-test("snapshot serializes structured batch, release, and onboarding reasons", () => {
-  const { panel } = setup();
+test("snapshot serializes structured batch, release, and onboarding reasons", async () => {
+  const { panel, send, login } = setup();
   panel.worker.save(
     {
       repo,
@@ -2328,8 +2329,9 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
     status: "error",
     errorCode: classifyOnboardingError(Error("GET branches/main HTTP 404")),
   };
-  const data = panel.snapshot("token");
-  expect(panel.listBatches().items[0].reason).toEqual({ code: "result_timeout" });
+  await login();
+  const data = await (await send("/data")).json();
+  expect(data.currentBatches[0].reason).toEqual({ code: "result_timeout" });
   expect(data.releases[0].reason).toEqual({
     code: "timeout",
     params: { state: "checking" },

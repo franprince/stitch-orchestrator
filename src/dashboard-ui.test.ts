@@ -1118,7 +1118,7 @@ test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and
       items: [{ pr: 13, head_sha: "b".repeat(40), paths: ["src/a3.ts"] }],
     },
     "hold",
-    "",
+    "Missing files in batch",
     { code: "missing_files" },
   );
   const panel = new Dashboard(
@@ -1169,6 +1169,8 @@ test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and
     expect(Array.isArray(legacyData.currentBatches)).toBeTrue();
     const legacyBatches = legacyData.currentBatches as Array<{
       id: string;
+      message?: string;
+      reason?: { code: string };
       recoveryEligibility?: { eligible: boolean; timeout?: boolean };
     }>;
     expect(legacyBatches).toHaveLength(6);
@@ -1180,6 +1182,8 @@ test("GET /dashboard/data retains currentBatches for pre-migration stitch-ui and
       "compat-done-7",
       "compat-done-6",
     ]);
+    expect(legacyBatches[0]?.message).toBe("Missing files in batch");
+    expect(legacyBatches[0]?.reason).toEqual({ code: "missing_files" });
     expect(legacyBatches[0]?.recoveryEligibility).toEqual({ eligible: true });
     expect(legacyBatches[3]?.recoveryEligibility).toBeUndefined();
     expect(legacyData.currentBatchesTotal).toBe(11);
