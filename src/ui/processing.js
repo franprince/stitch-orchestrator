@@ -78,7 +78,8 @@ function turnExplanation(turns) {
 function projectTurn({ repo, status, eligible, reason, batchId }) {
   const batch =
     data.turnBatches?.[batchId] ||
-    (data.currentBatches || []).find((b) => b.id === batchId) ||
+    (data.projectMap?.items || []).find((b) => b.id === batchId) ||
+    (data.batchResults?.items || []).find((b) => b.id === batchId) ||
     (data.batches || []).find((b) => b.id === batchId) ||
     byBatch.get(batchId);
   const heading = div("turn-project flex", span(repo, icon(repo)), el("strong", "", repo));

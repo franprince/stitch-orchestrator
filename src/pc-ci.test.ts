@@ -229,9 +229,9 @@ test("only the authenticated dashboard may retry the current reviewed head once"
         body: new URLSearchParams({ batch: s.b.id, head: sha, csrf: token }),
       }),
     );
-  expect(panel.snapshot(csrf).currentBatches[0].retryHead).toBeUndefined();
+  expect(panel.snapshot(csrf).projectMap.items[0].retryHead).toBeUndefined();
   await s.worker.step(s.b);
-  expect(panel.snapshot(csrf).currentBatches[0].retryHead).toBe(head);
+  expect(panel.listBatches(new URLSearchParams({ latest: "1" })).items[0].retryHead).toBe(head);
   expect((await submit(origin, csrf, head, "")).status).toBe(403);
   expect((await submit("https://invalid.test", csrf)).status).toBe(403);
   expect((await submit(origin, "bad")).status).toBe(403);
@@ -245,7 +245,9 @@ test("only the authenticated dashboard may retry the current reviewed head once"
   expect((await submit(origin, csrf)).status).toBe(403);
   expect((await submit(origin, body.csrf)).status).toBe(409);
   expect(s.writes).toHaveLength(1);
-  expect(panel.snapshot(body.csrf).currentBatches[0].retryHead).toBeUndefined();
+  expect(
+    panel.listBatches(new URLSearchParams({ latest: "1" })).items[0].retryHead,
+  ).toBeUndefined();
 });
 test("a definite label refusal preserves a reviewed public batch for a later retry", async () => {
   const s = make(true);
