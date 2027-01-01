@@ -443,6 +443,8 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
   const sendJob: SendFn = async (item, job, fn, shouldSend) => {
     if (isInterrupted()) throw Error("Revisión interrumpida");
     return await limit(async () => {
+      const turnLimit = createLimiter(1);
+      const turnApi: API = (path, method, data) => turnLimit(() => directApi(path, method, data));
       if (isInterrupted()) throw new AbortedBeforeSendError();
       try {
         await ctx.beforeSend(item);
@@ -454,7 +456,7 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
       if (shouldSend) {
         let proceed: boolean;
         try {
-          proceed = await shouldSend(directApi);
+          proceed = await shouldSend(turnApi);
         } catch (error) {
           aborted = true;
           throw error;
@@ -466,7 +468,7 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
       b.cloud.phase = "sending";
       ctx.save();
       try {
-        await fn(directApi);
+        await fn(turnApi);
       } catch (error) {
         if (error instanceof AbortedBeforeSendError) {
           sendingCount--;

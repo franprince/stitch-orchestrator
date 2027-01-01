@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { previewCloud } from "../tools/review-cloud";
+import { inspectConcurrency } from "./batch-limits";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { type API, GitHubError } from "./github";
@@ -1900,6 +1901,86 @@ test("saturated limiter rechecks Codex state inside the send turn after PR reval
       }
     }
   }
+});
+
+test("in-turn Codex revalidation serializes reads per turn so concurrent requests never exceed inspectConcurrency", async () => {
+  const batchItems = Array.from({ length: inspectConcurrency + 2 }, (_, idx) => {
+    const pr = 11 + idx;
+    return {
+      pr,
+      paths: [`src/f${pr}.ts`],
+      head_sha: (idx + 1).toString(16).padStart(2, "0").repeat(20),
+      lines: 2,
+    };
+  });
+  const s = sandbox(batchItems);
+  const baseApi = s.api;
+  const commentReads = new Map<number, number>();
+  const reviewReads = new Map<number, number>();
+  const revalidatingPrs = new Set<number>();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let revalidationInFlight = 0;
+  let maxRevalidationInFlight = 0;
+  let releaseRevalidation!: () => void;
+  const revalidationGate = new Promise<void>((resolve) => {
+    releaseRevalidation = resolve;
+  });
+  let gateReleased = false;
+
+  s.worker.client =
+    () =>
+    async (p, m = "GET", body) => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      let isRevalidationRead = false;
+      try {
+        if (m === "GET") {
+          const commentMatch = /^issues\/(\d+)\/comments\?per_page=100$/.exec(p);
+          const reviewMatch = /^pulls\/(\d+)\/reviews\?per_page=100$/.exec(p);
+          if (commentMatch) {
+            const pr = Number(commentMatch[1]);
+            const count = (commentReads.get(pr) ?? 0) + 1;
+            commentReads.set(pr, count);
+            if (count === 2) {
+              isRevalidationRead = true;
+              revalidatingPrs.add(pr);
+            }
+          } else if (reviewMatch) {
+            const pr = Number(reviewMatch[1]);
+            const count = (reviewReads.get(pr) ?? 0) + 1;
+            reviewReads.set(pr, count);
+            if (count === 2) {
+              isRevalidationRead = true;
+              revalidatingPrs.add(pr);
+            }
+          }
+        }
+        if (isRevalidationRead) {
+          revalidationInFlight++;
+          if (revalidationInFlight > maxRevalidationInFlight) {
+            maxRevalidationInFlight = revalidationInFlight;
+          }
+          if (!gateReleased && revalidatingPrs.size === inspectConcurrency) {
+            gateReleased = true;
+            setTimeout(releaseRevalidation, 0);
+          }
+          await revalidationGate;
+        }
+        return await baseApi(p, m, body);
+      } finally {
+        if (isRevalidationRead) revalidationInFlight--;
+        inFlight--;
+      }
+    };
+
+  await s.start();
+  expect(revalidatingPrs.size).toBe(batchItems.length);
+  expect(maxRevalidationInFlight).toBe(inspectConcurrency);
+  expect(maxInFlight).toBeLessThanOrEqual(inspectConcurrency);
+  expect(s.posts).toHaveLength(batchItems.length);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.current().cloud?.phase).toBe("review");
 });
 
 test("chunked cloud reads halt remaining chunks on pause and propagate first error in batch order", async () => {
