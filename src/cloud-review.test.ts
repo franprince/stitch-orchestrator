@@ -1215,7 +1215,6 @@ test("beforeSend aborts remaining outbound sends immediately on mid-tick pause, 
     let interrupted = false;
     const startedBefore: string[] = [];
     const startedAfter: string[] = [];
-    const commentReads = new Map<number, number>();
     let onSecondPostStarted!: () => void;
     const secondPostStarted = new Promise<void>((resolve) => {
       onSecondPostStarted = resolve;
@@ -1228,16 +1227,10 @@ test("beforeSend aborts remaining outbound sends immediately on mid-tick pause, 
     s.worker.client =
       () =>
       async (p, m = "GET", body) => {
-        if (p === "branches/develop") inputsReads++;
-        if (m === "GET") {
-          const match = /^issues\/(\d+)\/comments\?per_page=100$/.exec(p);
-          if (match) {
-            const pr = Number(match[1]);
-            const count = (commentReads.get(pr) ?? 0) + 1;
-            commentReads.set(pr, count);
-            // Hold PRs 13..15 before their per-PR beforeSend so they evaluate after the interruption.
-            if (pr >= 13 && count === 2) await interruptionApplied;
-          }
+        if (p === "branches/develop") {
+          inputsReads++;
+          // Call 1 is batch-level beforeSend; calls 2-3 are PRs 11-12; hold PRs 13+ before their per-PR beforeSend.
+          if (inputsReads >= 4) await interruptionApplied;
         }
         if (m === "POST") {
           if (interrupted) startedAfter.push(p);
@@ -1496,6 +1489,32 @@ test("queued publish waiting in a saturated limiter does not start after pause, 
   });
   for (const trigger of ["pause", "failure", "base", "head"] as const) {
     const s = sandbox(batchItems);
+    const initialJobs = await Promise.all(
+      batchItems.map(async (item) => ({
+        pr: item.pr,
+        head_sha: item.head_sha,
+        reviewer: "codex" as const,
+        reasons: [],
+        sha256: "a".repeat(64),
+        feedback: await githubFeedback(s.api, item),
+        requestCodex: true,
+      })),
+    );
+    s.worker.save(
+      {
+        id: `lim-${trigger}`.padEnd(32, "0"),
+        repo,
+        base_sha,
+        items: batchItems,
+        attempt: 1,
+        started: Date.now(),
+        state: "awaiting" as const,
+        cloud: { phase: "review" as const, jobs: initialJobs },
+        primaryReviews: [],
+        selector: s.worker.selectors.read(repo).settings,
+      },
+      "awaiting",
+    );
     const baseApi = s.api;
     const heldPaths = new Set([
       "issues/12/comments?per_page=100",
@@ -1504,7 +1523,6 @@ test("queued publish waiting in a saturated limiter does not start after pause, 
       "pulls/13/reviews?per_page=100",
       "issues/14/comments?per_page=100",
     ]);
-    const readCounts = new Map<string, number>();
     let heldCount = 0;
     let onSaturated!: () => void;
     const saturated = new Promise<void>((resolve) => {
@@ -1542,16 +1560,12 @@ test("queued publish waiting in a saturated limiter does not start after pause, 
           return baseApi(p, m, body);
         }
         if (m === "GET" && heldPaths.has(p)) {
-          const count = (readCounts.get(p) ?? 0) + 1;
-          readCounts.set(p, count);
-          // Call 1 is initialization; call 2 is the post-init feedback recheck inside advanceJob.
-          if (count === 2) {
-            heldCount++;
-            if (heldCount === heldPaths.size) onSaturated();
-            await holdGate;
-            if (trigger === "failure" && p === "issues/12/comments?per_page=100") {
-              throw new GitHubError(500, "GET", p);
-            }
+          heldPaths.delete(p);
+          heldCount++;
+          if (heldCount === 5) onSaturated();
+          await holdGate;
+          if (trigger === "failure" && p === "issues/12/comments?per_page=100") {
+            throw new GitHubError(500, "GET", p);
           }
         }
         const res = await baseApi(p, m, body);
@@ -1560,8 +1574,8 @@ test("queued publish waiting in a saturated limiter does not start after pause, 
           (p === "issues/11/comments?per_page=100" || p === "pulls/11/reviews?per_page=100")
         ) {
           pr11FeedbackReads++;
-          // Calls 1-2 are initialization; calls 3-4 are the post-init feedback recheck for PR #11.
-          if (pr11FeedbackReads === 4) onPr11Ready();
+          // Both prefetchJob feedback reads completed; PR #11 now queues in sendJob's limiter.
+          if (pr11FeedbackReads === 2) onPr11Ready();
         }
         if (trigger === "head" && mutated && m === "GET" && p === "pulls/11") {
           return { ...res, head: { ...res.head, sha: "f".repeat(40) } };
@@ -1569,7 +1583,7 @@ test("queued publish waiting in a saturated limiter does not start after pause, 
         return res;
       };
 
-    await s.start();
+    await s.worker.step(s.current());
     await mutationPromise;
     expect(heldCount).toBe(5);
     expect(mutated).toBeTrue();
@@ -1724,6 +1738,166 @@ test("batch initialization rechecks Codex state before posting so started, clean
       expect(launchedJob?.primary?.verdict).toBe("block");
       expect(s.calls.map((c) => c.mode)).toEqual(["opus-validation"]);
       expect(s.calls[0].codex_comments).toEqual([33]);
+    }
+  }
+});
+
+test("saturated limiter rechecks Codex state inside the send turn after PR revalidation so started and completed transitions never post mentions", async () => {
+  const batchItems = Array.from({ length: 5 }, (_, idx) => {
+    const pr = 11 + idx;
+    return {
+      pr,
+      paths: [`src/f${pr}.ts`],
+      head_sha: (idx + 1).toString(16).padStart(2, "0").repeat(20),
+      lines: 2,
+    };
+  });
+  const target = batchItems[0];
+  for (const phase of ["limiter-wait", "before-send"] as const) {
+    for (const transition of ["started", "completed-clean", "completed-findings"] as const) {
+      const s = sandbox(batchItems);
+      // Start from a saved post-init batch (jobs persisted before any mention) so polling
+      // prefetchJob holds all 5 limiter slots across siblings while PR #11 queues for its turn.
+      const initialJobs = await Promise.all(
+        batchItems.map(async (item) => ({
+          pr: item.pr,
+          head_sha: item.head_sha,
+          reviewer: "codex" as const,
+          reasons: [],
+          sha256: "a".repeat(64),
+          feedback: await githubFeedback(s.api, item),
+          requestCodex: true,
+        })),
+      );
+      const batch = {
+        id: `sat-${phase[0]}-${transition}`.padEnd(32, "0"),
+        repo,
+        base_sha,
+        items: batchItems,
+        attempt: 1,
+        started: Date.now(),
+        state: "awaiting" as const,
+        cloud: { phase: "review" as const, jobs: initialJobs },
+        primaryReviews: [],
+        selector: s.worker.selectors.read(repo).settings,
+      };
+      s.worker.save(batch, "awaiting");
+
+      const baseApi = s.api;
+      const heldPaths = new Set([
+        "issues/12/comments?per_page=100",
+        "pulls/12/reviews?per_page=100",
+        "issues/13/comments?per_page=100",
+        "pulls/13/reviews?per_page=100",
+        "issues/14/comments?per_page=100",
+      ]);
+      let heldCount = 0;
+      let onSaturated!: () => void;
+      const saturated = new Promise<void>((resolve) => {
+        onSaturated = resolve;
+      });
+      let releaseHeld!: () => void;
+      const holdGate = new Promise<void>((resolve) => {
+        releaseHeld = resolve;
+      });
+      let targetPrefetchReads = 0;
+      let onTargetQueued!: () => void;
+      const targetQueued = new Promise<void>((resolve) => {
+        onTargetQueued = resolve;
+      });
+      let targetPullReads = 0;
+      let transitioned = false;
+
+      const applyTransition = () => {
+        if (transitioned) return;
+        transitioned = true;
+        if (transition === "started") {
+          s.issues.push(
+            summary(target, {
+              status: "running",
+              has_any_findings: null,
+              has_unresolved_findings: null,
+            }),
+          );
+        } else if (transition === "completed-clean") {
+          s.issues.push(summary(target));
+        } else {
+          s.submit("COMMENTED", target);
+        }
+      };
+
+      const releasePromise = Promise.all([saturated, targetQueued]).then(async () => {
+        // Flush microtasks so PR #11 is queued in the saturated limiter waiting for its send turn.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (phase === "limiter-wait") applyTransition();
+        releaseHeld();
+      });
+
+      s.worker.client =
+        () =>
+        async (p, m = "GET", body) => {
+          if (m === "GET" && heldPaths.has(p)) {
+            heldPaths.delete(p);
+            heldCount++;
+            if (heldCount === 5) onSaturated();
+            await holdGate;
+          }
+          // When testing before-send timing, trigger the Codex transition during PR #11's
+          // per-PR beforeSend revalidation (after acquiring the turn, right before publishing).
+          if (phase === "before-send" && m === "GET" && p === `pulls/${target.pr}`) {
+            targetPullReads++;
+            if (targetPullReads === 2) applyTransition();
+          }
+          const res = await baseApi(p, m, body);
+          if (
+            m === "GET" &&
+            (p === `issues/${target.pr}/comments?per_page=100` ||
+              p === `pulls/${target.pr}/reviews?per_page=100`)
+          ) {
+            targetPrefetchReads++;
+            if (targetPrefetchReads === 2) onTargetQueued();
+          }
+          return res;
+        };
+
+      await s.worker.step(s.current());
+      await releasePromise;
+
+      expect(heldCount).toBe(5);
+      expect(transitioned).toBeTrue();
+      expect(s.posts.filter((p) => p.p === `issues/${target.pr}/comments`)).toEqual([]);
+      expect(s.posts.map((p) => p.p).sort()).toEqual([
+        "issues/12/comments",
+        "issues/13/comments",
+        "issues/14/comments",
+        "issues/15/comments",
+      ]);
+
+      const after = s.current();
+      const targetJob = after.cloud?.jobs.find((j) => j.pr === target.pr);
+      expect(after.state).toBe("awaiting");
+      expect(after.cloud?.phase).toBe("review");
+      expect(targetJob?.commentId).toBeUndefined();
+      if (transition === "started") {
+        expect(targetJob?.feedback.verdict).toBe("pending");
+        expect(after.primaryReviews).toEqual([]);
+        expect(s.calls).toEqual([]);
+      } else if (transition === "completed-clean") {
+        expect(targetJob?.feedback.verdict).toBe("ok");
+        expect(after.primaryReviews).toHaveLength(1);
+        expect(after.primaryReviews?.[0]).toMatchObject({
+          pr: target.pr,
+          reviewer: "codex",
+          verdict: "ok",
+        });
+        expect(s.calls).toEqual([]);
+      } else {
+        expect(targetJob?.feedback.verdict).toBe("block");
+        expect(targetJob?.primary?.verdict).toBe("block");
+        expect(s.calls.map((c) => ({ mode: c.mode, pr: c.pr }))).toEqual([
+          { mode: "opus-validation", pr: target.pr },
+        ]);
+      }
     }
   }
 });

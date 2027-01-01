@@ -212,7 +212,8 @@ type SendFn = (
   item: Batch["items"][number],
   job: Job,
   fn: (api: API) => Promise<void>,
-) => Promise<void>;
+  shouldSend?: (api: API) => Promise<boolean>,
+) => Promise<boolean>;
 
 function clearJobRetry(job: Job) {
   delete job.retryAt;
@@ -270,28 +271,29 @@ async function advanceJob(
   if (!job.primary) {
     if (job.reviewer === "codex") {
       job.feedback = pre?.feedback ?? (await githubFeedback(ctx.api, item));
-      let rechecked = false;
-      if (
-        pre?.feedback &&
-        !job.commentId &&
-        job.requestCodex &&
-        job.feedback.verdict === undefined &&
-        !job.feedback.requested
-      ) {
-        job.feedback = await githubFeedback(ctx.api, item);
-        rechecked = true;
-      }
       if (job.feedback.requested) throw Error("Cambios solicitados");
-      if (job.feedback.verdict === "pending") {
-        if (rechecked) ctx.save();
-        return;
-      }
+      if (job.feedback.verdict === "pending") return;
       if (job.feedback.verdict === undefined) {
         if (job.commentId || !job.requestCodex) return;
-        await sendJob(item, job, async (sendApi) => {
-          job.commentId = await requestCodex(sendApi, job);
-        });
-        return;
+        const sent = await sendJob(
+          item,
+          job,
+          async (sendApi) => {
+            job.commentId = await requestCodex(sendApi, job);
+          },
+          async (sendApi) => {
+            job.feedback = await githubFeedback(sendApi, item);
+            if (job.feedback.requested) throw Error("Cambios solicitados");
+            if (job.feedback.verdict === "pending") {
+              ctx.save();
+              return false;
+            }
+            return job.feedback.verdict === undefined;
+          },
+        );
+        if (sent || job.feedback.verdict === "pending" || job.feedback.verdict === undefined) {
+          return;
+        }
       }
       job.primary = {
         model: "codex-cloud",
@@ -438,15 +440,26 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
   };
   // A restart after the outbound request but before persisting its receipt must
   // never duplicate a mention, validation or integration.
-  const sendJob: SendFn = async (item, job, fn) => {
+  const sendJob: SendFn = async (item, job, fn, shouldSend) => {
     if (isInterrupted()) throw Error("Revisión interrumpida");
-    await limit(async () => {
+    return await limit(async () => {
       if (isInterrupted()) throw new AbortedBeforeSendError();
       try {
         await ctx.beforeSend(item);
       } catch (error) {
         aborted = true;
         throw error;
+      }
+      if (isInterrupted()) throw new AbortedBeforeSendError();
+      if (shouldSend) {
+        let proceed: boolean;
+        try {
+          proceed = await shouldSend(directApi);
+        } catch (error) {
+          aborted = true;
+          throw error;
+        }
+        if (!proceed) return false;
       }
       if (isInterrupted()) throw new AbortedBeforeSendError();
       sendingCount++;
@@ -476,18 +489,20 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
           clearJobRetry(job);
           if (!rejection.clearFailures) job.failures = rejection.failures;
           aborted = true;
-          return holdOrThrow(ctx, rejection.message, rejection.reason, error);
+          holdOrThrow(ctx, rejection.message, rejection.reason, error);
+          return false;
         }
         // Only defer this job. Other jobs may still have results to collect.
         job.failures = rejection.failures;
         job.retryAt = rejection.retryAt;
         ctx.deferRoutine(rejection.retryAt);
         ctx.save();
-        return;
+        return true;
       }
       sendingCount--;
       if (sendingCount === 0 && !ambiguousFailure) b.cloud.phase = "review";
       ctx.save();
+      return true;
     });
   };
   const initialized = !b.cloud.jobs.length;
