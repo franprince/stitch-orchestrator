@@ -6189,7 +6189,7 @@ function showStatus(repos = visibleRepos()) {
     : data.rollout
       ? (rolloutPhaseLabels[data.rollout.phase] ?? "Actualización del worker")
       : "";
-  $("worker-label").textContent =
+  const workerLabel =
     state === "unconfigured"
       ? "Sin configuración"
       : state === "paused" || stopped("*")
@@ -6215,6 +6215,9 @@ function showStatus(repos = visibleRepos()) {
                         : data.workerRole === "maintainer"
                           ? "Maintainer activo"
                           : "Worker activo";
+  $("worker-label").textContent = workerLabel;
+  const rolloutColor =
+    degradedRollout && workerLabel === degradedRollout.label ? degradedRollout.color : "";
   $("worker").classList.toggle("offline", !healthy);
   $("worker").classList.toggle(
     "limited",
@@ -6223,9 +6226,10 @@ function showStatus(repos = visibleRepos()) {
       !!data.quota?.paused ||
       githubLimited ||
       data.quota?.remaining === 0 ||
-      onboardingAlert ||
-      !!degradedRollout,
+      onboardingAlert,
   );
+  $("worker").classList.toggle("rollout-pink", rolloutColor === "pink");
+  $("worker").classList.toggle("rollout-orange", rolloutColor === "orange");
   $("worker").title =
     "Límites y estado del servicio · Último ciclo · " +
     date(updated) +

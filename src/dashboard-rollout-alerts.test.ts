@@ -262,8 +262,9 @@ function createRolloutPanelHarness(initialData: Record<string, any>) {
     `${scriptBundle}\nreturn { rolloutAlert, showStatus, healthDetail };`,
   );
 
+  const state = structuredClone(initialData);
   const api = fn(
-    structuredClone(initialData),
+    state,
     document,
     windowObj,
     locationObj,
@@ -277,7 +278,7 @@ function createRolloutPanelHarness(initialData: Record<string, any>) {
     () => 0,
   );
 
-  return { elements, api };
+  return { elements, api, data: state };
 }
 
 function baseSnapshot(overrides: Record<string, any> = {}) {
@@ -314,22 +315,68 @@ const sampleRollout = (phase: string) => ({
   postpone: Date.parse("2026-12-30T13:00:00.000Z"),
 });
 
-test("showStatus marks #worker as .limited with localized labels and titles for degraded rollouts", () => {
-  const reverted = createRolloutPanelHarness(baseSnapshot({ rollout: sampleRollout("reverted") }));
-  expect(reverted.elements.get("worker").classList.contains("limited")).toBe(true);
-  expect(reverted.elements.get("worker-label").textContent).toBe("Actualización revertida");
-  expect(reverted.elements.get("worker").title).toContain("Actualización revertida");
+test("showStatus applies pink/orange header alert classes for degraded rollouts and clears them on normal phases", () => {
+  const h = createRolloutPanelHarness(baseSnapshot({ rollout: sampleRollout("reverted") }));
+  const worker = h.elements.get("worker");
+  const label = h.elements.get("worker-label");
 
-  const offline = createRolloutPanelHarness(baseSnapshot({ rollout: sampleRollout("offline") }));
-  expect(offline.elements.get("worker").classList.contains("limited")).toBe(true);
-  expect(offline.elements.get("worker-label").textContent).toBe("Controlador sin respuesta");
-  expect(offline.elements.get("worker").title).toContain("Controlador sin respuesta");
+  // Reverted rollout uses pink severity class on #worker.
+  expect(worker.classList.contains("rollout-pink")).toBe(true);
+  expect(worker.classList.contains("rollout-orange")).toBe(false);
+  expect(worker.classList.contains("limited")).toBe(false);
+  expect(label.textContent).toBe("Actualización revertida");
+  expect(worker.title).toContain("Actualización revertida");
 
+  // Switching to offline replaces pink with orange on the same header element.
+  h.data.rollout = sampleRollout("offline");
+  h.api.showStatus();
+  expect(worker.classList.contains("rollout-orange")).toBe(true);
+  expect(worker.classList.contains("rollout-pink")).toBe(false);
+  expect(worker.classList.contains("limited")).toBe(false);
+  expect(label.textContent).toBe("Controlador sin respuesta");
+  expect(worker.title).toContain("Controlador sin respuesta");
+
+  // Returning to any normal rollout phase removes both header alert classes.
   for (const phase of ["pending", "postponed", "draining", "deploying"]) {
-    const normal = createRolloutPanelHarness(baseSnapshot({ rollout: sampleRollout(phase) }));
-    expect(normal.elements.get("worker").classList.contains("limited")).toBe(false);
-    expect(normal.elements.get("worker-label").textContent).toBe("Actualización del worker");
+    h.data.rollout = sampleRollout("reverted");
+    h.api.showStatus();
+    expect(worker.classList.contains("rollout-pink")).toBe(true);
+
+    h.data.rollout = sampleRollout(phase);
+    h.api.showStatus();
+    expect(worker.classList.contains("rollout-pink")).toBe(false);
+    expect(worker.classList.contains("rollout-orange")).toBe(false);
+    expect(worker.classList.contains("limited")).toBe(false);
+    expect(label.textContent).toBe("Actualización del worker");
   }
+
+  // Clearing rollout completely also leaves #worker without alert classes.
+  h.data.rollout = sampleRollout("offline");
+  h.api.showStatus();
+  expect(worker.classList.contains("rollout-orange")).toBe(true);
+  h.data.rollout = null;
+  h.api.showStatus();
+  expect(worker.classList.contains("rollout-pink")).toBe(false);
+  expect(worker.classList.contains("rollout-orange")).toBe(false);
+  expect(worker.classList.contains("limited")).toBe(false);
+  expect(label.textContent).toBe("Worker activo");
+
+  // Higher-priority limited state keeps .limited without overriding its color with rollout-pink.
+  h.data.stopped = ["app"];
+  h.data.rollout = sampleRollout("reverted");
+  h.api.showStatus();
+  expect(worker.classList.contains("limited")).toBe(true);
+  expect(worker.classList.contains("rollout-pink")).toBe(false);
+  expect(worker.classList.contains("rollout-orange")).toBe(false);
+  expect(label.textContent).toBe("Pausa parcial");
+
+  // Panel CSS maps #worker rollout-pink to var(--pink) and rollout-orange to var(--orange).
+  const css = uiText("panel.css");
+  expect(css).toMatch(/#worker\.rollout-pink\s*\{[^}]*color:\s*var\(--pink\)/);
+  expect(css).toMatch(/#worker:is\([^)]*\.rollout-orange[^)]*\)\s*\{[^}]*color:\s*var\(--orange\)/);
+  expect(css).toMatch(
+    /#worker:is\([^)]*\.rollout-orange[^)]*\.rollout-pink[^)]*\)\s+\.signal\s*\{[^}]*animation:\s*none/,
+  );
 });
 
 test("healthDetail highlights Estado tab and prioritizes status for reverted and offline rollouts", () => {

@@ -94,10 +94,13 @@ nav a[aria-current]::after {
   color: var(--purple);
   animation: receive 3s steps(2) infinite;
 }
-#worker:is(.limited, .offline) {
+#worker:is(.limited, .offline, .rollout-orange) {
   color: var(--orange);
 }
-#worker:is(.limited, .offline) .signal {
+#worker.rollout-pink {
+  color: var(--pink);
+}
+#worker:is(.limited, .offline, .rollout-orange, .rollout-pink) .signal {
   animation: none;
   color: currentColor;
 }
