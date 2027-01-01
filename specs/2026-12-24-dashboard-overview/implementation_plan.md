@@ -103,3 +103,9 @@ For 42, add `#live-toggle` (`Ocultar detalle` / `Mostrar detalle`), `#live-summa
 ## Task view for side-by-side evaluation
 
 For 43, add a section in `src/page.ts` and render it from `src/ui/panel.js` with the existing PR list, activity and rollout data. Map worker reasons to a lane, step and timing in one table with a literal fallback. Poll every ten seconds only while the route is open and redraw only on visible changes. Keep the diff inside the files the automatic interface release accepts, with styles in `src/ui/panel.css` and tests in `src/dashboard-ui.test.ts`. No worker or API changes.
+
+## Idle polling and worker history (45–48)
+
+Use the shared service scheduler in both roles. Derive the next delay from local scan results, with bounded discovery for idle repositories. Separate in-flight activity from retained events. Track outcomes at the source, including changes to a stored Dependabot blocking reason, and exclude timestamps and bookkeeping writes. Check project availability after each page of discovery and each reconciliation wave. Keep user actions and error handling independent of background history. Test idle, active, failure and concurrent paths, then run the local gates and check the guide and dashboard help.
+
+For 47–48, aggregate retry signals from bounded Dependabot reads, compare post-merge jobs by identity and use job evidence to select the interval. Record manual Loop outcomes and operation errors at the point of acceptance or failure. Track board read errors separately. Compare release wait reasons and messages without exposing arbitrary text. Cover the cases with fixture tests, including conflicting and concurrent signals, and check both help surfaces.

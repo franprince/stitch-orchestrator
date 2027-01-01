@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Activity } from "./activity";
 import { checks, inferredCI, workflows } from "./ci-config";
 import { Dependencies, dependencyStatus } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
@@ -10,7 +11,7 @@ import { restorePlatforms } from "./dependency-lock";
 import { retryDependency } from "./dependency-retry";
 import { candidate, claimDependency, current, inspect, projects } from "./dependency-review";
 import { registeredProject } from "./fixtures/project";
-import type { API } from "./github";
+import { type API, GitHubError } from "./github";
 import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
@@ -27,6 +28,7 @@ import { DEPENDABOT_REASON_CODES, formatDependabotReason } from "./reasons";
 import { LoopEffects } from "./review/receipts";
 import { completeCodex } from "./review/workstation";
 import { Worker } from "./worker";
+import { bindRole } from "./worker-role";
 
 const base = "a".repeat(40),
   head = "b".repeat(40),
@@ -3552,6 +3554,42 @@ test("PR435 restoring Loop must still collect the dispatched Dependabot opinion"
   expect(f.writes).toEqual([["pulls/12/merge", "PUT", { sha: head, merge_method: "merge" }]]);
 });
 
+test("both roles slow empty Dependabot scans and keep pending work and failed reads fast", async () => {
+  for (const [role, repo] of [
+    ["projects", store],
+    ["maintainer", "stitch-orchestrator"],
+  ] as const) {
+    const f = fixture(repo);
+    registeredProject(f.db, repo);
+    bindRole(f.db, role, [repo]);
+    const activity = new Activity();
+    let mode = "empty";
+    const scans = new Dependencies(f.db, [repo], () => async (path, method, body) => {
+      if (mode === "empty") return [];
+      if (mode === "failure") throw Error("private");
+      return f.api(path, method, body);
+    });
+    scans.activity = activity;
+    expect(await scans.tick()).toBe(300_000);
+    expect(await scans.tick(() => true)).toBe(300_000);
+    expect(activity.snapshot().events).toEqual([]);
+    mode = "failure";
+    scans.turns.blocked = () => true;
+    expect(await scans.tick()).toBe(300_000);
+    scans.turns.blocked = () => false;
+    expect(await scans.tick()).toBe(45_000);
+    expect(activity.snapshot().events[0].description).toBe(
+      repo + " · Dependabot · Comprobación aplazada",
+    );
+    mode = "open";
+    expect(await scans.tick()).toBe(45_000);
+    expect(await scans.tick(() => true)).toBe(45_000);
+    expect(activity.snapshot().events.some((e) => e.description.includes("Dependabot #12"))).toBe(
+      true,
+    );
+  }
+});
+
 test("Dependencies.scan reconciles stale PRs concurrently with bounded concurrency, respects shouldStop, and avoids redundant row lookups", async () => {
   const f = fixture();
   registeredProject(f.db, store);
@@ -3595,7 +3633,7 @@ test("Dependencies.scan reconciles stale PRs concurrently with bounded concurren
   let rowQueries = 0;
   const origQuery = f.db.query.bind(f.db);
   f.db.query = ((sql: string) => {
-    if (sql === "SELECT * FROM dependency_prs WHERE repo=? AND pr=?") rowQueries++;
+    if (sql.includes("FROM dependency_prs ") && sql.includes("WHERE repo=? AND pr=?")) rowQueries++;
     return origQuery(sql);
   }) as typeof f.db.query;
 
@@ -3671,4 +3709,77 @@ test("Dependencies.scan reconciles stale PRs concurrently with bounded concurren
   // Concurrency is 8, so once busy flips during the initial wave of 8, remaining stale PRs are not scheduled.
   expect(reconciled).toHaveLength(8);
   expect(developChecked).toBe(false);
+});
+
+test("a human hold settles on both roles, but reconciliation failures still need a retry", async () => {
+  for (const [role, repo] of [
+    ["projects", store],
+    ["maintainer", "stitch-orchestrator"],
+  ] as const) {
+    const f = fixture(repo);
+    registeredProject(f.db, repo);
+    bindRole(f.db, role, [repo]);
+    const log = new Activity();
+    f.worker.activity = log;
+    expect(await f.worker.tick()).toBe(45_000);
+    f.pr.labels = [{ name: "hold" }];
+    expect(await f.worker.tick()).toBe(300_000);
+    const before = log.snapshot().events;
+    expect(await f.worker.tick()).toBe(300_000);
+    expect(log.snapshot().events).toEqual(before);
+    expect(f.writes).toEqual([]);
+    const unavailable = new Dependencies(f.db, [repo], () => async (path) => {
+      if (path.startsWith("pulls?")) return [f.pr];
+      throw Error("unavailable");
+    });
+    expect(await unavailable.tick()).toBe(45_000);
+    f.pr.labels = [];
+    expect(await f.worker.tick()).toBe(45_000);
+  }
+});
+
+test("Dependabot yields before the next page or base read when another flow takes the project", async () => {
+  for (const count of [1, 100]) {
+    const f = fixture();
+    registeredProject(f.db, store);
+    const reads: string[] = [];
+    const scans = new Dependencies(f.db, [store], () => async (path) => {
+      reads.push(path);
+      if (reads.length === 1)
+        return Array.from({ length: count }, (_, i) => ({ ...f.pr, number: i + 1 }));
+      return [];
+    });
+    expect(await scans.tick(() => reads.length > 0)).toBe(45_000);
+    expect(reads).toEqual(["pulls?state=open&base=develop&per_page=100&page=1"]);
+  }
+});
+
+test("Dependabot records a new blocking reason once for the same head and base", async () => {
+  const f = fixture();
+  registeredProject(f.db, store);
+  const activity = new Activity();
+  const scans = new Dependencies(f.db, [store], () => async (path, method, body) => {
+    if (path === "pulls/12") throw new GitHubError(502, "GET", path);
+    return f.api(path, method, body);
+  });
+  scans.activity = activity;
+  f.db.run("INSERT INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+    store,
+    12,
+    f.pr.head.ref,
+    base,
+    head,
+    "blocked",
+    0,
+    0,
+    null,
+  ]);
+  f.db.run("INSERT INTO dependency_pr_reasons VALUES(?,?,?)", [store, 12, "pr_unavailable"]);
+  for (let i = 0; i < 2; i++) {
+    f.db.run("UPDATE dependency_prs SET updated=0 WHERE repo=?", [store]);
+    expect(await scans.tick()).toBe(45_000);
+    expect(activity.snapshot().events.map((event) => event.description)).toEqual([
+      store + " · Dependabot #12 · blocked · github_error",
+    ]);
+  }
 });

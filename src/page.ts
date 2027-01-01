@@ -377,7 +377,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad en vivo</h4>
-            <p>La actividad se actualiza cada 5 segundos y la lista de merges cada minuto. En <strong>Proyectos</strong>, usá <strong>Mostrar detalle</strong> u <strong>Ocultar detalle</strong> para desplegar o plegar las tarjetas (se recuerda en el navegador y empieza plegada en teléfonos). Abrí un proyecto para leer todas sus operaciones o <strong>Registro</strong> para ver las generales; al bajar dentro del registro se muestra el aviso <strong>Pausado</strong> con <strong>Ir al inicio</strong> para retomar las novedades. Si se pierde la conexión, queda la última lectura.</p>
+            <p>La actividad se actualiza cada 5 segundos y los merges cada minuto. En <strong>Proyectos</strong>, usá <strong>Mostrar detalle</strong> u <strong>Ocultar detalle</strong>. Se recuerda tu elección. Abrí un proyecto para ver sus operaciones. <strong>Registro</strong> muestra consultas en curso y omite ciclos sin novedades. Al bajar aparece <strong>Pausado</strong>. Usá <strong>Ir al inicio</strong> para retomar las novedades. Sin conexión queda la última lectura.</p>
             ${reviewHelp.parallel}
           </article>
           <article class="help-card" data-help-item>

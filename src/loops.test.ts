@@ -3,6 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Activity } from "./activity";
 import { Dashboard } from "./dashboard";
 import { registeredProject } from "./fixtures/project";
 import { advisorFor } from "./loop-advisor";
@@ -6449,4 +6450,77 @@ test("PC offers wait across restarts for every inherited Stitch task in their re
   source.tasks[1].state = "COMPLETED";
   await next[loopsInternal.sync](repo);
   expect(pcReviewBlocked(db, repo, 172)).toBeFalse();
+});
+
+test("Loop history ignores unchanged reads and notices task progress with the same count", async () => {
+  const { loops, source, api } = example();
+  const log = new Activity();
+  loops.activity = log;
+  source.solutions = [];
+  await loops.tick();
+  expect(log.snapshot().events).toHaveLength(0);
+  source.tasks = [task("one")];
+  await loops.tick();
+  source.tasks[0].updated++;
+  await loops.tick();
+  expect(log.snapshot().events).toHaveLength(1);
+  source.tasks[0].state = "COMPLETED";
+  await loops.tick();
+  expect(log.snapshot().events).toHaveLength(2);
+  api.read = async () => {
+    throw Error("private");
+  };
+  await loops.tick();
+  expect(log.snapshot().events[0].description).toContain("Error al sincronizar tareas de Loop");
+});
+
+test("manual Loop history records accepted requests once, even without board changes", async () => {
+  const { loops } = example();
+  await loops.tick();
+  const log = new Activity();
+  loops.activity = log;
+  expect(loops.requestSync()).toBe("syncing");
+  expect(loops.requestSync()).toBe("cooldown");
+  expect(loops.mutate(requestPicks("key-a", "key-b")).result).toBe("invalid");
+  expect(loops.mutate(requestPicks("key-a")).result).toBe("queued");
+  const cancel = new URLSearchParams({ action: "cancel", revision: "0", confirm: "key-a" });
+  expect(loops.mutate(cancel).result).toBe("cancelled");
+  expect(loops.mutate(cancel).result).toBe("stale");
+  await loops.tick();
+  expect(log.snapshot().events.map((e) => e.description)).toEqual([
+    "Loop · Pedido cancelado",
+    "Loop · Pedido en cola",
+    "Loop · Sincronización solicitada",
+  ]);
+});
+
+test("verification and submission errors are visible without reporting a board change on retry", async () => {
+  const { loops, api } = example();
+  await loops.tick();
+  const log = new Activity();
+  loops.activity = log;
+  expect(loops.change(requestPicks("key-a"))).toBe("queued");
+  api.check = async () => {
+    throw Error("private");
+  };
+  await loops.tick();
+  expect(log.snapshot().events[0].description).toContain("No se pudo verificar");
+  api.check = async () => true;
+  api.start = async () => {
+    throw Error("private");
+  };
+  await loops.tick();
+  expect(log.snapshot().events[0].description).toContain("Envío sin confirmar");
+  await loops.tick();
+  expect(log.snapshot().events).toHaveLength(3);
+  expect(JSON.stringify(log.snapshot())).not.toContain("private");
+  const read = api.read;
+  api.read = async () => {
+    throw Error("private");
+  };
+  await loops.tick();
+  api.read = read;
+  await loops.tick();
+  expect(log.snapshot().events[0].description).toContain("Sincronización de Loop restablecida");
+  expect(log.snapshot().events).toHaveLength(5);
 });

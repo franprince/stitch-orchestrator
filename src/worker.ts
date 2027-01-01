@@ -649,6 +649,7 @@ export class Worker {
     return this.store.hasPendingOrRecovering(repos);
   }
   save(b: Batch, state: string, msg = "", reason?: BatchReason) {
+    const changed = b.state !== state || b.message !== msg || b.reason?.code !== reason?.code;
     if (b.state === "waiting" && state !== "waiting") {
       delete b.recovery;
       delete b.recoveryChecked;
@@ -658,6 +659,7 @@ export class Worker {
     if (reason) b.reason = reason;
     else delete b.reason;
     this.store.save(b);
+    if (!changed) return;
     this.activity.record(
       b.repo + " · " + b.items.map((i) => "#" + i.pr).join(", ") + " · " + state,
     );
@@ -4157,7 +4159,7 @@ export class Worker {
         checks.add(check);
       }
       if (free.length && !this.draining()) {
-        await this.activity.run("Comprobar recuperaciones y asignar turnos", () =>
+        await this.activity.poll("Comprobar recuperaciones y asignar turnos", () =>
           this.schedule(free, participants, checks),
         );
       }
@@ -4170,7 +4172,7 @@ export class Worker {
   private async advanceBatch(b: Batch, participants: Repo[]) {
     try {
       if (b.state === "waiting") this.recordRecoveryCheck(b);
-      await this.activity.run(
+      await this.activity.poll(
         b.repo + " · Verificar integración de " + b.items.map((item) => "#" + item.pr).join(", "),
         () => this.step(b, false, participants),
       );
@@ -4440,7 +4442,7 @@ export class Worker {
   private async planProject(repo: Repo, participants: Repo[], expired?: Batch) {
     this.planNotes.startPlanning(repo);
     try {
-      await this.activity.run(repo + " · Evaluar PRs para la próxima integración", () =>
+      await this.activity.poll(repo + " · Evaluar PRs para la próxima integración", () =>
         this.dispatch(repo, participants, expired),
       );
     } catch (error) {
