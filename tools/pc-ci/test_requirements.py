@@ -55,7 +55,7 @@ class RequirementsTest(unittest.TestCase):
         self.assertEqual(set(declared), expected_packages)
 
     def test_docs_reference_requirements_manifest(self):
-        for rel_path in ("AGENTS.md", "tools/pc-ci/README.md"):
+        for rel_path in ("AGENTS.md", "tools/pc-ci/README.md", ".github/workflows/ci.yml"):
             content = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
-            with self.subTest(doc=rel_path):
+            with self.subTest(path=rel_path):
                 self.assertIn("tools/pc-ci/requirements.txt", content)
