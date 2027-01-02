@@ -108,7 +108,7 @@ bun run test:pc-ci   # Run the offline tools/pc-ci Python unittest suite
 
 - Entrypoint: `src/service.ts serve` on port `3180`, SQLite database stored at `${DATA_DIR}/queue.sqlite` (default `/var/lib/stitch` in Docker).
 - Packaging: `.dockerignore` uses a deny-all `*` rule with an explicit allowlist. Keep `.env`, local SQLite files, and `src/*.test.ts` excluded, and verify that any new runtime assets (templates, CSS, JS, images, fonts) are allowlisted and exercised by the container smoke check.
-- On pull requests, `.github/workflows/ci.yml` runs unit tests in `Verify`. The `verify` job in `.github/workflows/container-release.yml` builds the container with Buildx caching and runs the secret-free runtime smoke check.
+- On pull requests, `.github/workflows/ci.yml` runs unit tests in `Verify`. The `verify` job in `.github/workflows/container-release.yml` builds the container with Buildx caching and runs the secret-free runtime smoke check, the offline worker role and rollout smoke check (`tools/smoke-worker.sh`), and the dashboard smoke check (`tools/smoke-dashboard.sh`).
 - On pushes to `develop`, the container workflow also runs unit tests before building the image. Its `publish` job requires `verify` to pass before pushing to GHCR, attesting SLSA build provenance and recording the checksum. Only these pushes populate the Buildx cache.
 
 ### Local container build and smoke check
@@ -140,6 +140,9 @@ curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3180/assets/inter.wo
 # Clean up
 docker rm -f stitch-orchestrator-smoke
 rm -rf "$SMOKE_DATA_DIR"
+
+# Run the offline worker role isolation, rollout lock, and restart continuity smoke check
+bash tools/smoke-worker.sh
 ```
 
 The publish job loads the image archive from the successful smoke test, checks its image ID, and attests the pushed commit digest before tagging it as `develop`.

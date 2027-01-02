@@ -187,6 +187,9 @@ jobs:
 
           echo "Container smoke check passed."
 
+      - name: Run worker role and rollout smoke check
+        run: bash tools/smoke-worker.sh
+
       - name: Replace the dashboard during an active batch
         env:
           STITCH_WORKER_ORIGIN: http://worker:3180
