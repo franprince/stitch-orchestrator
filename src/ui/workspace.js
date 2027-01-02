@@ -750,7 +750,7 @@ if (document.querySelector?.("#dashboard-shell")) {
         el("strong", "truncate", pr.title || task.title),
         span("muted truncate", meta),
       );
-      const status = span("queue-state flex " + color, icon(symbol), span("truncate", task.title));
+      const status = span("queue-state flex " + color, icon(symbol), span("", task.title));
       const children = [logo(pr.repo), info, status, taskActivity(task.updated), icon("next")];
       const item = pr.external
         ? link(pr.repo, pr.num, ...children)

@@ -84,6 +84,10 @@ AUDIT_JS = """
       });
     }
   }
+  // A badge can clip inside its grid cell without widening the page.
+  const clippedStatuses = Array.from(document.querySelectorAll('#queue-preview .queue-state, #queue-preview .queue-state span'))
+    .filter(el => el.clientWidth > 0 && el.scrollWidth > el.clientWidth)
+    .map(el => el.textContent);
   const searchInputs = Array.from(document.querySelectorAll('.search input')).filter((el) => {
     const s = window.getComputedStyle(el);
     const r = el.getBoundingClientRect();
@@ -98,6 +102,7 @@ AUDIT_JS = """
     overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
     small,
     smallFonts,
+    clippedStatuses,
   };
 }
 """
@@ -166,6 +171,10 @@ def main() -> int:
                                 f"{vp_w}x{vp_h} [{name}] undersized {item['w']}x{item['h']} "
                                 f"<{item['tag']}{item['id']}{item['cls']}> {item['text']!r}"
                             )
+                    if res["clippedStatuses"]:
+                        view_failures.append(
+                            f"{vp_w}x{vp_h} [{name}] clipped queue status: {res['clippedStatuses']}"
+                        )
                     if res["smallFonts"]:
                         view_failures.append(
                             f"{vp_w}x{vp_h} [{name}] mobile .search input font-size < 16px: {res['smallFonts']}"

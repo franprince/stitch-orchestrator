@@ -2029,6 +2029,7 @@ class FakePage:
             "overflow": False,
             "small": small,
             "smallFonts": [],
+            "clippedStatuses": [],
         }
 
     def eval_on_selector_all(self, sel, script, min_px):
@@ -2154,7 +2155,7 @@ print(json.dumps(results))
 
   // Also execute the actual AUDIT_JS in JS with a minimal DOM mock to confirm 43.5px fails and 44px passes.
   const auditFn = new Function("window", "document", `return (${results.baseline.audit_js});`);
-  const runAuditJs = (width: number, height: number) => {
+  const runAuditJs = (width: number, height: number, statusWidth = 139) => {
     const fakeEl = {
       tagName: "BUTTON",
       id: "btn",
@@ -2173,17 +2174,26 @@ print(json.dumps(results))
       }),
     };
     const fakeDocument = {
-      querySelectorAll: (sel: string) => (sel === ".search input" ? [] : [fakeEl]),
+      querySelectorAll: (sel: string) => {
+        if (sel.startsWith("#queue-preview"))
+          return [
+            { clientWidth: statusWidth, scrollWidth: 139, textContent: "Dependabot · En revisión" },
+          ];
+        return sel === ".search input" ? [] : [fakeEl];
+      },
       documentElement: { scrollWidth: 360, clientWidth: 360 },
     };
     return auditFn(fakeWindow, fakeDocument)(results.baseline.min_touch_px) as {
       small: Array<{ w: number; h: number }>;
+      clippedStatuses: string[];
     };
   };
 
   expect(runAuditJs(43.5, 44).small).toHaveLength(1);
   expect(runAuditJs(44, 43.5).small).toHaveLength(1);
   expect(runAuditJs(44, 44).small).toHaveLength(0);
+  expect(runAuditJs(44, 44, 127).clippedStatuses).toEqual(["Dependabot · En revisión"]);
+  expect(runAuditJs(44, 44).clippedStatuses).toHaveLength(0);
 });
 
 test("the responsive project table stays in one column including on phones", () => {
