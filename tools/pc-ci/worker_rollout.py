@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import subprocess
 import sys
 import time
 from typing import NamedTuple
@@ -48,14 +49,28 @@ def backend_input(path):
 
 def candidate(history, live, tip):
     """Every intervening change is accounted for, even across a PC outage."""
-    chain = history.git("rev-list", "--first-parent", tip).splitlines()
-    require(live in chain, "Worker outside develop history")
+    if live == tip:
+        return None
+    try:
+        raw = history.git("log", "--first-parent", "-m", "--no-renames", "--name-only", "-z",
+                          "--format=%x1e%H%x1f%P%x1f", f"{live}..{tip}")
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("Worker outside develop history") from exc
+    records = [record for record in raw.split("\x1e") if record]
+    require(records, "Worker outside develop history")
+    chain = []
+    commits = []
+    for record in records:
+        sha, raw_parents, rest = record.split("\x1f", 2)
+        parents = raw_parents.split()
+        paths = [p for p in rest.lstrip("\0").lstrip("\n").rstrip("\0").split("\0") if p]
+        chain.append(sha)
+        commits.append((sha, parents, paths))
+    require(commits[-1][1] and commits[-1][1][0] == live, "Worker outside develop history")
     count = 0
     builds = ()
-    for index, sha in enumerate(chain[:chain.index(live)]):
-        parents = history.git("show", "-s", "--format=%P", sha).split()
+    for index, (sha, parents, paths) in enumerate(commits):
         require(source.merged(sha, parents), "Unverified develop merge " + sha)
-        paths = history.git("diff", "--no-renames", "--name-only", "-z", sha + "^1", sha).split("\0")
         ui = any(map(source.ui_input, paths))
         backend = any(backend_input(p) for p in paths)
         if (ui and backend) or "src/dashboard-http.ts" in paths or source.RELEASE in paths:

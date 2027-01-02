@@ -150,8 +150,12 @@ class Evidence(unittest.TestCase):
     def test_only_packaged_worker_inputs_schedule_a_restart(self, merged):
         def change(path):
             history = Mock()
-            history.git.side_effect = [TIP + "\n" + LIVE, "one two", path + "\0"]
-            return worker.candidate(history, LIVE, TIP)
+            history.git.return_value = f"\x1e{TIP}\x1f{LIVE} {'2' * 40}\x1f\x00\n{path}\0"
+            result = worker.candidate(history, LIVE, TIP)
+            history.git.assert_called_once_with(
+                "log", "--first-parent", "-m", "--no-renames", "--name-only", "-z",
+                "--format=%x1e%H%x1f%P%x1f", f"{LIVE}..{TIP}")
+            return result
         for path in ("src/review/pc/stitch-codex.service", "src/review/tools/fallback.ts",
                      "src/review/preview.ts", "src/review/ui/panel.js", "src/fixtures/project.ts",
                      "src/worker.test.ts", "src/review/nested/example.test.ts", "src/notes.md"):
@@ -167,22 +171,76 @@ class Evidence(unittest.TestCase):
         paths = {TIP: "src/worker.ts", HEAD: "src/review/manual.ts"}
 
         def git(command, *args):
-            if command == "rev-list":
-                return "\n".join([TIP, HEAD, LIVE])
-            if command == "show":
-                return "one two"
-            return paths[args[-1]] + "\0"
+            self.assertEqual(command, "log")
+            rev_range = args[-1]
+            if rev_range.startswith("foreign.."):
+                raise subprocess.CalledProcessError(128, ["git", "log"])
+            if rev_range.startswith("side.."):
+                return f"\x1e{TIP}\x1f{HEAD} {'2' * 40}\x1f\x00\n{paths[TIP]}\0"
+            return (f"\x1e{TIP}\x1f{HEAD} {'2' * 40}\x1f\x00\n{paths[TIP]}\0"
+                    f"\x1e{HEAD}\x1f{LIVE} {'3' * 40}\x1f\x00\n{paths[HEAD]}\0")
         history.git = git
         self.assertEqual(worker.candidate(history, LIVE, TIP), worker.Candidate((TIP,), 2))
         paths[TIP] = "src/ui/panel.js"
         self.assertEqual(worker.candidate(history, LIVE, TIP), worker.Candidate((HEAD, TIP), 1))
         paths[HEAD] += "\0src/page.ts"
         self.assertIsNone(worker.candidate(history, LIVE, TIP))
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Worker outside develop history"):
             worker.candidate(history, "foreign", TIP)
+        with self.assertRaisesRegex(ValueError, "Worker outside develop history"):
+            worker.candidate(history, "side", TIP)
         merged.return_value = False
         with self.assertRaises(ValueError):
             worker.candidate(history, LIVE, TIP)
+
+    @patch("ui_release.merged", return_value=True)
+    def test_candidate_uses_single_bounded_git_log_on_real_history(self, merged):
+        with tempfile.TemporaryDirectory() as root:
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                     "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                    text=True).strip()
+
+            def commit(name, text):
+                path = Path(root) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+                git("add", ".")
+                git("commit", "-qm", text)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q", "-b", "develop")
+            live = commit("src/worker.ts", "base")
+            git("switch", "-qc", "feat-1")
+            side = commit("src/worker.ts", "v1")
+            git("switch", "-q", "develop")
+            git("merge", "--no-ff", "-qm", "merge 1", "feat-1")
+            first = git("rev-parse", "HEAD")
+            git("switch", "-qc", "feat-2")
+            commit("src/ui/panel.js", "ui only")
+            git("switch", "-q", "develop")
+            git("merge", "--no-ff", "-qm", "merge 2", "feat-2")
+            tip = git("rev-parse", "HEAD")
+
+            history = object.__new__(source.History)
+            history.path = str(Path(root) / ".git")
+            calls = []
+            orig = history.git
+
+            def spy(*args):
+                calls.append(args)
+                return orig(*args)
+            history.git = spy
+
+            self.assertEqual(worker.candidate(history, live, tip), worker.Candidate((first, tip), 1))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "log")
+            with self.assertRaisesRegex(ValueError, "Worker outside develop history"):
+                worker.candidate(history, side, tip)
+            with self.assertRaisesRegex(ValueError, "Worker outside develop history"):
+                worker.candidate(history, "0" * 40, tip)
+            self.assertIsNone(worker.candidate(history, tip, tip))
 
 
 class Site:
@@ -250,6 +308,86 @@ class Rollout(unittest.TestCase):
         self.assertEqual(self.site.calls, [])
         with patch.object(self.site, "control", wraps=self.site.control) as control:
             worker.run(self.site, self.root, True)
+            control.assert_called_once_with(BEFORE, "clear", LIVE)
+
+    def test_intervening_changes_between_reads_prevent_clearing(self):
+        cleared = self.root / "worker-cleared.json"
+
+        with self.subTest("config changes before check"):
+            site = Site()
+            history = site.history
+
+            def config_changed_during_history():
+                site.digest = NEW
+                return history()
+
+            with patch.object(site, "history", side_effect=config_changed_during_history), \
+                    patch("ui_release.tip", return_value=LIVE), \
+                    self.assertRaisesRegex(ValueError, "manual change"):
+                worker.run(site, self.root, True)
+            self.assertEqual(site.calls, [])
+            self.assertFalse(cleared.exists())
+
+        with self.subTest("deployment changes before check"):
+            site = Site()
+            first_read = True
+
+            def history_changed_between_reads():
+                nonlocal first_read
+                rows = list(site.rows)
+                if first_read:
+                    first_read = False
+                    site.rows.insert(0, dict(status="done", deploymentId="manual"))
+                return rows
+
+            with patch.object(site, "history", side_effect=history_changed_between_reads), \
+                    patch("ui_release.tip", return_value=LIVE), \
+                    self.assertRaisesRegex(ValueError, "manual change"):
+                worker.run(site, self.root, True)
+            self.assertEqual(site.calls, [])
+            self.assertFalse(cleared.exists())
+
+        with self.subTest("develop tip advances when first tip matches live"):
+            site = Site()
+            with patch("ui_release.tip", side_effect=[LIVE, TIP]) as tip:
+                worker.run(site, self.root, True)
+            self.assertEqual(tip.call_count, 2)
+            self.assertEqual(site.calls, [])
+            self.assertFalse(cleared.exists())
+
+        with self.subTest("waiting attempt does not clear when develop tip advances"):
+            site = Site()
+            self.path.write_text(json.dumps(dict(self.state, phase="waiting", token="f" * 32)))
+            with patch("ui_release.tip", side_effect=[LIVE, TIP]) as tip:
+                worker.run(site, self.root, True)
+            self.assertEqual(tip.call_count, 2)
+            self.assertEqual(site.calls, [])
+            self.assertFalse(cleared.exists())
+            self.path.unlink()
+
+    def test_repeated_steady_state_apply_always_verifies_and_clears(self):
+        cleared = self.root / "worker-cleared.json"
+        with patch("ui_release.tip", return_value=LIVE) as tip, \
+                patch.object(self.site, "config", wraps=self.site.config) as config, \
+                patch.object(self.site, "history", wraps=self.site.history) as history, \
+                patch.object(self.site, "check", wraps=self.site.check) as check, \
+                patch.object(self.site, "inspect", wraps=self.site.inspect) as inspect, \
+                patch.object(self.site, "control", wraps=self.site.control) as control:
+            for _ in range(2):
+                for m in (config, history, check, inspect, tip, control):
+                    m.reset_mock()
+                worker.run(self.site, self.root, True)
+                self.assertEqual((config.call_count, history.call_count, check.call_count,
+                                  inspect.call_count, tip.call_count, control.call_count),
+                                 (1, 1, 1, 1, 2, 1))
+                control.assert_called_once_with(BEFORE, "clear", LIVE)
+            self.assertFalse(cleared.exists())
+            # Even if a stale receipt file exists on disk, steady-state apply still clears.
+            cleared.write_text(json.dumps({"container": BEFORE, "live": LIVE}))
+            control.reset_mock()
+            tip.reset_mock()
+            worker.run(self.site, self.root, True)
+            self.assertEqual(tip.call_count, 2)
             control.assert_called_once_with(BEFORE, "clear", LIVE)
 
     def read(self):
