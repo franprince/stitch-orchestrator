@@ -101,6 +101,16 @@ function conflictDialog(r) {
     }, delayMs);
   }
 
+  function renderTerminal(nextView, mode, message, opts = {}, ...extraButtons) {
+    clearPollTimer();
+    view = nextView;
+    const actionRow = actions(close, ...extraButtons);
+    const feedbackOpts = { ...opts, actions: actionRow, closeButton: close };
+    if (mode === "stale") mutation.setStale(message, feedbackOpts);
+    else mutation.setError(message, feedbackOpts);
+    panel.replaceChildren(heading, mutation.feedback, actionRow);
+  }
+
   function choose(error) {
     clearPollTimer();
     view = "choose";
@@ -206,14 +216,11 @@ function conflictDialog(r) {
       if (response.reloaded) return;
       if (response.stale) {
         if (!current()) return;
-        clearPollTimer();
-        view = "stale";
-        const actionRow = actions(close);
-        mutation.setStale(
+        renderTerminal(
+          "stale",
+          "stale",
           "El PR, los conflictos o la propuesta cambiaron. Actualizá el panel para ver el estado actual.",
-          { actions: actionRow, closeButton: close },
         );
-        panel.replaceChildren(heading, mutation.feedback, actionRow);
         return;
       }
       const hadPollFailures = pollFailures > 0;
@@ -251,14 +258,12 @@ function conflictDialog(r) {
         return;
       }
       if (state.result === "unknown") {
-        clearPollTimer();
-        view = "unknown";
-        const actionRow = actions(close);
-        mutation.setError(
+        renderTerminal(
+          "unknown",
+          "error",
           "GitHub no confirmó la actualización. Revisá la rama antes de volver a intentarlo.",
-          { recoverable: false, showRefresh: true, actions: actionRow, closeButton: close },
+          { recoverable: false, showRefresh: true },
         );
-        panel.replaceChildren(heading, mutation.feedback, actionRow);
         return;
       }
       const text =
@@ -295,8 +300,6 @@ function conflictDialog(r) {
           schedulePoll(POLL_RETRY_DELAYS[pollFailures - 1]);
           return;
         }
-        clearPollTimer();
-        view = "poll-error";
         const retry = button(
           "btn primary",
           "Reintentar consulta",
@@ -308,28 +311,21 @@ function conflictDialog(r) {
           },
           "Reintentar consulta",
         );
-        const actionRow = actions(close, retry);
-        mutation.setError(
+        renderTerminal(
+          "poll-error",
+          "error",
           "No se pudo consultar el estado tras varios intentos. Podés reintentar la consulta o actualizar el panel.",
-          {
-            recoverable: true,
-            showRefresh: true,
-            actions: actionRow,
-            closeButton: close,
-            submitButton: retry,
-          },
+          { recoverable: true, showRefresh: true, submitButton: retry },
+          retry,
         );
-        panel.replaceChildren(heading, mutation.feedback, actionRow);
         return;
       }
-      clearPollTimer();
-      view = "error";
-      const actionRow = actions(close);
-      mutation.setError(
+      renderTerminal(
+        "error",
+        "error",
         "No se pudo confirmar el estado. Actualizá el panel y revisá el PR antes de repetir la acción.",
-        { recoverable: false, showRefresh: true, actions: actionRow, closeButton: close },
+        { recoverable: false, showRefresh: true },
       );
-      panel.replaceChildren(heading, mutation.feedback, actionRow);
     }
   }
   showDetail("Resolver conflictos", panel);
