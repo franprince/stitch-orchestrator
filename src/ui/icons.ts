@@ -3,6 +3,16 @@ import { projects } from "./art";
 
 // Reuse the same stroke icons in the HTML and in rows created on the client.
 const paths = {
+  tasks: "M9 5h11v16H4V5h4 M9 3h6v4H9z M8 14l3 3 5-6",
+  gear: "m9 3 .8-1h4.4L15 5l2 1 3-1 2 4-2.5 2v2L22 15l-2 4-3-1-2 1-.8 3H9.8L9 19l-2-1-3 1-2-4 2.5-2v-2L2 9l2-4 3 1 2-1z M15.5 12a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0",
+  panel: "M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1ZM9 4v16",
+  menu: "M3 6h18M3 12h18M3 18h18",
+  bell: "M5.5 9a6.5 6.5 0 1 1 13 0c0 5 1 6 2 8h-17c1-2 2-3 2-8M10 20q2 3 4 0",
+  sun: "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2",
+  moon: "M20.8 14A9 9 0 0 1 10 3a9 9 0 1 0 10.8 11Z",
+  cpu: "M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3",
+  spinner: "M12 2a10 10 0 0 1 0 20M8 21l-2-1M3 17l-.8-2M2 11l.5-2M4.5 6 6 4.5M9 2.5l.5-.2",
+
   loops:
     "M12 12C9 7 7.5 6 5.5 6a6 6 0 0 0 0 12C10 18 14 6 18.5 6a6 6 0 0 1 0 12C16.5 18 15 17 12 12Z",
   play: "M6 4l14 8-14 8z",

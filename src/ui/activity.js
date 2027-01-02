@@ -83,6 +83,7 @@
       const pause = worker.state === "paused" || (item.paused ?? paused(item.repo));
       const warning = pause ? "En pausa" : item.stale ? "Sin actualizar" : "";
       const operation = {
+        at: item.updated || item.started || item.at || 0,
         repo: item.repo,
         title: warning || title,
         detail: warning ? [title, detail].filter(Boolean).join(" · ") : detail,
@@ -437,6 +438,7 @@
       status.title = status.textContent = brief.textContent = offlineText;
       if (summary) summary.textContent = offlineText;
       if (!last) {
+        activityBoard.workspace?.renderActivity([]);
         for (const { primary, more } of activityBoard.rows.values())
           primary.textContent = more.textContent = "Actividad no disponible";
         return;
@@ -466,6 +468,7 @@
       }
     }
     updateLog(operations);
+    activityBoard.workspace?.renderActivity(operations, capacity);
     if (overview()) {
       renderCapacity(capacity);
       for (const [repo, { primary, more }] of activityBoard.rows) {

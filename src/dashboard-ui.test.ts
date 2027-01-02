@@ -319,6 +319,7 @@ async function tasksView(
   rows: any[],
   {
     rollout,
+    dependabot,
     loops = [],
     background = [],
     batches = [],
@@ -410,6 +411,7 @@ async function tasksView(
     data: {
       quota: { busySeconds: 30, usedTurns: 1, parallelBatches: 4 },
       prRepos: ["app", "idle"],
+      dependabot,
       rollout,
     },
     document: { hidden: false, activeElement: null },
@@ -443,6 +445,7 @@ async function tasksView(
     plural: (n: number, one: string, many: string) => (n === 1 ? one : many),
     timeOfDay,
     dependabotStates: {},
+    formatDependabotReason: (item: { reason: string }) => item.reason,
     captureFocusTarget: () => null,
     restoreFocusIfUnfocused() {},
     setTimeout: (fn: () => void) => timers.push(fn),
@@ -485,11 +488,14 @@ async function tasksView(
       for (const listener of activityBoard.listeners) listener(activityBoard);
     },
     text: () => clean(view),
-    lane: (name: string) => clean(find((n) => n.id === "task-lane-" + name)[0]),
+    byState: (name: string) =>
+      find((n) => n.dataset.state === name)
+        .map(clean)
+        .join(" "),
     rows: () => find((n) => n.className.startsWith("task-row")).map(clean),
     toggleList: (lane = "wait") => {
-      const section = find((n) => n.id === "task-lane-" + lane)[0];
-      find((n) => n.className.includes("task-more"), section)[0].click();
+      const rows = find((n) => n.dataset.state === lane);
+      rows.flatMap((row) => find((n) => n.className.includes("task-more"), row))[0].click();
     },
     rowNodes: () =>
       find((n) => n.className.startsWith("task-row")).map((row) => ({
@@ -509,6 +515,73 @@ const taskPR = (num: number, status: string, reason: string) => ({
   processing: { status, reason },
 });
 const approved = "Aprobado para integrar en lote. Esperando selección y CI.";
+
+test("the single queue orders grouped work by activity, separates equal PR numbers and retains inline decisions", async () => {
+  const now = Date.now();
+  const view = await tasksView(
+    [
+      {
+        ...taskPR(9, "manual", "Esperando una decisión."),
+        sha: "old",
+        updated: new Date(now - 120000).toISOString(),
+      },
+      {
+        ...taskPR(9, "active", "En revisión"),
+        repo: "idle",
+        sha: "other",
+        updated: new Date(now - 30000).toISOString(),
+      },
+      { ...taskPR(22, "eligible", "En cola"), updated: new Date(now - 240000).toISOString() },
+      { ...taskPR(23, "eligible", "En cola"), updated: new Date(now - 60000).toISOString() },
+      {
+        ...taskPR(8, "blocked", "Sin fecha"),
+        processing: { status: "blocked", reason: "Sin fecha", until: now + 60000 },
+      },
+    ],
+    {
+      loops: [
+        {
+          repo: "idle",
+          title: "Aclarar el cambio",
+          state: "AWAITING_USER_INPUT",
+          updated: now - 90000,
+        },
+        { repo: "app", title: "Pausa local", paused: true, updated: now - 150000 },
+      ],
+      dependabot: {
+        recent: [
+          {
+            repo: "app",
+            pr: 44,
+            status: "blocked",
+            updated: now - 180000,
+            reason: "No se pudo integrar.",
+          },
+        ],
+      },
+    },
+  );
+  expect(view.find((n) => n.className === "card task-lane")).toHaveLength(1);
+  expect(view.text()).not.toContain("Te toca a vos");
+  expect(view.rows()).toMatchObject([
+    expect.stringContaining("idle"),
+    expect.stringContaining("#23 PR #22"),
+    expect.stringContaining("Stitch te hizo una pregunta"),
+    expect.stringContaining("Esperando una decisión."),
+    expect.stringContaining("Está en pausa"),
+    expect.stringContaining("No se pudo integrar. Revisalo en GitHub."),
+    expect.stringContaining("#8"),
+  ]);
+  const keys = () =>
+    view.find((n) => n.className === "task-source flex").map((n) => n.dataset.focusKey);
+  expect(keys()).toContain("task:pr:app:9:old");
+  expect(keys()).toContain("task:pr:idle:9:other");
+  view.state.rows[0].sha = "new";
+  await view.panel.reload();
+  expect(keys()).not.toContain("task:pr:app:9:old");
+  expect(keys()).toContain("task:pr:app:9:new");
+  expect(keys()).toContain("task:pr:idle:9:other");
+});
 
 test("Tareas says what each PR is doing, what holds it and when it resumes", async () => {
   const view = await tasksView(
@@ -530,15 +603,15 @@ test("Tareas says what each PR is doing, what holds it and when it resumes", asy
       background: [{ repo: "app", tasks: 1, pr: 7 }],
     },
   );
-  expect(view.lane("work")).toContain("Stitch escribe código 8 min desde el último avance");
-  expect(view.lane("work")).toContain("#7");
-  expect(view.lane("work")).not.toContain("Vinculada");
-  expect(view.lane("you")).toContain("Cambia pagos Cuando decidas");
-  expect(view.lane("wait")).toContain("Aprobado, espera CI ~30 s próximo intento");
-  expect(view.lane("wait")).toContain("El worker verifica el lote antes de correr el CI.");
-  expect(view.lane("change")).toContain("Espera un commit de Stitch Sin hora");
+  expect(view.byState("work")).toContain("Stitch escribe código 8 min desde el último avance");
+  expect(view.byState("work")).toContain("#7");
+  expect(view.byState("work")).not.toContain("Vinculada");
+  expect(view.byState("you")).toContain("Cambia pagos Cuando decidas");
+  expect(view.byState("wait")).toContain("Aprobado, espera CI ~30 s próximo intento");
+  expect(view.byState("wait")).toContain("El worker verifica el lote antes de correr el CI.");
+  expect(view.byState("change")).toContain("Espera un commit de Stitch Sin hora");
   // Reasons the view does not know are shown as written.
-  expect(view.lane("change")).toContain("Motivo nuevo <b>del worker</b>.");
+  expect(view.byState("change")).toContain("Motivo nuevo <b>del worker</b>.");
   // PRs of one project with the same blocker share a row.
   const waiting = view.rows().filter((row) => row.includes("Espera al #1 Después"));
   expect(waiting).toHaveLength(1);
@@ -570,9 +643,9 @@ test("Tareas joins only the PRs of one batch and lists the rest without a shared
   expect(batch[0].text).toContain("Motivo del segundo.");
   expect(batch[0]).toMatchObject({ loose: false, path: 1 });
   view.toggleList("change");
-  expect(view.lane("change")).toContain("Ver 1 más");
+  expect(view.byState("change")).toContain("Ver 1 más");
   view.toggleList("change");
-  expect(view.lane("change")).toContain("Ver menos");
+  expect(view.byState("change")).toContain("Ver menos");
   const waiting = rows.filter((row) => row.text.includes("#3"));
   expect(waiting).toHaveLength(1);
   expect(waiting[0].text).toContain("3 PRs con el mismo estado");
@@ -592,14 +665,14 @@ test("Tareas updates batch reasons and keeps owners and unlinked tasks separate"
       loops: ["Primera", "Segunda"].map((title) => ({ repo: "app", title, state: "PENDING" })),
     },
   );
-  expect(view.lane("you")).toContain("#2");
-  expect(view.lane("change")).toContain("Inicial");
-  expect(view.lane("wait")).not.toContain("PRs con el mismo estado");
-  expect(view.lane("wait")).toContain("Segunda");
+  expect(view.byState("you")).toContain("#2");
+  expect(view.byState("change")).toContain("Inicial");
+  expect(view.byState("wait")).not.toContain("PRs con el mismo estado");
+  expect(view.byState("wait")).toContain("Segunda");
   view.state.rows[0].processing.reason = "Actualizado";
   await view.timers.shift()?.();
-  expect(view.lane("change")).toContain("Actualizado");
-  expect(view.lane("change")).not.toContain("Inicial");
+  expect(view.byState("change")).toContain("Actualizado");
+  expect(view.byState("change")).not.toContain("Inicial");
 });
 
 test("Tareas can collapse and reopen both short and long waiting lists", async () => {
@@ -628,11 +701,11 @@ test("Tareas reports a closed queue with its latest reopening time", async () =>
   expect(closed.text()).toContain("Hasta 40 min");
   expect(closed.text()).toContain("Espera que termine app. Si no puede, vuelve a las 20:00.");
   expect(closed.text()).toContain("Posponer 1 h");
-  expect(closed.lane("wait")).toContain("40 min como máximo · cola cerrada");
+  expect(closed.byState("wait")).toContain("40 min como máximo · cola cerrada");
   const deploying = await tasksView([taskPR(1, "blocked", approved)], {
     rollout: { ...update, phase: "deploying" },
   });
-  expect(deploying.lane("wait")).toContain("Al actualizarse cola cerrada");
+  expect(deploying.byState("wait")).toContain("Al actualizarse cola cerrada");
   expect(deploying.text()).not.toContain("Posponer 1 h");
   const pending = await tasksView([taskPR(1, "blocked", approved)], {
     rollout: { ...update, phase: "pending", drain: Date.now() + 1_200_000 },
@@ -693,9 +766,9 @@ test("Tareas reads every page and stops polling when it closes", async () => {
   const view = await tasksView(
     Array.from({ length: 60 }, (_, i) => taskPR(i + 1, "eligible", pending)),
   );
-  expect(view.lane("wait")).toContain("Ver 57 más");
+  expect(view.byState("wait")).toContain("Ver 57 más");
   // The reviewer's name comes from the worker's reason.
-  expect(view.lane("wait")).toContain("se lo manda a Claude, que tiene hasta 1 h.");
+  expect(view.byState("wait")).toContain("se lo manda a Claude, que tiene hasta 1 h.");
   expect(view.requests).toHaveLength(2);
   expect(view.requests.some((r) => r.startsWith("/dashboard/activity"))).toBe(false);
   view.timers.shift()?.();
@@ -756,7 +829,7 @@ test("Tareas shows Reintentar on feed failure, disables while loading, and recov
   await Bun.sleep(5);
   expect(retryBtn()).toBeUndefined();
   expect(view.text()).not.toContain("Sin conexión");
-  expect(view.lane("wait")).toContain("#1");
+  expect(view.byState("wait")).toContain("#1");
 });
 
 test("Tareas toggles Ver N más to Ver menos and back while preserving focus key and connector math", async () => {
@@ -778,8 +851,8 @@ test("Tareas toggles Ver N más to Ver menos and back while preserving focus key
   expect(focusKey).toMatch(/^task:more:/);
   expect(toggleBtn().attrs["aria-expanded"]).toBe("false");
   expect(mergeSvg().children).toHaveLength(3);
-  expect(view.lane("wait")).not.toContain("#4");
-  expect(view.lane("wait")).not.toContain("#5");
+  expect(view.byState("wait")).not.toContain("#4");
+  expect(view.byState("wait")).not.toContain("#5");
 
   // Expanding shows all 5 PRs plus Ver menos with the same focusKey and 5 merge paths.
   toggleBtn().onclick();
@@ -787,8 +860,8 @@ test("Tareas toggles Ver N más to Ver menos and back while preserving focus key
   expect(toggleBtn().dataset.focusKey).toBe(focusKey);
   expect(toggleBtn().attrs["aria-expanded"]).toBe("true");
   expect(mergeSvg().children).toHaveLength(5);
-  expect(view.lane("wait")).toContain("#4");
-  expect(view.lane("wait")).toContain("#5");
+  expect(view.byState("wait")).toContain("#4");
+  expect(view.byState("wait")).toContain("#5");
 
   // Collapsing returns to 3 PRs plus Ver 2 más and 3 merge paths.
   toggleBtn().onclick();
@@ -796,8 +869,8 @@ test("Tareas toggles Ver N más to Ver menos and back while preserving focus key
   expect(toggleBtn().dataset.focusKey).toBe(focusKey);
   expect(toggleBtn().attrs["aria-expanded"]).toBe("false");
   expect(mergeSvg().children).toHaveLength(3);
-  expect(view.lane("wait")).not.toContain("#4");
-  expect(view.lane("wait")).not.toContain("#5");
+  expect(view.byState("wait")).not.toContain("#4");
+  expect(view.byState("wait")).not.toContain("#5");
 });
 
 test("Tareas reload() bypasses the 5-second throttle and resets the 10-second polling timer", async () => {
@@ -1480,7 +1553,7 @@ test("Tareas forwards repo filter, caches per-page ETags across 304s, invalidate
   expect(view.requests).toEqual(["/dashboard/prs?category=open&pageSize=50&page=0&repo=app"]);
   expect(view.requestHeaders).toEqual([null]);
   expect(view.jsonParses()).toBe(1);
-  expect(view.lane("wait")).toContain("#1");
+  expect(view.byState("wait")).toContain("#1");
 
   // Repeat poll sends If-None-Match and receives 304 with 0 additional JSON parses.
   view.timers.shift()?.();
@@ -1496,7 +1569,7 @@ test("Tareas forwards repo filter, caches per-page ETags across 304s, invalidate
   expect(view.requests[2]).toBe("/dashboard/prs?category=open&pageSize=50&page=0&repo=idle");
   expect(view.requestHeaders[2]).toBeNull();
   expect(view.jsonParses()).toBe(2);
-  expect(view.lane("wait")).toContain("#10");
+  expect(view.byState("wait")).toContain("#10");
 
   // Switching to all repos fetches 2 pages, then shrinking to 1 page invalidates page 1's ETag.
   view.repoEl.value = "";

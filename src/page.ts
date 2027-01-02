@@ -1,7 +1,7 @@
 import { reviewHelp } from "./review/ui/help";
-import { antenna, avatar, rocket } from "./ui/art";
+import { avatar, rocket } from "./ui/art";
 import { brand, dashboardAssets, frame, gatePage } from "./ui/frame";
-import { icon, symbols } from "./ui/icons";
+import { icon } from "./ui/icons";
 import type { DashboardSnapshot } from "./ui/snapshot";
 
 export function loginPage(
@@ -42,13 +42,24 @@ export function errorPage(
 
 const compact = (html: string) => html.replace(/>\n[ \t]+</g, "><").replace(/\n[ \t]+/g, "\n");
 
-const navigation = compact(`<nav aria-label="Panel">
-  <a href="#resumen">${icon("dashboard")}Resumen</a>
-  <a href="#tareas">${icon("layers")}Tareas</a>
-  <a href="#loops">${icon("loops")}Loops</a>
-  <a href="#prs">${icon("pull")}Pull requests</a>
-  <a href="#releases">${icon("rocket")}Releases</a>
-</nav>`);
+const navigation = compact(`<aside id="sidebar">
+  <div class="side-brand flex"><a class="home" href="#resumen" aria-label="Stitch Orchestrator · Resumen">${brand}</a>
+  <button class="quiet" id="close-nav" aria-label="Cerrar navegación">${icon("close")}</button></div>
+  <nav aria-label="Panel">
+    <a href="#resumen" title="Resumen">${icon("dashboard")}<span>Resumen</span></a>
+    <a href="#tareas" title="Tareas">${icon("tasks")}<span>Tareas</span></a>
+    <a href="#prs" title="Pull requests">${icon("pull")}<span>Pull requests</span><small id="sidebar-count"></small></a>
+    <a href="#loops" title="Loops">${icon("refresh")}<span>Loops</span></a>
+    <a href="#releases" title="Releases">${icon("rocket")}<span>Releases</span></a>
+  </nav>
+  <div id="scope-links"></div>
+  <button id="worker" aria-haspopup="dialog">
+    <span class="flex">${icon("cpu")}Worker<span class="dot"></span></span>
+    <span id="worker-meter" aria-hidden="true"></span>
+    <span class="flex"><span id="worker-label"></span><span id="worker-used"></span></span>
+  </button>
+  <a href="#configuracion" id="settings-link" title="Configuración">${icon("gear")}<span>Configuración</span></a>
+</aside>`);
 
 const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
   <aside class="card">
@@ -56,7 +67,6 @@ const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
       <h2>Loops por proyecto</h2>
       <p id="loop-capacity"></p>
       <p id="loop-metric"></p>
-      <button type="button" id="loop-import" class="btn" aria-haspopup="dialog" hidden>${icon("dashboard")}Elegir repositorios</button>
     </div>
     <div id="loop-groups"></div>
     <select id="loop-select" aria-label="Loop"></select>
@@ -300,7 +310,7 @@ const help = compact(`<dialog id="help" aria-labelledby="guide">
         <div class="help-cards">
           <article class="help-card" data-help-item>
             <h4>Actividad por proyecto y panel</h4>
-            <p>En <strong>Resumen</strong>, usá <strong>Mostrar detalle</strong> u <strong>Ocultar detalle</strong> para desplegar o plegar las tarjetas de proyectos (en teléfonos empieza plegada con un resumen en línea y el navegador recuerda tu elección entre visitas). Con el detalle visible, elegí una tarjeta para ver la actividad del proyecto y sus accesos debajo de todas las tarjetas; elegí otra para cambiar el detalle o volvé a pulsar la misma para cerrarlo. Los contadores abren las colas de Stitch. <strong>Merges en GitHub</strong> incluye todos los PRs fusionados en los proyectos seleccionados, también los de otras ramas, herramientas y forks. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
+            <p>En <strong>Resumen</strong>, usá <strong>Mostrar detalle</strong> u <strong>Ocultar detalle</strong> para desplegar o plegar la lista de proyectos. El navegador recuerda tu elección. Elegí una fila para ver la actividad y los accesos del proyecto. Volvé a pulsarla para cerrar el detalle. Los contadores abren las colas de Stitch. En <strong>Configuración</strong> podés elegir el tema y abrir los ajustes. Buscá secciones, proyectos y PRs abiertos dentro de la selección con Ctrl o ⌘ + K. <strong>Merges en GitHub</strong> incluye todos los PRs fusionados en los proyectos seleccionados, también los de otras ramas, herramientas y forks. <strong>Actualizar panel</strong> renueva los datos del proyecto.</p>
           </article>
           <article class="help-card" data-help-item>
             <h4>Configuración de revisores y límites</h4>
@@ -381,7 +391,7 @@ const help = compact(`<dialog id="help" aria-labelledby="guide">
         <header class="help-panel-head">
           <span class="help-topic-badge" aria-hidden="true">PRs e integración</span>
           <h3>PRs e integración</h3>
-          <p class="help-lead">Seguí cada PR hasta develop y main. En Tareas solo se unen PRs de un lote activo.</p>
+          <p class="help-lead">Seguí cada PR hasta develop y main. En Tareas, la cola se ordena por actividad reciente. Abrí cada PR para revisar sus acciones. Se agrupan los PRs del mismo lote y las esperas con un motivo común.</p>
         </header>
         <div class="help-cards">
           <article class="help-card" data-help-item>
@@ -463,7 +473,7 @@ const help = compact(`<dialog id="help" aria-labelledby="guide">
           </article>
           <article class="help-card" data-help-item>
             <h4>Integrados, sin integrar y curvas</h4>
-            <p>En <strong>PRs de Stitch → Integrados</strong> aparecen los PRs de Stitch fusionados en GitHub o integrados junto con otros PRs para el mismo SHA. Para consultar todos los merges, abrí <strong>Resumen → Merges en GitHub</strong>. El resto queda en <strong>Sin integrar</strong>. Tocá una tarjeta para filtrar y volvé a tocarla para quitar el filtro. Un PR puede figurar en varias categorías.</p>
+            <p>En <strong>Pull requests → Integrados</strong> aparecen los PRs de Stitch fusionados en GitHub o integrados junto con otros PRs para el mismo SHA. Para consultar todos los merges, abrí <strong>Resumen → Merges en GitHub</strong>. El resto queda en <strong>Sin integrar</strong>. Tocá una tarjeta para filtrar y volvé a tocarla para quitar el filtro. Un PR puede figurar en varias categorías.</p>
             <p>Las curvas agrupan los PRs de cada categoría por su última actualización en Buenos Aires, desde la más antigua disponible hasta hoy. Si el historial supera los 28 días, cada punto agrupa varios días. Los PRs sin fecha solo cuentan en el total.</p>
           </article>
         </div>
@@ -502,19 +512,28 @@ export function dashboardPage(
   const csrf = '<input type="hidden" name="csrf" value="' + data.csrf + '">';
   return frame(
     "Panel",
-    `${symbols}
+    `<div id="dashboard-shell">
+${navigation}
+<dialog id="navigation-drawer" aria-label="Navegación"></dialog>
+<div class="dashboard-main">
 ${compact(`<header class="top">
   <div class="wrap flex">
-    <a class="home" href="#resumen">${brand}</a>
-    ${navigation}
+    <button class="quiet" id="menu-button" aria-label="Mostrar navegación" aria-controls="sidebar">${icon("panel")}${icon("menu")}</button>
+    <label class="picker btn">${icon("layers")}<span id="repo-label">Todos los proyectos</span>${icon("down")}
+        <select id="repo" aria-label="Proyecto"><option value="">Todos los proyectos</option></select>
+      </label>
+
     <div class="account flex">
-      ${preview ? '<span class="demo" title="Datos de ejemplo">Demo</span>' : ""}
-      <button class="flex" id="worker" aria-haspopup="dialog">${antenna}<span id="worker-label"></span></button>
+      <button class="flex" id="quick-search" aria-keyshortcuts="Control+k Meta+k" aria-label="Buscar en el panel" aria-haspopup="dialog">${icon("search")}<span>Buscar…</span><kbd>Ctrl K</kbd></button>
+      <button class="quiet" id="theme" aria-label="Cambiar tema"></button>
+      <button class="quiet" data-log aria-haspopup="dialog" aria-label="Actividad reciente" title="Actividad reciente">${icon("bell")}</button>
       <button class="quiet" data-help data-help-topic="auto" aria-haspopup="dialog" title="Cómo funciona Stitch" aria-label="Ayuda">${icon("help")}</button>
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
           <strong>${owner}</strong>
+          <a href="#configuracion">${icon("gear")}Configuración</a>
+          <button id="account-theme" type="button"></button>
           <button type="button" id="account-service" aria-haspopup="dialog">${icon("pulse")}Estado del servicio</button>
           <a href="/">${icon("pulse")}<span>Salud pública</span>${icon("external")}</a>
           <form action="/dashboard/logout" method="post">${csrf}<button>${icon("logout")}Salir</button></form>
@@ -530,17 +549,19 @@ ${compact(`  <div id="notice-live" class="sr-only">
   </div>
   <div id="notice" class="flex" hidden><span></span>${close}</div>
   <section class="hero" id="hero">
+    <canvas id="sky" aria-hidden="true"></canvas>
     <div class="intro">
       <h1 id="title">Resumen</h1>
-      <button class="flex" id="refresh" title="Actualizar datos del panel">${icon("refresh")}<span id="stamp"></span></button>
-      <span id="metric-period" hidden></span>
+      <p id="view-description"></p>
+      <div class="flex hero-status"><button class="flex" id="hero-worker" aria-haspopup="dialog"></button>
+      <button class="flex" id="refresh" aria-label="Actualizar panel" aria-describedby="stamp" title="Actualizar datos del panel">${icon("refresh")}<span id="stamp"></span></button>
+      <span id="metric-period" hidden></span></div>
     </div>
     <div class="actions flex">
-      <label class="picker btn">${icon("layers")}<span id="repo-label">Todos los proyectos</span>${icon("down")}
-        <select id="repo" aria-label="Proyecto"><option value="">Todos los proyectos</option></select>
-      </label>
+      <div class="flex" id="view-actions"></div>
+      <button type="button" id="loop-import" class="btn primary" aria-haspopup="dialog" hidden>${icon("plus")}Elegir repositorios</button>
       <button class="btn primary" id="new" aria-haspopup="dialog" hidden>${icon("plus")}Crear release</button>
-      <button class="btn" id="loop-settings" aria-haspopup="dialog" hidden>${icon("filters")}Configuración</button>
+      <button class="btn" id="loop-settings" aria-haspopup="dialog" hidden>${icon("filters")}Ajustes del proyecto</button>
     </div>
   </section>
   <section id="metrics" aria-label="Filtrar pull requests" aria-describedby="metric-period" hidden></section>
@@ -550,7 +571,11 @@ ${compact(`  <div id="notice-live" class="sr-only">
     <button type="button" class="text-link" data-log aria-haspopup="dialog">${icon("clock")}Registro</button>
   </div>
   <section id="overview" aria-labelledby="overview-title" hidden>
-    <div id="live-work" data-collapsed="false">
+    <div class="card" id="overview-metrics"></div>
+    <div id="dashboard-grid">
+      <div class="dash-stack">
+        <section class="card" id="queue-preview" aria-label="Cola de trabajo"></section>
+    <div id="live-work" class="card" data-collapsed="false">
       <div class="board-head flex">
         <h2 id="overview-title" class="flex"><span class="dot"></span>Proyectos</h2>
         <button type="button" class="quiet" data-help data-help-topic="resumen" aria-label="Cómo leer la actividad por proyecto" aria-haspopup="dialog">${icon("info")}</button>
@@ -567,6 +592,16 @@ ${compact(`  <div id="notice-live" class="sr-only">
         <div id="project-board"></div>
       </div>
     </div>
+      </div>
+      <div class="dash-stack">
+        <section class="card" id="recent-activity">
+          <div class="panel-title flex"><h2>Actividad reciente</h2>${icon("pulse")}</div>
+          <div id="recent-items"><p class="quick-hint">Consultando actividad…</p></div>
+          <button type="button" class="text-link" data-log aria-haspopup="dialog">Ver toda la actividad ${icon("arrow")}</button>
+        </section>
+        <section class="card" id="merge-chart"></section>
+      </div>
+    </div>
     <section class="flex" id="summary" aria-label="Pull requests de Stitch" hidden>
       <button id="open-pr" class="text-link" title="Ver PRs abiertos de Stitch"></button>
       <div id="pr-overview"></div>
@@ -574,6 +609,8 @@ ${compact(`  <div id="notice-live" class="sr-only">
       <button id="integration-pr" class="text-link" hidden></button>
     </section>
   </section>`)}
+  <section id="settings-view" hidden></section>
+  <section id="loop-cards" aria-label="Proyectos de Loops" hidden></section>
   ${loops}
   <section id="tasks-view" aria-label="Tareas" hidden></section>
   ${flow}
@@ -584,10 +621,10 @@ ${compact(`  <div id="overview-schedule" class="flex" hidden>
   </div>`)}
   ${releases}
   <footer class="bottom flex">
-    <span>Stitch Orchestrator</span>
+    <span>Stitch Orchestrator ${preview ? '<span class="demo">Demo</span>' : ""}</span>
     <button class="text-link" data-help data-help-topic="auto" aria-haspopup="dialog">Cómo funciona ${icon("help")}</button>
   </footer>
-</main>
+</main></div></div>
 ${help}
 <dialog id="detail" aria-labelledby="detail-title">
   <div class="dialog-header">

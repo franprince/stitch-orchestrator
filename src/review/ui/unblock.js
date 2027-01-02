@@ -182,7 +182,7 @@ function unblockDialog(rows) {
   const check = () => Object.assign(el("input"), { type: "checkbox" });
   const actions = (...controls) => div("dialog-actions flex", ...controls);
   const prName = (r) => r.repo + " #" + r.num;
-  const prKey = (r) => r.repo + "#" + r.num;
+  const prKey = (r) => r.repo + "#" + r.num + ":" + r.sha;
   const prCount = (n) => n + (n === 1 ? " PR" : " PRs");
   const activeGithubRetryAt = () =>
     typeof githubRestRetryAt === "function"
@@ -217,8 +217,20 @@ function unblockDialog(rows) {
   function selected() {
     return choices.filter(({ input }) => input.checked && !input.disabled).map(({ task }) => task);
   }
+  const clear = button(
+    "btn",
+    "Limpiar selección",
+    () => {
+      for (const { input } of choices) input.checked = false;
+      for (const update of updateGroups) update();
+      close.focus();
+    },
+    "Limpiar selección",
+  );
+  const updateGroups = [];
   function count() {
     const n = selected().length;
+    clear.disabled = !n;
     next.disabled = !n;
     next.textContent = n ? "Continuar con " + prCount(n) : "Continuar";
   }
@@ -244,6 +256,7 @@ function unblockDialog(rows) {
       all.indeterminate = n > 0 && !all.checked;
       count();
     }
+    updateGroups.push(update);
     all.onchange = () => {
       for (const { input } of items) input.checked = all.checked && !input.disabled;
       update();
@@ -338,7 +351,7 @@ function unblockDialog(rows) {
         "Astra reevaluará cada PR por separado. Opus verificará los cambios antes del CI. Los que requieren inspección seguirán sin merge automático.",
       ),
     );
-  picker.append(actions(close, next));
+  picker.append(actions(close, clear, next));
   function choose() {
     const retryAt = activeGithubRetryAt();
     if (retryAt > 0 && typeof githubRestCallout === "function") {

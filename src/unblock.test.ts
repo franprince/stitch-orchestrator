@@ -46,14 +46,14 @@ function fixture(manual: number[] = []) {
     [],
     new GitHubLogin({ client: "test", key: "test", owner: "42" }),
   );
-  function save(num: number, conflict = false) {
+  function save(num: number, conflict = false, head = sha(num)) {
     worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES (?,?,?)", [
       repo,
       num,
       JSON.stringify({
         repo,
         num,
-        sha: sha(num),
+        sha: head,
         state: "OPEN",
         base: "develop",
         updated: "2026-12-18",
@@ -152,6 +152,16 @@ function fixture(manual: number[] = []) {
   }
   return { panel, worker, calls, writes, client, row, run, task, save };
 }
+
+test("a changed head during confirmation invalidates a bulk close without writing to GitHub", async () => {
+  const { task, save, run, writes, worker } = fixture();
+  const confirmation = task(13, "discard");
+  save(13, false, sha(999));
+  const result = await run([confirmation]);
+  expect(result.get(13).result).toBe("error");
+  expect(writes).toEqual([]);
+  expect(worker.requests.pending(repo)).toEqual([]);
+});
 
 test("bulk reassessment keeps manual PRs separate from discard and skips newly conflicting heads", async () => {
   const { calls, client, run, row, save, task, worker, writes } = fixture([12, 14]);
@@ -796,6 +806,28 @@ function dialogHarness(
     findAll,
   };
 }
+
+test("clear selection resets every unblock group and disables continuation", () => {
+  const { row } = fixture();
+  const h = dialogHarness(async () => Response.json({}), { csrf: "initial" });
+  h.client.unblockDialog([row(11), row(12)]);
+  const panel = h.getPanel();
+  const boxes = h.findAll(panel, (n) => n.tag === "input" && n.type === "checkbox");
+  const clear = h.findAll(
+    panel,
+    (n) => n.tag === "button" && n.textContent === "Limpiar selección",
+  )[0];
+  const next = h.findAll(panel, (n) => n.tag === "button" && n.className.includes("primary"))[0];
+  for (const input of boxes) {
+    input.checked = true;
+    input.onchange?.();
+  }
+  expect(next.disabled).toBeFalse();
+  clear.onclick?.();
+  expect(boxes.every((input) => !input.checked && !input.indeterminate)).toBeTrue();
+  expect(next.disabled).toBeTrue();
+  expect(clear.disabled).toBeTrue();
+});
 
 test("switching group dropdown preserves still-eligible selections and shows inline notice for cleared rows", () => {
   const { row } = fixture();
@@ -2080,6 +2112,46 @@ test("in-place retry after manual stop retries queued PRs while skipping complet
   expect((rowsDom[2]!.children[1] as { textContent: string }).textContent).toBe("Astra en cola");
   expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
     "Cerrar",
+  ]);
+});
+
+test("a retry keeps the confirmed repository and head when two repos share a PR number", async () => {
+  const { row } = fixture();
+  const first = row(12);
+  const second = { ...first, repo: "other", sha: sha(77) };
+  const calls: string[][] = [];
+  const h = dialogHarness(
+    async (_path, { body }) => {
+      calls.push(["repo", "pr", "sha"].map((key) => body.get(key) ?? ""));
+      return calls.length === 1
+        ? new Response("stale", { status: 409 })
+        : Response.json({ result: "queued" });
+    },
+    { csrf: "initial" },
+  );
+  h.client.unblockDialog([first, second]);
+  const panel = h.getPanel();
+  const select = () => {
+    for (const input of h.findAll(panel, (n) => n.tag === "input")) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  };
+  const primary = () =>
+    h.findAll(panel, (n) => n.tag === "button" && n.className.includes("primary"))[0];
+  select();
+  primary().onclick?.();
+  select();
+  await primary().onclick?.();
+  const retry = h.findAll(
+    panel,
+    (n) => n.tag === "button" && n.textContent === "Reintentar pendientes (1)",
+  )[0];
+  await retry.onclick?.();
+  expect(calls).toEqual([
+    [first.repo, "12", first.sha],
+    [second.repo, "12", second.sha],
+    [first.repo, "12", first.sha],
   ]);
 });
 

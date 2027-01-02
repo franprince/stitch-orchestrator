@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Playwright audit verifying 44x44px mobile touch targets and zero overflow across all 5 views."""
+"""Playwright audit verifying 44x44px mobile touch targets and zero overflow across all 6 views."""
 
 from __future__ import annotations
 
@@ -22,15 +22,16 @@ VIEWS = [
     ("releases", "#releases"),
     ("loops", "#loops"),
     ("tareas", "#tareas"),
+    ("configuracion", "#configuracion"),
 ]
 
 REQUIRED_SELECTORS: dict[str, list[str]] = {
     "resumen": [
-        "a.home",
-        "nav a",
+        "#menu-button",
+        "#quick-search",
         "#account summary",
         "#refresh",
-        ".actions .btn",
+        "#queue-preview .queue-item",
         "#pr-overview .queue-count",
         "#search",
     ],
@@ -49,6 +50,7 @@ REQUIRED_SELECTORS: dict[str, list[str]] = {
         ".loop-filters button",
         ".loop-row input",
     ],
+    "configuracion": ["#settings-view .view-tabs button", ".preference .btn"],
     "tareas": [
         ".task-source",
     ],
@@ -82,6 +84,10 @@ AUDIT_JS = """
       });
     }
   }
+  // A badge can clip inside its grid cell without widening the page.
+  const clippedStatuses = Array.from(document.querySelectorAll('#queue-preview .queue-state, #queue-preview .queue-state span'))
+    .filter(el => el.clientWidth > 0 && el.scrollWidth > el.clientWidth)
+    .map(el => el.textContent);
   const searchInputs = Array.from(document.querySelectorAll('.search input')).filter((el) => {
     const s = window.getComputedStyle(el);
     const r = el.getBoundingClientRect();
@@ -96,6 +102,7 @@ AUDIT_JS = """
     overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
     small,
     smallFonts,
+    clippedStatuses,
   };
 }
 """
@@ -164,11 +171,19 @@ def main() -> int:
                                 f"{vp_w}x{vp_h} [{name}] undersized {item['w']}x{item['h']} "
                                 f"<{item['tag']}{item['id']}{item['cls']}> {item['text']!r}"
                             )
+                    if res["clippedStatuses"]:
+                        view_failures.append(
+                            f"{vp_w}x{vp_h} [{name}] clipped queue status: {res['clippedStatuses']}"
+                        )
                     if res["smallFonts"]:
                         view_failures.append(
                             f"{vp_w}x{vp_h} [{name}] mobile .search input font-size < 16px: {res['smallFonts']}"
                         )
-                    for sel in REQUIRED_SELECTORS.get(name, []):
+                    selectors = REQUIRED_SELECTORS.get(name, [])
+                    if name == "resumen":
+                        page.click("#menu-button")
+                        selectors = [*selectors, "#close-nav", "a.home", "nav a", ".scope-link"]
+                    for sel in selectors:
                         matches = page.eval_on_selector_all(
                             sel,
                             """(els, minPx) => els
@@ -193,6 +208,8 @@ def main() -> int:
                             view_failures.append(
                                 f"{vp_w}x{vp_h} [{name}] selector below {MIN_TOUCH_PX}px: {sel} -> {matches}"
                             )
+                    if name == "resumen":
+                        page.click("#close-nav")
                     failures.extend(view_failures)
                     status = "FAIL" if view_failures else "OK"
                     print(
@@ -207,7 +224,7 @@ def main() -> int:
             for f in failures:
                 print(" -", f, file=sys.stderr)
             return 1
-        print("All 5 mobile views passed 44x44px touch target and zero-overflow checks.")
+        print("All 6 mobile views passed 44x44px touch target and zero-overflow checks.")
         return 0
     finally:
         if proc is not None:
