@@ -84,15 +84,17 @@ async function runUnblock(tasks, current, report, options = {}) {
   let stopped = false;
   let aborted = false;
   let rateLimited = false;
+  const drainRemaining = (queuedPayload, pendingPayload) => {
+    for (const other of queue) report(other, { ...queuedPayload });
+    for (const other of pending) report(other.task, { ...pendingPayload });
+  };
   while (current() && (queue.length || pending.length)) {
     if (shouldStop()) {
       stopped = true;
-      for (const other of queue) report(other, { result: "stopped", unsent: true });
-      for (const other of pending)
-        report(other.task, {
-          result: "stopped",
-          error: "Detenido. Consultá el estado desde el PR.",
-        });
+      drainRemaining(
+        { result: "stopped", unsent: true },
+        { result: "stopped", error: "Detenido. Consultá el estado desde el PR." },
+      );
       break;
     }
     const poll = pending.length && (!queue.length || pending.length >= 3);
@@ -109,16 +111,16 @@ async function runUnblock(tasks, current, report, options = {}) {
       if (state.result === "session_expired") {
         sessionExpired = true;
         report(task, state);
-        for (const other of queue)
-          report(other, {
+        drainRemaining(
+          {
             result: "session_expired",
             error: "Sin enviar. Tu sesión venció; iniciá sesión de nuevo.",
-          });
-        for (const other of pending)
-          report(other.task, {
+          },
+          {
             result: "session_expired",
             error: "Tu sesión venció. Consultá el estado desde el PR tras iniciar sesión.",
-          });
+          },
+        );
         break;
       }
       if (state.result === "rate_limited") {
@@ -152,19 +154,19 @@ async function runUnblock(tasks, current, report, options = {}) {
         error:
           "Sin confirmación. Revisá el panel y GitHub antes de repetir. (Excluido del reintento automático)",
       });
-      for (const other of queue)
-        report(other, {
+      drainRemaining(
+        {
           result: "error",
           aborted: true,
           unsent: true,
           error: "Sin enviar · listo para reintentar",
-        });
-      for (const other of pending)
-        report(other.task, {
+        },
+        {
           result: "error",
           aborted: true,
           error: "Consultá el estado desde el PR.",
-        });
+        },
+      );
       break;
     }
   }
