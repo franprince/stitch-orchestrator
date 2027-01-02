@@ -275,13 +275,16 @@ const titleFor = () =>
   diagnostics()
     ? "Diagnóstico de integraciones"
     : {
-        "#prs": "PRs de Stitch",
+        "#prs": "Pull requests",
+        "#configuracion": "Configuración",
         "#releases": "Releases",
         "#loops": "Loops",
         "#tareas": "Tareas",
       }[section()] || "Resumen";
 const overview = () =>
-  !diagnostics() && !tasksView() && !["#prs", "#releases", "#loops"].includes(section());
+  !diagnostics() &&
+  !tasksView() &&
+  !["#prs", "#releases", "#loops", "#configuracion"].includes(section());
 const emptySummary = { open: 0, unassigned: 0, integrated: 0, onHold: 0, integratedBatches: 0 };
 let page = 0;
 let listPages = 1;
@@ -1117,7 +1120,7 @@ function buildViewUrl(activeFilters) {
   set("repo", pendingRepo || (activeFilters ? activeFilters.repo : $("repo").value));
   const hash = location.hash || "";
   const inLoops = hash === "#loops";
-  const inWorkspace = hash !== "#releases" && !inLoops && !tasksView();
+  const inWorkspace = hash !== "#releases" && hash !== "#configuracion" && !inLoops && !tasksView();
   if (inWorkspace) {
     const groups = diagnostics() && !loose;
     const integrated = hash === integratedHash;
@@ -1146,7 +1149,10 @@ function syncUrl(activeFilters) {
   if (typeof history === "undefined") return;
   const target = buildViewUrl(activeFilters);
   const current = "/dashboard" + (location.search || "") + (location.hash || "");
-  if (target !== current) history.replaceState(null, "", target);
+  // Hash links create unmarked entries. A marked entry revisited with Back or
+  // Forward already carries its own project, filters and page.
+  if (target !== current || history.state?.dashboard !== target)
+    history.replaceState({ dashboard: target }, "", target);
 }
 function setSelectValue(id, value) {
   if (!value) return;
@@ -1158,7 +1164,7 @@ function hydrateFromUrl(urlParams) {
   const repoParam = urlParams.get("repo");
   if (repoParam && data.prRepos.includes(repoParam)) pendingRepo = repoParam;
   const hash = location.hash || "";
-  if (hash === "#releases" || tasksView()) return;
+  if (hash === "#releases" || hash === "#configuracion" || tasksView()) return;
   if (hash === "#loops") {
     loopPanel.hydrateUrl(urlParams);
     return;
@@ -1888,7 +1894,6 @@ function renderProjectBoard(repos) {
     return head;
   });
   const board = $("project-board");
-  const scrollLeft = board.firstElementChild?.scrollLeft || 0;
   const strip = div(
     "project-cards",
     ...(cards.length ? cards : [div("empty", "No hay proyectos habilitados.")]),
@@ -1896,8 +1901,8 @@ function renderProjectBoard(repos) {
   const expanded = scope && scope !== activityBoard.scope ? scope : activityBoard.expanded;
   showProjectDetail(activityBoard.rows.has(expanded) ? expanded : null);
   board.replaceChildren(strip, ...Array.from(activityBoard.rows.values(), (entry) => entry.panel));
-  strip.scrollLeft = scrollLeft;
   activityBoard.scope = scope;
+  activityBoard.workspace?.projectTable(repos);
   activityBoard.refresh?.();
   const offset = previousRows.get(expanded)?.more.scrollTop;
   if (activityBoard.expanded && offset) activityBoard.rows.get(expanded).more.scrollTop = offset;
@@ -2151,6 +2156,7 @@ function renderListPage(groups, result, filtered, unassigned) {
 
   if (overview()) {
     renderMerges(result, filtered || !!$("search").value.trim());
+    activityBoard.workspace?.renderMergesPanel(result, filtered || !!$("search").value.trim());
   } else if (combined) {
     $("list").replaceChildren(...overviewRows(result));
   } else if (total) {
@@ -2464,7 +2470,10 @@ async function displayList(prefetched) {
       prevBtn.disabled = page === 0;
       nextBtn.disabled = page + 1 >= listPages;
       pendingListState = committedListState;
-      if (repoChanged) display(undefined, true);
+      if (repoChanged) {
+        display(undefined, true);
+        if (overview()) activityBoard.workspace?.restoreMerges();
+      }
       updatePressed();
       syncListToolbar(
         diagnostics() && !loose,
@@ -2474,6 +2483,7 @@ async function displayList(prefetched) {
     } else {
       listEl.replaceChildren(listErrorState(retry));
       mergeNotice.hidden = true;
+      activityBoard.workspace?.renderMergesPanel(null);
       mergeCount.textContent = "—";
       $("count").textContent = "Sin datos";
       $("page").textContent = "–";
@@ -6495,11 +6505,13 @@ function showStatus(repos = visibleRepos()) {
     date(updated) +
     (githubLimited ? " · Límite REST de GitHub hasta las " + timeOfDay(retryAt) : "") +
     (rolloutSummary ? " · " + rolloutSummary : "");
+  activityBoard.workspace?.renderWorkerStatus();
 }
 function display(prefetchedList, keepList = false) {
   $("batch-rule").textContent = batchRule();
   const releases = location.hash === "#releases";
   const loops = location.hash === "#loops";
+  const settings = location.hash === "#configuracion";
   // The project filter follows the full GitHub sync scope across tabs.
   const choices = data.prRepos;
   const previous = pendingRepo || $("repo").value;
@@ -6518,9 +6530,9 @@ function display(prefetchedList, keepList = false) {
   $("hero").classList.toggle("overview", overview());
   $("overview").hidden = !overview();
   $("summary").hidden = !overview() || !choices.length;
-  $("live-compact").hidden = overview() || tasksView();
+  $("live-compact").hidden = overview() || tasksView() || settings;
   $("metric-period").hidden = section() !== "#prs";
-  $("workspace").hidden = releases || loops || tasksView();
+  $("workspace").hidden = releases || loops || tasksView() || settings;
   $("tasks-view").hidden = !tasksView();
   $("loop-panel").hidden = !loops;
   $("loop-settings").hidden = !loops && !data.projectSettings?.length;
@@ -6545,7 +6557,10 @@ function display(prefetchedList, keepList = false) {
   showStatus(visible);
   if (overview()) renderProjectBoard(visible);
   renderOverviewSchedule(visible);
-  if (loops) {
+  activityBoard.workspace?.display(visible);
+  if (settings) {
+    syncUrl();
+  } else if (loops) {
     syncUrl();
     loopPanel.display();
   } else if (tasksView()) {
@@ -6961,14 +6976,19 @@ async function refresh({ manual = false, auto = false } = {}) {
         if (changed !== false) loopPanel.display();
       })
     : null;
-  const shouldReloadTasks = tasksView() && !auto;
+  const shouldReloadTasks = !auto && (tasksView() || (overview() && activityBoard.workspace));
   const tasksRead = shouldReloadTasks ? tasksPanel.reload() : null;
   $("refresh").setAttribute("aria-busy", "true");
   try {
     const releases = location.hash === "#releases";
     const loops = location.hash === "#loops";
     const groups = diagnostics() && !loose;
-    const needList = !releases && !loops && !tasksView() && !canUseSnapshotList(groups);
+    const needList =
+      !releases &&
+      !loops &&
+      location.hash !== "#configuracion" &&
+      !tasksView() &&
+      !canUseSnapshotList(groups);
     const listUrl = needList ? buildListUrl(groups) : null;
     const canCondList = Boolean(needList && listUrl === lastListUrl && lastListData);
     const listSeqAtStart = listSeq;
@@ -7083,10 +7103,10 @@ async function refresh({ manual = false, auto = false } = {}) {
 // sections and explains the worker's own reasons without changing any decision.
 const taskSteps = ["Código", "Revisión", "CI", "develop"];
 const taskLanes = {
-  work: ["Trabajando", "Avanza ahora", "blue", "pulse"],
-  you: ["Te toca a vos", "No avanza sin tu decisión", "purple", "edit"],
-  wait: ["Frenado, sigue solo", "No tenés que hacer nada", "orange", "clock"],
-  change: ["Frenado hasta un cambio", "El commit actual no alcanza", "pink", "warning"],
+  work: ["blue", "pulse"],
+  you: ["purple", "edit"],
+  wait: ["orange", "clock"],
+  change: ["pink", "warning"],
 };
 // [reason, lane, step, title, how it continues, timing]. The first match wins.
 // An unknown reason keeps its original text instead of a guessed explanation.
@@ -7373,7 +7393,12 @@ function collectTasks(rows, activity, now) {
         : undefined;
     const row = num && byPR.get(key(t.repo, num));
     if (row) taken.add(key(t.repo, num));
-    const base = { repo: t.repo, step: 0, prs: [row ?? { repo: t.repo, title: t.title }] };
+    const base = {
+      repo: t.repo,
+      updated: t.updated,
+      step: 0,
+      prs: [row ?? { repo: t.repo, title: t.title }],
+    };
     if (t.paused)
       tasks.push({
         ...base,
@@ -7423,9 +7448,21 @@ function collectTasks(rows, activity, now) {
     const batch = activity?.batches?.find((b) => b.repo === r.repo && b.prs.includes(r.num));
     if (batch && info.lane === "work" && !info.until)
       Object.assign(info, { since: batch.started, sinceLabel: "en este intento" });
-    tasks.push({ ...info, repo: r.repo, prs: [r], batch: batch?.prs.join(",") });
+    tasks.push({
+      ...info,
+      repo: r.repo,
+      prs: [r],
+      updated: batch?.started,
+      batch: batch?.prs.join(","),
+    });
   }
-  for (const d of activity?.dependencies ?? []) {
+  // Blocked dependency updates can have left the live worker already.
+  const dependencies = new Map();
+  for (const d of data.dependabot?.recent ?? [])
+    if (["blocked", "unresolved"].includes(d.status)) dependencies.set(key(d.repo, d.pr), d);
+  for (const d of activity?.dependencies ?? data.dependabot?.active ?? [])
+    dependencies.set(key(d.repo, d.pr), d);
+  for (const d of dependencies.values()) {
     const [label] = dependabotStates[d.status] ?? [d.status];
     const lane = { waiting: "wait", blocked: "you", unresolved: "you" }[d.status] ?? "work";
     tasks.push({
@@ -7434,7 +7471,10 @@ function collectTasks(rows, activity, now) {
       lane,
       step: d.status === "review" ? 1 : ["repair", "sync"].includes(d.status) ? 0 : 2,
       title: "Dependabot · " + label,
-      how: lane === "you" ? "Revisalo en GitHub." : "Si pasa, se integra.",
+      how:
+        lane === "you"
+          ? [formatDependabotReason(d), "Revisalo en GitHub."].filter(Boolean).join(" ")
+          : "Si pasa, se integra.",
       since: d.updated,
       sinceLabel: "desde el último avance",
     });
@@ -7465,16 +7505,26 @@ function groupTasks(tasks, now) {
     if (!groups.has(id)) groups.set(id, []);
     groups.get(id).push(task);
   }
-  return [...groups].map(([id, members]) => {
-    const first = members[0];
-    const group = { ...first, id, prs: members.flatMap((t) => t.prs) };
-    if (members.some((t) => t.how !== first.how))
-      group.how = members.map((t) => "#" + t.prs[0].num + " · " + t.how).join(" · ");
-    for (const { until } of members) {
-      if (until) group.until = Math.min(group.until ?? until, until);
-    }
-    return { ...group, time: taskTiming(group, now) };
-  });
+  // Only observed activity belongs in the order. A retry deadline is in the future.
+  const at = (value) => (value ? new Date(value).getTime() || 0 : 0);
+  return [...groups]
+    .map(([id, members]) => {
+      const first = members[0];
+      const group = { ...first, id, prs: members.flatMap((t) => t.prs) };
+      if (members.some((t) => t.how !== first.how))
+        group.how = members.map((t) => "#" + t.prs[0].num + " · " + t.how).join(" · ");
+      for (const { until } of members) {
+        if (until) group.until = Math.min(group.until ?? until, until);
+      }
+      const updated = Math.max(
+        ...members.map((item) =>
+          Math.max(at(item.updated), at(item.since), at(item.prs[0].updated)),
+        ),
+      );
+      group.prs.sort((a, b) => at(b.updated) - at(a.updated));
+      return { ...group, updated, time: taskTiming(group, now) };
+    })
+    .sort((a, b) => b.updated - a.updated);
 }
 
 function taskAlert(feed, now) {
@@ -7640,7 +7690,7 @@ function taskSource(pr) {
     : button("", "Ver " + name + " de " + pr.repo + " · " + title, open, ...content);
   node.className = "task-source flex";
   node.title = pr.processing?.reason || title;
-  node.dataset.focusKey = "task:pr:" + pr.repo + ":" + (pr.num ?? title);
+  node.dataset.focusKey = "task:pr:" + pr.repo + ":" + (pr.num ?? title) + ":" + (pr.sha ?? "");
   if (pr.num && !pr.external) node.setAttribute("aria-haspopup", "dialog");
   return node;
 }
@@ -7685,13 +7735,23 @@ function taskFlow(task, symbol) {
 }
 
 function renderTask(task, expanded, toggle) {
-  const [, , color, symbol] = taskLanes[task.lane];
+  const [color, symbol] = taskLanes[task.lane];
   const count = task.prs.length;
   const loose = !task.batch && count > 1;
   const all = count === 1 || (expanded ?? count <= 4);
   const shown = all ? task.prs : task.prs.slice(0, Math.min(3, count - 1));
   const sources = shown.map(taskSource);
   const actions = [];
+  if (task.title === "Está en pausa" && data.stopped) {
+    const pause = button(
+      "text-link",
+      "Ver pausas de " + task.repo,
+      () => healthDetail({ tab: "pause", repo: task.repo }),
+      "Ver pausas",
+    );
+    pause.dataset.focusKey = "pause:" + task.id;
+    actions.push(pause);
+  }
   if (loose)
     sources.unshift(
       el("p", "task-count", count + " PRs con el mismo estado · " + taskSteps[task.step]),
@@ -7709,10 +7769,14 @@ function renderTask(task, expanded, toggle) {
     else actions.push(more);
   }
   const [value, note] = task.time;
-  return el(
+  const row = el(
     "li",
     "task-row " + color + (loose ? " loose" : ""),
-    div("task-project flex", span("project-icon " + task.repo, icon(task.repo)), task.repo),
+    div(
+      "task-project flex",
+      span("project-icon " + task.repo, icon(task.repo)),
+      div("", task.repo, taskActivity(task.updated)),
+    ),
     div(
       "task-path",
       div("task-sources", ...sources),
@@ -7726,9 +7790,27 @@ function renderTask(task, expanded, toggle) {
       ...actions,
     ),
   );
+  row.dataset.state = task.lane;
+  return row;
+}
+
+function taskActivity(at) {
+  const minutes = Math.floor((Date.now() - at) / taskMinute);
+  const label = !at ? "Sin fecha" : minutes < 1 ? "Ahora" : duration(minutes * taskMinute);
+  const stamp = el("time", "task-activity", label);
+  stamp.title = at
+    ? "Última actividad · " +
+      new Date(at).toLocaleString("es-AR", { timeZone: "America/Argentina/Buenos_Aires" }) +
+      " ART"
+    : "Sin actividad fechada";
+  stamp.setAttribute("aria-label", stamp.title);
+  if (at) stamp.setAttribute("datetime", new Date(at).toISOString());
+  return stamp;
 }
 
 function createTasksPanel() {
+  const visible = () => tasksView() || (activityBoard?.workspace && overview());
+  let filter = "";
   const feed = { rows: null, activity: null, at: 0, failed: false };
   const expanded = new Map();
   const pageCache = new Map();
@@ -7765,12 +7847,12 @@ function createTasksPanel() {
     activityFailed = Boolean(activityBoard.offline);
     if ((!activityFailed || !activityAt) && activityBoard.at) activityAt = activityBoard.at;
     syncFeedStatus();
-    if (wasOffline && !activityFailed && rowsFailed && tasksView()) void load();
+    if (wasOffline && !activityFailed && rowsFailed && visible()) void load();
   }
   if (activityBoard?.listeners) {
     activityBoard.listeners.add(() => {
       syncActivity();
-      if (tasksView()) render();
+      if (visible()) render();
     });
   }
   syncActivity();
@@ -7810,6 +7892,7 @@ function createTasksPanel() {
       }
       finalPages = pages;
     }
+    if (seq === null) return { rows };
     if (seq !== loadSeq || cachedRepo !== repo) return null;
     pageCache.clear();
     const keepPages = Math.max(finalPages, 1);
@@ -7836,7 +7919,7 @@ function createTasksPanel() {
     const seq = ++loadSeq;
     loading = true;
     inFlightRepo = repo;
-    if (tasksView() && feed.failed) render();
+    if (visible() && feed.failed) render();
     const run = (async () => {
       try {
         const result = await readRows(repo, seq);
@@ -7856,7 +7939,7 @@ function createTasksPanel() {
           inFlightLoad = null;
         }
       }
-      if (tasksView()) render();
+      if (visible()) render();
     })();
     inFlightLoad = run;
     return run;
@@ -7865,7 +7948,7 @@ function createTasksPanel() {
     if (timer !== null) return;
     timer = setTimeout(async () => {
       timer = null;
-      if (!tasksView()) return;
+      if (!visible()) return;
       await load();
       schedule();
     }, 10000);
@@ -7879,7 +7962,7 @@ function createTasksPanel() {
       !document.hidden && activityFailed && typeof activityBoard?.poll === "function";
     if (retryActivity) {
       activityRetrying++;
-      if (tasksView() && feed.failed) render();
+      if (visible() && feed.failed) render();
     }
     try {
       const reads = [load()];
@@ -7888,10 +7971,10 @@ function createTasksPanel() {
     } finally {
       if (retryActivity) {
         activityRetrying = Math.max(0, activityRetrying - 1);
-        if (tasksView()) render();
+        if (visible()) render();
       }
     }
-    if (tasksView()) schedule();
+    if (visible()) schedule();
   }
   function render() {
     const now = Date.now();
@@ -7906,6 +7989,8 @@ function createTasksPanel() {
     const view = JSON.stringify([
       alert,
       retryBusy,
+      tasksView(),
+      filter,
       repo,
       [...expanded],
       data.csrf,
@@ -7913,6 +7998,8 @@ function createTasksPanel() {
       tasks?.map((t) => [
         t.id,
         t.time,
+        t.updated,
+        t.updated ? Math.floor((now - t.updated) / taskMinute) : 0,
         t.how,
         t.prs.map((p) => [p.num, p.title, p.sha, p.processing?.reason]),
       ]),
@@ -7924,63 +8011,65 @@ function createTasksPanel() {
     const content = alert
       ? [renderTaskAlert(alert, { onRetry: () => void reload(), busy: retryBusy })]
       : [];
+    if (!tasksView()) {
+      activityBoard.workspace.renderQueue(tasks, feed.rows, content);
+      if (focused && !focused.isConnected) restoreFocusIfUnfocused(target);
+      return;
+    }
     if (!tasks) {
       if (!alert)
         content.push(div("detail-loading flex", span("spinner"), span("", "Cargando tareas…")));
     } else {
-      const count = (list) => list.reduce((n, t) => n + t.prs.length, 0);
-      const lanes = Object.entries(taskLanes).map(([lane, labels]) => {
-        const list = tasks.filter((t) => t.lane === lane);
-        return { lane, labels, list, n: count(list) };
-      });
-      const totals = div("task-totals");
-      for (const { lane, labels, n } of lanes) {
-        const [name, hint, color] = labels;
-        const total = button(
-          "task-total " + color,
+      const tabs = div("view-tabs flex");
+      const matches = (task, key) =>
+        !key || (key === "blocked" ? ["you", "change"].includes(task.lane) : task.lane === key);
+      for (const [key, name] of [
+        ["", "Activas"],
+        ["work", "En curso"],
+        ["wait", "En espera"],
+        ["blocked", "Bloqueadas"],
+      ]) {
+        const total = tasks.filter((task) => matches(task, key)).length;
+        const tab = button(
           "",
-          () => $("task-lane-" + lane)?.scrollIntoView({ block: "start" }),
-          el("strong", "", n),
-          span("", el("b", "", name), el("small", "", hint)),
+          "",
+          () => {
+            filter = key;
+            render();
+          },
+          name,
+          span("section-count", total),
         );
-        total.disabled = !n;
-        total.dataset.focusKey = "task:total:" + lane;
-        totals.append(total);
+        tab.dataset.focusKey = "task:filter:" + key;
+        tab.setAttribute("aria-pressed", String(filter === key));
+        tabs.append(tab);
       }
-      content.push(totals);
-      for (const { lane, labels, list, n } of lanes) {
-        if (!n) continue;
-        const [name, , color] = labels;
-        const heading = el("h2", "task-lane-title " + color, name, span("section-count", n));
-        const { usedTurns, activeRepos, parallelBatches } = data.quota ?? {};
-        const used = usedTurns ?? activeRepos?.length;
-        const turns =
-          lane === "work" && used != null
-            ? [
-                span(
-                  "task-turns",
-                  used + " de " + parallelBatches + " turnos de integración en uso",
-                ),
-              ]
-            : [];
-        const section = el(
+      const shown = tasks.filter((task) => matches(task, filter));
+      const { usedTurns, activeRepos, parallelBatches } = data.quota ?? {};
+      const used = usedTurns ?? activeRepos?.length;
+      const heading = div(
+        "task-lane-head flex",
+        el("h2", "task-lane-title", "Cola de trabajo", span("section-count", shown.length)),
+      );
+      if (used != null && parallelBatches != null)
+        heading.append(
+          span("task-turns", used + " de " + parallelBatches + " turnos globales en uso"),
+        );
+      const rows = shown.map((task) =>
+        renderTask(task, expanded.get(task.id), (open) => {
+          expanded.set(task.id, open);
+          render();
+        }),
+      );
+      content.push(
+        tabs,
+        el(
           "section",
           "card task-lane",
-          div("task-lane-head flex", heading, ...turns),
-          el(
-            "ul",
-            "",
-            ...list.map((t) =>
-              renderTask(t, expanded.get(t.id), (open) => {
-                expanded.set(t.id, open);
-                render();
-              }),
-            ),
-          ),
-        );
-        section.id = "task-lane-" + lane;
-        content.push(section);
-      }
+          heading,
+          rows.length ? el("ul", "", ...rows) : div("empty", "No hay tareas en este estado."),
+        ),
+      );
       const repos = repo ? [repo] : data.prRepos;
       const idle = repos.filter((name) => !tasks.some((t) => t.repo === name));
       if (idle.length) content.push(el("p", "task-idle", "Sin tareas: " + idle.join(", ") + "."));
@@ -7989,10 +8078,32 @@ function createTasksPanel() {
     if (focused && !focused.isConnected) restoreFocusIfUnfocused(target);
   }
   return {
+    showAll() {
+      filter = "";
+    },
+    async search(repo) {
+      if (repo === cachedRepo && feed.rows && !rowsFailed && Date.now() - rowsAt < 10000)
+        return feed.rows;
+      try {
+        const result = await readRows(repo, null);
+        return (
+          result && [
+            ...new Map(
+              result.rows
+                .filter((r) => r.state === "OPEN" && !r.integration)
+                .map((r) => [r.repo + "/" + r.num, r]),
+            ).values(),
+          ]
+        );
+      } catch {
+        return null;
+      }
+    },
     display() {
       const repo = $("repo").value;
       const repoChanged = cachedRepo !== null && repo !== cachedRepo;
       if (repoChanged) {
+        filter = "";
         pageCache.clear();
         cachedRepo = repo;
         feed.rows = null;
@@ -8445,8 +8556,21 @@ function paginate(step) {
 }
 $("prev").onclick = () => paginate(-1);
 $("next").onclick = () => paginate(1);
-window.onhashchange = ({ oldURL } = {}) => {
+window.onhashchange = ({ oldURL, newURL } = {}) => {
   clearSearchTimer();
+  if (newURL && history.state?.dashboard === "/dashboard" + location.search + location.hash) {
+    abortPendingList();
+    resetFilters();
+    loopPanel.reset({ reload: location.hash === "#loops" });
+    $("repo").value = "";
+    $("order").value = "";
+    $("search").value = "";
+    requestedState = "";
+    requestedProcessing = "";
+    hydrateFromUrl(new URLSearchParams(location.search));
+    display();
+    return;
+  }
   if (section() === "#prs" && oldURL && section(new URL(oldURL).hash) === "#prs") {
     page = 0;
     processingFilter = "";

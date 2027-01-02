@@ -368,7 +368,7 @@ test("standalone stitch-ui CSS and JS load with 200 under deploy/dokploy-ui.yml 
 });
 
 test("editing any UI CSS or JS file rotates the versioned asset URL on rebuild/restart", () => {
-  expect(dashboardCssFiles.length + dashboardJsFiles.length).toBe(16);
+  expect(dashboardCssFiles.length + dashboardJsFiles.length).toBe(18);
 
   const dir = mkdtempSync(join(tmpdir(), "stitch-ui-assets-"));
   try {
@@ -1061,7 +1061,7 @@ test("live activity uses keyed in-place updates, announces only state transition
 
   const pageSource = readFileSync(join(import.meta.dir, "page.ts"), "utf8");
   expect(pageSource).not.toContain("compactHtml");
-  expect(pageSource).toMatch(/<\/main>\n\$\{help\}\n<dialog id="detail"/);
+  expect(pageSource).toMatch(/<\/main><\/div><\/div>\n\$\{help\}\n<dialog id="detail"/);
 
   const panelCss = readFileSync(join(import.meta.dir, "ui", "panel.css"), "utf8");
   const processingCss = readFileSync(join(import.meta.dir, "ui", "processing.css"), "utf8");
@@ -2010,6 +2010,9 @@ class FakePage:
     def goto(self, url, wait_until=None):
         self.view = url.split("#", 1)[1] if "#" in url else ""
 
+    def click(self, selector):
+        pass
+
     def wait_for_timeout(self, ms):
         pass
 
@@ -2183,54 +2186,10 @@ print(json.dumps(results))
   expect(runAuditJs(44, 44).small).toHaveLength(0);
 });
 
-function extractMediaBlocks(css: string, query: string): string[] {
-  const blocks: string[] = [];
-  const token = `@media ${query}`;
-  let index = css.indexOf(token);
-  while (index !== -1) {
-    const open = css.indexOf("{", index + token.length);
-    if (open === -1) break;
-    let depth = 1;
-    let i = open + 1;
-    while (i < css.length && depth > 0) {
-      if (css[i] === "{") depth++;
-      else if (css[i] === "}") depth--;
-      i++;
-    }
-    blocks.push(css.slice(open + 1, i - 1));
-    index = css.indexOf(token, i);
-  }
-  return blocks;
-}
-
-test("project cards use a two-column grid on tablets and scope the horizontal strip to phones", () => {
-  const css = uiText("panel.css");
-  const tabletCss = extractMediaBlocks(css, "(max-width: 900px)").join("\n");
-  const phoneCss = extractMediaBlocks(css, "(max-width: 690px)").join("\n");
-
-  expect(css).toMatch(
-    /\.project-cards\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/,
-  );
-  expect(css).toMatch(/\.project-cards\s*>\s*:only-child\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
-
-  // Tablet (691px-900px): 2-column grid without horizontal flex strip.
-  expect(tabletCss).toMatch(
-    /\.project-cards\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)[^}]*gap:\s*8px/,
-  );
-  expect(tabletCss).not.toMatch(/\.project-cards\s*\{[^}]*display:\s*flex/);
-  expect(tabletCss).not.toMatch(/\.project-cards\s*\{[^}]*overflow-x:\s*auto/);
-  expect(tabletCss).not.toContain("flex: 0 0 47%");
-  expect(tabletCss).toMatch(/#overview\s+\.board-sub\s*\{[^}]*flex-wrap:\s*wrap/);
-
-  // Phone (<= 690px): horizontal snap-scrolling strip with subtle right-edge fade mask.
-  expect(phoneCss).toMatch(
-    /\.project-cards\s*\{[^}]*display:\s*flex[^}]*overflow-x:\s*auto[^}]*scroll-snap-type:\s*x\s+mandatory[^}]*scrollbar-width:\s*thin[^}]*padding-bottom:\s*4px/,
-  );
-  expect(phoneCss).toMatch(
-    /\.project-cards:has\(>\s*:nth-child\(2\)\)\s*\{[^}]*mask-image:\s*linear-gradient\(/,
-  );
-  expect(phoneCss).toMatch(
-    /\.project-cards\s*>\s*\*\s*\{[^}]*flex:\s*0\s+0\s+89%[^}]*scroll-snap-align:\s*start/,
-  );
-  expect(phoneCss).toMatch(/\.project-cards\s*>\s*:only-child\s*\{[^}]*flex-basis:\s*100%/);
+test("the responsive project table stays in one column including on phones", () => {
+  const css = uiText("workspace.css");
+  expect(css).toMatch(/\.project-cards\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  expect(uiText("panel.css")).not.toMatch(/\.project-cards[^}]*scroll-snap-type/);
+  expect(css).toMatch(/\.board-columns span:nth-child\(4\)\s*\{\s*display: none/);
+  expect(uiText("panel.js")).toContain("activityBoard.workspace?.projectTable(repos)");
 });

@@ -462,15 +462,15 @@
   padding: 0 10px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: #191a26;
+  background: var(--high);
   color: var(--soft);
   font-size: 11.5px;
   font-weight: 540;
   white-space: nowrap;
 }
 .loop-alert-stale-refresh:not(:disabled):hover {
-  background: #232435;
-  border-color: #464860;
+  background: var(--high);
+  border-color: var(--border);
   color: var(--text);
 }
 .loop-alert-stale-refresh .icon {
@@ -509,7 +509,7 @@
   white-space: nowrap;
 }
 .loop-review-sync:not(:disabled):hover {
-  color: #ffd3a8;
+  color: var(--orange);
 }
 #loop-alerts p.loop-alert-readonly {
   background: var(--inset);
@@ -720,7 +720,7 @@
   white-space: nowrap;
 }
 .loop-stitch-link:hover {
-  color: #e2d9ff;
+  color: var(--purple);
 }
 .loop-stitch-link .icon {
   width: 12px;
@@ -858,7 +858,7 @@
   border-radius: 8px;
   padding: 8px 10px;
   background: var(--inset);
-  border: 1px solid #434357;
+  border: 1px solid var(--border);
   color: var(--text);
 }
 .loop-form {

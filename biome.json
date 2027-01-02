@@ -317,6 +317,48 @@
       }
     },
     {
+      "includes": ["src/ui/workspace.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "activityBoard",
+          "ago",
+          "badge",
+          "button",
+          "captureFocusTarget",
+          "data",
+          "diagnostics",
+          "div",
+          "el",
+          "healthDetail",
+          "icon",
+          "integratedHash",
+          "link",
+          "mergeDetail",
+          "openProjectView",
+          "openQueue",
+          "overview",
+          "plural",
+          "prDetail",
+          "providerSummary",
+          "releaseState",
+          "restoreFocusIfUnfocused",
+          "section",
+          "showDetail",
+          "span",
+          "sparkline",
+          "stopped",
+          "svg",
+          "taskActivity",
+          "taskLanes",
+          "tasksPanel",
+          "timeZone",
+          "visibleRepos"
+        ]
+      },
+      "linter": { "rules": { "correctness": { "noUndeclaredVariables": "error" } } }
+    },
+    {
       "includes": ["src/ui/panel.js"],
       "javascript": {
         "globals": [

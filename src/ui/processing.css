@@ -95,14 +95,14 @@
 #turn-meter span {
   width: 6px;
   height: 14px;
-  background: #343648;
+  background: var(--border);
   border-radius: 2px;
 }
 #turn-meter .occupied {
   background: var(--blue);
 }
 #turn-explanation {
-  border-left: 1px solid #383a4d;
+  border-left: 1px solid var(--border);
   padding-left: 20px;
   color: var(--soft);
 }
@@ -349,8 +349,8 @@ dialog .processing-info {
 
 #unblock {
   color: var(--purple);
-  border-color: #50406e;
-  background: #252038;
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--purple) 12%, var(--panel));
   height: 36px;
   padding-inline: 11px;
   font-size: 12px;
@@ -364,7 +364,7 @@ dialog .processing-info {
   }
 }
 #unblock:hover {
-  background: #302646;
+  background: color-mix(in srgb, var(--purple) 12%, var(--panel));
   border-color: var(--purple);
 }
 #unblock .icon {
@@ -414,7 +414,7 @@ dialog .processing-info {
 }
 .unblock-panel select:has(option[value="discard"]:checked) {
   color: var(--orange);
-  border-color: #815635;
+  border-color: var(--border);
 }
 .unblock-heading + p {
   margin-top: 6px;
@@ -455,7 +455,7 @@ dialog .processing-info {
 }
 .unblock-row:has(:checked),
 .unblock-row:has(:enabled):hover {
-  background: #252038;
+  background: color-mix(in srgb, var(--purple) 12%, var(--panel));
 }
 .unblock-title {
   display: grid;
@@ -700,7 +700,7 @@ dialog .processing-info {
   font-size: 12px;
   font-weight: 530;
   white-space: nowrap;
-  background: #262838;
+  background: var(--border);
   border-radius: 6px;
   padding: 3px 7px;
 }

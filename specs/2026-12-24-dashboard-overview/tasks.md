@@ -246,3 +246,12 @@ Strict Biome and TypeScript checks and the full Bun suite passed locally. In Chr
 - [x] Render **Respaldo en PC y lotes** in **Estado del servicio** and the inline billing-window callout in **Configuración → Proyectos → CI de pull requests** (`src/ui/panel.js`), including an in-dialog timer (`schedulePcStatusRefresh` / `clearPcStatusTimer`) that updates queue age, the 5-minute warning transition, billing expiry, and batching/solo countdowns while the dialog stays open and cleans up on close or replacement (51).
 - [x] Update `README.md`, `tools/pc-ci/README.md`, `src/page.ts` dashboard `#help`, and Chōwa specifications (`specs/2026-12-24-dashboard-overview/` and `specs/2026-12-23-managed-ci/`) while keeping `tools/pc-ci/` host scripts and systemd units untouched (50, 51).
 - [x] Verify unit, snapshot, and live-timer regression tests, strict Biome and TypeScript checks, and local preview rendering (distinct from production rollout, which remains a separate manual step after CI and merge to `develop`).
+
+## Dashboard redesign for local review (52–55)
+
+- [x] Implement the shell, scoped navigation, settings and local themes.
+- [x] Share one ordered queue and preserve actions, filters, logs and history.
+- [x] Verify real controls, mobile targets, desktop and phone dialogs in both themes.
+- [x] Update operator documentation and run regression and packaging checks.
+
+Local verification used Bun 1.4.5, strict Biome, TypeScript, the complete Bun and offline PC CI suites and both container builds. The isolated worker and dashboard smoke checks passed. Chromium exercised the local preview in light and dark themes at 1440, 390 and 360 px, including Back, filters, polling focus, error recovery, proposal review and the separate apply step. The touch audit passed all six views at both phone widths. The preview omits repository import permission and merge-ready PRs. Those paths have automated fixture coverage. Production rollout remains separate.

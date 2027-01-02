@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { mark } from "./art";
+import { symbols } from "./icons";
 
 export const dashboardCssFiles = [
   "common.css",
@@ -7,6 +8,7 @@ export const dashboardCssFiles = [
   "batch-map.css",
   "loops.css",
   "processing.css",
+  "workspace.css",
 ] as const;
 
 export const dashboardJsFiles = [
@@ -21,6 +23,7 @@ export const dashboardJsFiles = [
   "reasons.js",
   "panel.js",
   "activity.js",
+  "workspace.js",
 ] as const;
 
 type UiFile = (typeof dashboardCssFiles)[number] | (typeof dashboardJsFiles)[number];
@@ -89,6 +92,8 @@ export function createDashboardAssets(dir = import.meta.dir) {
   const dashboardJsContent =
     '"use strict";\n' +
     'let data = JSON.parse(document.getElementById("dashboard-data")?.textContent || "{}");\n' +
+    // Only the static SVG sprite goes into the shared, immutable asset.
+    `document.body?.insertAdjacentHTML?.("afterbegin", ${JSON.stringify(symbols)});\n` +
     dashboardJsFiles.map((file) => uiText(file, dir)).join("");
   const dashboardJs = versionedAsset(
     `dashboard.${assetHash(dashboardJsContent)}.js`,

@@ -121,3 +121,10 @@ Keep task rows separate by owner and step. Include batch reasons in the render s
 ## PC backup, billing window, and Bookmark Save batching visibility (50–51)
 
 For criteria 50–51, add `billingVariableAPI` in `src/github.ts`, `parseBillingVariable` / `BillingRouteCache` / `pcQueueStatus` / `bookmarkGroupStatus` in `src/pc-status.ts`, scheduled `onTick` polling in `src/metrics.ts` and `src/service.ts`, distinct `ProjectBatch.description(pr)` copy in `src/project-batch.ts`, and `pcStatus` snapshot + ETag integration in `src/dashboard.ts`. Render **Respaldo en PC y lotes** in `healthDetail` and the inline billing callout in `projectControls` in `src/ui/panel.js`, adding an in-dialog `pcStatusTimer` (`nextPcStatusTickMs` / `schedulePcStatusRefresh` / `clearPcStatusTimer`) that updates queue age, the 5-minute warning transition, billing expiry, and batching/solo countdowns while the dialog stays open and cleans up on close or `showDetail` replacement. Cover unit, snapshot, and live-timer regression tests in `src/project-batch.test.ts`, `src/pc-status.test.ts`, and `src/dashboard.test.ts`, and update `README.md`, `tools/pc-ci/README.md`, `src/page.ts` dashboard help, and Chōwa specs.
+
+## Dashboard redesign for local review (52–55)
+
+- Build the shared shell in page.ts and the versioned classic UI bundle. Reuse the local Inter font, SVG symbols and a theme-aware canvas landscape. Preserve CSP and HTML size limits.
+- Use the existing activity and paginated PR readers for both queue views. Normalize recorded timestamps before grouping and sorting. Retain the existing detail, recovery, review, release and project forms.
+- Add scoped overview panels and shortcuts to the real settings, Loop filters and diagnostics. Adapt the reference where the worker exposes different data or permissions.
+- Update the guide, task and asset assertions and touch audit. Verify with the isolated preview, strict CI checks and local container smoke tests.

@@ -15608,7 +15608,7 @@ test("account menu separates Estado del servicio from Salud pública and aligns 
     '<a href="/"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg><span>Salud pública</span><svg class="icon" aria-hidden="true"><use href="#i-external"/></svg></a>',
   );
   expect(html).toContain(
-    "Desde el indicador de estado del worker en la barra superior o en <strong>Cuenta → Estado del servicio → Selector de modelos</strong>",
+    "Desde el indicador del worker en Resumen o en <strong>Cuenta → Estado del servicio → Selector de modelos</strong>",
   );
 
   const h = createPanelHarness(snap);
@@ -28771,18 +28771,17 @@ test("openHelp selects contextual topics, infers active view, and filterHelp sea
   expect(panels.every((p) => p.getAttribute("role") === "tabpanel")).toBeTrue();
 });
 
-test("panel.css stacks full-width .picker above #loop-settings at max-width: 600px without requiring #new", async () => {
-  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
-  const mobileBlock = css.match(/@media\s*\(max-width:\s*600px\)\s*\{[\s\S]*?\n\}/);
-  expect(mobileBlock).not.toBeNull();
-  const block = mobileBlock?.[0] ?? "";
-  expect(block).toMatch(
-    /\.hero\s+\.actions:has\(#loop-settings:not\(\[hidden\]\)\)\s*\{[^}]*flex-wrap:\s*wrap;[^}]*width:\s*100%;/s,
-  );
-  expect(block).toMatch(
-    /\.hero\s+\.actions:has\(#loop-settings:not\(\[hidden\]\)\)\s+\.picker\s*\{[^}]*flex-basis:\s*100%;[^}]*max-width:\s*none;[^}]*min-width:\s*0;/s,
-  );
-  expect(block).not.toContain(":has(#new:not([hidden]))");
+test("the project selector is available across views independently of release and Loop actions", () => {
+  const html = dashboardPage(setup().panel.snapshot("csrf"), "navigation-test");
+  const header = html.slice(html.indexOf("<header"), html.indexOf("</header>"));
+  expect(header).toContain('id="repo" aria-label="Proyecto"');
+  expect(header).toContain('aria-controls="sidebar"');
+  expect(header).toContain('aria-keyshortcuts="Control+k Meta+k"');
+  expect(header).not.toContain('id="loop-settings"');
+  expect(html.match(/id="repo"/g)).toHaveLength(1);
+  expect(html).toContain('href="#configuracion"');
+  expect(html).toContain('id="close-nav" aria-label="Cerrar navegación"');
+  expect(html).not.toContain("Te toca a vos");
 });
 
 test("Resumen keeps all GitHub merges separate from technical and PR queries", () =>

@@ -374,8 +374,12 @@ test("showStatus applies pink/orange header alert classes for degraded rollouts 
   const css = uiText("panel.css");
   expect(css).toMatch(/#worker\.rollout-pink\s*\{[^}]*color:\s*var\(--pink\)/);
   expect(css).toMatch(/#worker:is\([^)]*\.rollout-orange[^)]*\)\s*\{[^}]*color:\s*var\(--orange\)/);
-  expect(css).toMatch(
-    /#worker:is\([^)]*\.rollout-orange[^)]*\.rollout-pink[^)]*\)\s+\.signal\s*\{[^}]*animation:\s*none/,
+  const workspace = uiText("workspace.css");
+  expect(workspace).toMatch(
+    /#worker:is\([^)]*\.rollout-orange[^)]*\) \.dot,[^}]*color:\s*var\(--orange\)/,
+  );
+  expect(workspace).toMatch(
+    /#worker\.rollout-pink \.dot,\s*#hero-worker\.rollout-pink \.dot\s*\{[^}]*color:\s*var\(--pink\)/,
   );
 });
 

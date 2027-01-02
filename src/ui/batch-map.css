@@ -3,7 +3,7 @@
   --map-pad: clamp(16px, 3vw, 34px);
   --dialog-pad-x: var(--map-pad);
   --dialog-pad-y: 26px;
-  --dialog-surface: #111219;
+  --dialog-surface: var(--inset);
   --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   width: min(990px, 100% - 32px);
   background: var(--dialog-surface);
@@ -16,7 +16,7 @@
   margin: 0;
 }
 .batch-map {
-  --thread: #baadff;
+  --thread: var(--purple);
   border-bottom: 1px solid var(--border);
   padding-bottom: 18px;
   margin-bottom: 16px;
@@ -28,7 +28,7 @@
   --thread: var(--green);
 }
 .batch-map.past {
-  --thread: #b2b4c9;
+  --thread: var(--soft);
 }
 .map-heading {
   justify-content: space-between;
@@ -69,10 +69,10 @@
   min-width: 0;
   border-left: 2px solid var(--thread);
   padding: 8px 12px;
-  background: #111219;
+  background: var(--inset);
 }
 .map-pr:is(:hover, :focus-visible, [aria-pressed="true"]) {
-  background: color-mix(in srgb, var(--thread) 11%, #111219);
+  background: color-mix(in srgb, var(--thread) 11%, var(--inset));
 }
 .map-name {
   font-weight: 550;
@@ -152,7 +152,7 @@
   top: calc(50% - 1px);
   left: 0;
   width: 50%;
-  border-top: 2px dashed #52546a;
+  border-top: 2px dashed var(--border);
 }
 .map-node::after {
   left: 50%;
@@ -167,10 +167,10 @@
 .junction {
   width: 34px;
   height: 34px;
-  background: #111219;
+  background: var(--inset);
   display: grid;
   place-items: center;
-  border: 2px solid #484959;
+  border: 2px solid var(--border);
   color: var(--muted);
   border-radius: 50%;
   z-index: 1;
@@ -200,7 +200,7 @@
 }
 .node-name,
 .node-caption {
-  background: #111219;
+  background: var(--inset);
   padding: 1px 4px;
 }
 .node-name {
